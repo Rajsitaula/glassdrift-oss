@@ -468,7 +468,7 @@ impl WallpaperBrowser {
     }
 
     pub fn hide(&self) {
-        self.glass.borrow_mut().end_drag(self.hwnd);
+        self.glass.borrow_mut().end_drag();
         {
             // Release cached thumbnail pixel buffers immediately on close.
             let mut state = self.state.borrow_mut();

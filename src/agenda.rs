@@ -654,7 +654,7 @@ impl Calendar {
     }
 
     pub fn hide(&self) {
-        self.glass.borrow_mut().end_drag(self.hwnd);
+        self.glass.borrow_mut().end_drag();
         {
             let mut tracker = self.idle.get();
             tracker.mark_hidden(std::time::Instant::now());
@@ -700,7 +700,7 @@ impl Calendar {
         if !self.high_contrast.get() {
             let mut area = RECT::default();
             if unsafe { GetWindowRect(self.hwnd, &mut area) }.is_ok() {
-                self.glass.borrow_mut().begin_drag(self.hwnd, area);
+                self.glass.borrow_mut().begin_drag(area);
             }
         }
         unsafe {
@@ -720,7 +720,7 @@ impl Calendar {
     }
 
     pub fn end_drag(&self) {
-        self.glass.borrow_mut().end_drag(self.hwnd);
+        self.glass.borrow_mut().end_drag();
         unsafe {
             let _ = SetTimer(
                 Some(self.hwnd),

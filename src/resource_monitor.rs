@@ -167,7 +167,7 @@ impl Monitor {
 
     pub fn hide(&self) {
         self.snapshot.borrow_mut().take();
-        self.glass.borrow_mut().end_drag(self.hwnd);
+        self.glass.borrow_mut().end_drag();
         {
             let mut tracker = self.idle.get();
             tracker.mark_hidden(std::time::Instant::now());

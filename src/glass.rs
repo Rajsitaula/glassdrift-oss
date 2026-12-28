@@ -33,6 +33,11 @@ pub fn set_tint(dark: bool, [sr, sg, sb]: [u8; 3], [cr, cg, cb]: [u8; 3]) {
 }
 
 #[inline]
+/// Whether the finish is Liquid, the clear one.
+pub fn liquid() -> bool {
+    GLASS_FINISH.load(Ordering::Relaxed) == 0
+}
+
 fn current_tint() -> (bool, [u8; 3], [u8; 3]) {
     let held = TINT.load(Ordering::Relaxed);
     let [dark, sr, sg, sb] = (held as u32).to_be_bytes();
@@ -189,6 +194,21 @@ impl Sampler {
         let changed = self.finish(surface.bottom - surface.top, pad, scale);
         self.region = self.snapshot.as_ref().map(|_| region);
         changed
+    }
+
+    /// Whether the frame it has is of what is behind `surface`.
+    fn holds(&self, surface: RECT, scale: f32) -> bool {
+        let pad = (20.0 * scale).round() as i32;
+        self.snapshot.is_some()
+            && self.region.is_some_and(|region| {
+                (region.left, region.top, region.right, region.bottom)
+                    == (
+                        surface.left - pad,
+                        surface.top - pad,
+                        surface.right + pad,
+                        surface.bottom + pad,
+                    )
+            })
     }
 
     pub fn begin_drag(&mut self, monitor: RECT, cover: RECT) {
@@ -429,16 +449,13 @@ impl Drop for ScopedAffinity {
 
 /// Shared live-glass surface controller for panels and popups.
 ///
-/// Holds `WDA_EXCLUDEFROMCAPTURE` only while actively dragging, and turns it on
-/// around a single `DwmFlush` + `BitBlt` for stationary refreshes so user
-/// screenshots always include the window.
+/// `WDA_EXCLUDEFROMCAPTURE` is set only around a single `DwmFlush` + `BitBlt`,
+/// never for the length of a drag: on some screens it hides the window outright.
 pub struct LiveGlass {
     sampler: Sampler,
     image: Option<Dib>,
     key: Option<RenderKey>,
     dragging: bool,
-    affinity_held: bool,
-    affinity_hwnd: Option<HWND>,
     last_drag_step: Option<Instant>,
 }
 
@@ -449,8 +466,6 @@ impl LiveGlass {
             image: None,
             key: None,
             dragging: false,
-            affinity_held: false,
-            affinity_hwnd: None,
             last_drag_step: None,
         }
     }
@@ -478,55 +493,35 @@ impl LiveGlass {
             .is_none_or(|t| t.elapsed().as_millis() >= u128::from(DRAG_INTERVAL_MS))
     }
 
-    pub fn begin_drag(&mut self, hwnd: HWND, current_bounds: RECT) {
+    /// Takes the desktop around the window before it moves, to draw the glass
+    /// from while it is dragged.
+    pub fn begin_drag(&mut self, current_bounds: RECT) {
         if self.dragging {
             return;
         }
         self.dragging = true;
         self.last_drag_step = None;
-        let excluded = unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE).is_ok() };
-        if excluded {
-            self.affinity_held = true;
-            self.affinity_hwnd = Some(hwnd);
-            if unsafe { IsWindowVisible(hwnd).as_bool() } {
-                unsafe {
-                    let _ = DwmFlush();
-                }
-            }
-        } else {
-            self.affinity_held = false;
-            self.affinity_hwnd = None;
-            if let Some(monitor) = monitor_rect_for(current_bounds) {
-                self.sampler.begin_drag(monitor, current_bounds);
-            }
+        if let Some(monitor) = monitor_rect_for(current_bounds) {
+            self.sampler.begin_drag(monitor, current_bounds);
         }
     }
 
-    pub fn end_drag(&mut self, hwnd: HWND) {
+    pub fn end_drag(&mut self) {
         self.dragging = false;
         self.last_drag_step = None;
-        if self.affinity_held {
-            self.affinity_held = false;
-            let target = self.affinity_hwnd.take().unwrap_or(hwnd);
-            unsafe {
-                let _ = SetWindowDisplayAffinity(target, WDA_NONE);
-            }
-        } else {
-            self.affinity_hwnd = None;
-        }
         self.sampler.end_drag();
     }
 
-    pub fn clear(&mut self, hwnd: HWND) -> bool {
-        self.end_drag(hwnd);
+    pub fn clear(&mut self, _: HWND) -> bool {
+        self.end_drag();
         self.sampler.clear();
         self.key = None;
         self.image.take().is_some()
     }
 
     /// Free all glass bitmaps and scratch buffers after the owning window stays hidden.
-    pub fn release_buffers(&mut self, hwnd: HWND) -> bool {
-        self.end_drag(hwnd);
+    pub fn release_buffers(&mut self, _: HWND) -> bool {
+        self.end_drag();
         let sampler_freed = self.sampler.release_buffers();
         self.key = None;
         let image_freed = self.image.take().is_some();
@@ -558,12 +553,11 @@ impl LiveGlass {
             return false;
         };
 
-        // Fallback when SetWindowDisplayAffinity failed during drag: keep
-        // today's pre-drag desktop snapshot behaviour.
-        if self.dragging
-            && !self.affinity_held
-            && let Some(drag_frame) = self.sampler.drag_frame(rect, monitor, scale)
-        {
+        // A dragged window keeps its glass if there is nothing to redraw it from.
+        if self.dragging {
+            let Some(drag_frame) = self.sampler.drag_frame(rect, monitor, scale) else {
+                return false;
+            };
             let Some(dib) = ensure_dib(&mut self.image, width, height) else {
                 return false;
             };
@@ -582,8 +576,33 @@ impl LiveGlass {
             return true;
         }
 
+        let reduced_density =
+            self.dragging && (width as usize).saturating_mul(height as usize) > 1_500_000;
+        let next_key = RenderKey {
+            dark: crate::theme::is_dark(),
+            width,
+            height,
+            scale_bits: scale.to_bits(),
+            radius_bits: radius.to_bits(),
+            sidebar_divider,
+            reduced_density,
+        };
         let visible = unsafe { IsWindowVisible(hwnd).as_bool() };
-        let updated = if !visible || self.affinity_held {
+        // Reading behind a window on screen means hiding it from capture for a
+        // moment, which makes it blink. One that has not moved or changed keeps
+        // the picture it has.
+        if visible
+            && !self.dragging
+            && self.key == Some(next_key)
+            && self.sampler.holds(rect, scale)
+            && self
+                .image
+                .as_ref()
+                .is_some_and(|dib| dib.width == width && dib.height == height)
+        {
+            return false;
+        }
+        let updated = if !visible {
             self.sampler.update_region(rect, None, monitor, scale)
         } else if unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE).is_ok() } {
             let _reset = ScopedAffinity(hwnd);
@@ -599,17 +618,6 @@ impl LiveGlass {
             self.sampler.update_region(rect, cover, monitor, scale)
         };
 
-        let reduced_density =
-            self.dragging && (width as usize).saturating_mul(height as usize) > 1_500_000;
-        let next_key = RenderKey {
-            dark: crate::theme::is_dark(),
-            width,
-            height,
-            scale_bits: scale.to_bits(),
-            radius_bits: radius.to_bits(),
-            sidebar_divider,
-            reduced_density,
-        };
         if !updated
             && self.key == Some(next_key)
             && self
@@ -641,18 +649,6 @@ impl LiveGlass {
         );
         self.key = Some(next_key);
         true
-    }
-}
-
-impl Drop for LiveGlass {
-    fn drop(&mut self) {
-        if self.affinity_held
-            && let Some(hwnd) = self.affinity_hwnd.take()
-        {
-            unsafe {
-                let _ = SetWindowDisplayAffinity(hwnd, WDA_NONE);
-            }
-        }
     }
 }
 
@@ -1052,31 +1048,41 @@ impl Material {
         if let Some(frame) = frame {
             let frosted = GLASS_FINISH.load(Ordering::Relaxed) == 1;
             let lens = Lens::of(bounds);
-            let inset = -d;
-            let rim = if frosted {
-                0.0
-            } else {
-                (1.0 - inset / lens.band).clamp(0.0, 1.0)
-            };
-            let source = if rim > 0.0 {
-                let nx =
-                    distance([x + 0.5, y], bounds, radius) - distance([x - 0.5, y], bounds, radius);
-                let ny =
-                    distance([x, y + 0.5], bounds, radius) - distance([x, y - 0.5], bounds, radius);
-                lens.see(inset, [x, y], [nx, ny], |sx, sy| {
-                    frame.color(sx * self.scale, sy * self.scale, false)
+            let inset = (-d).max(0.0);
+            // Frosted blurs; Liquid stays nearly sharp, softened by a pixel.
+            let sample = |sx: f32, sy: f32| {
+                let at = |dx: f32, dy: f32| {
+                    frame.color((sx + dx) * self.scale, (sy + dy) * self.scale, !frosted)
+                };
+                if frosted {
+                    return at(0.0, 0.0);
+                }
+                let taps = [at(-0.7, -0.7), at(0.7, -0.7), at(-0.7, 0.7), at(0.7, 0.7)];
+                std::array::from_fn(|i| {
+                    (taps.iter().map(|tap| u16::from(tap[i])).sum::<u16>() / 4) as u8
                 })
-            } else {
-                frame.color(x * self.scale, y * self.scale, false)
             };
-            let cover = if frosted {
-                0.55 + 0.40 * opacity
+            let source = if !frosted && inset < lens.band {
+                lens.see(inset, [x, y], sample)
             } else {
-                0.24 + 0.50 * opacity
+                sample(x, y)
             };
-            let center = mix(source, ink, cover * (1.0 - rim * rim * 0.78));
-            let highlight = line * (0.30 - depth * 0.18);
-            (mix(center, [235, 247, 255], highlight), 255, d)
+            let luma = (f32::from(source[0]) * 54.0
+                + f32::from(source[1]) * 183.0
+                + f32::from(source[2]) * 19.0)
+                / 65_280.0;
+            // Clear glass closes up only where the ink would be lost.
+            let against = if dark { luma } else { 1.0 - luma };
+            if frosted {
+                let center = mix(source, ink, 0.55 + 0.40 * opacity);
+                let highlight = line * (0.30 - depth * 0.18);
+                return (mix(center, [235, 247, 255], highlight), 255, d);
+            }
+            let weight = if dark { 0.25 } else { 0.50 };
+            let cover = weight * opacity + 0.40 * against * against;
+            let center = mix(rich(source), ink, cover);
+            let shine = lens.shine(inset, normal([x, y], bounds, radius));
+            (lit(center, shine), 255, d)
         } else {
             let color = mix(ink, [229, 241, 248], line * (0.40 - 0.21 * depth));
             let alpha = (0.25 + 0.64 * opacity) * 255.0;
@@ -1113,81 +1119,118 @@ pub fn distance([x, y]: [f32; 2], [l, t, r, b]: [f32; 4], radius: f32) -> f32 {
 /// The widest the lens at the edge of a panel gets.
 const BEVEL: f32 = 30.0;
 
-// The liquid optics follow lumbak by Joansitoh and contributors (MIT). See
+// The liquid optics follow LiquidGlassWindows by pxlkeshi (MIT). See
 // THIRD_PARTY_NOTICES.md.
 
-/// Of the way in at the rim, how much less far red is bent, and how much further blue.
-const PARTS: f32 = 0.18;
-/// How much of the lens, from the rim, parts the colours and glows.
-const PARTED: f32 = 6.0 / 14.0;
+/// How far in from the rim the lens reaches, as a part of the shorter side.
+const LENS_BAND: f32 = 0.3;
+/// The furthest a rim looks in towards the middle of its pane.
+const REACH: f32 = 120.0;
+/// How far red and blue are sampled apart.
+const CHROMA: f32 = 2.0;
+/// Of the light falling on the rim, how much the hairline keeps where none hits.
+const HAIRLINE: f32 = 0.22;
+const SPECULAR: f32 = 0.62;
 
-/// The shape of the lens on a pane of some size: how thick its edge is.
+/// The shape of the lens on a pane of some size.
 #[derive(Clone, Copy)]
 struct Lens {
-    /// 0 for a pill, 1 for a large panel.
-    big: f32,
+    centre: [f32; 2],
     band: f32,
-    bend: f32,
+    size: f32,
+    reach: [f32; 2],
+    spine: [f32; 2],
 }
 
 impl Lens {
     fn of([left, top, right, bottom]: [f32; 4]) -> Self {
-        let least = (right - left).min(bottom - top);
-        let part = ((least - 48.0) / 192.0).clamp(0.0, 1.0);
-        let big = part * part * (3.0 - 2.0 * part);
+        let [half_w, half_h] = [(right - left) * 0.5, (bottom - top) * 0.5];
+        let size = half_w.min(half_h) * 2.0;
         Self {
-            big,
-            band: (0.4 * least).min(16.0 + 10.0 * big),
-            bend: (0.55 * least).min(22.0 + 22.0 * big),
+            centre: [left + half_w, top + half_h],
+            band: (LENS_BAND * size).min(BEVEL),
+            size,
+            // A long pill pulls from no further than a little past its short
+            // side.
+            reach: [
+                half_w.min(half_h * 1.5).min(REACH),
+                half_h.min(half_w * 1.5).min(REACH),
+            ],
+            spine: [(half_w - half_h).max(0.0), (half_h - half_w).max(0.0)],
         }
     }
 
-    /// How far inward the pane looks, `inset` in from its rim: the edge is a
-    /// quarter of a circle, steep at the rim and flat where it meets the middle.
-    fn looks(self, inset: f32) -> f32 {
-        let t = 1.0 - (inset / self.band).clamp(0.0, 1.0);
-        self.bend * (1.0 - (1.0 - t * t).sqrt())
+    /// The backdrop seen through the rim: each point looks towards the middle,
+    /// as far as a circular lens bends it, red and blue a little apart.
+    fn see(self, inset: f32, [x, y]: [f32; 2], sample: impl Fn(f32, f32) -> [u8; 3]) -> [u8; 3] {
+        let from_centre = 1.0 - (inset / self.band).clamp(0.0, 1.0);
+        let bent = 1.0 - (1.0 - from_centre * from_centre).max(0.0).sqrt();
+        // Measured from the pane's spine, so a long one bends straight in along
+        // its sides and only turns at its ends.
+        let [px, py] = [(x, 0), (y, 1)].map(|(at, axis)| {
+            let from = at - self.centre[axis];
+            from - from.clamp(-self.spine[axis], self.spine[axis])
+        });
+        let length = (px * px + py * py).sqrt().max(1e-3);
+        let [dx, dy] = [px / length, py / length];
+        let [sx, sy] = [x - bent * dx * self.reach[0], y - bent * dy * self.reach[1]];
+        // The fringes fade out at the very edge.
+        let apart = CHROMA * (inset / (0.02 * self.size)).clamp(0.0, 1.0);
+        [
+            sample(sx - dx * apart, sy - dy * apart)[0],
+            sample(sx, sy)[1],
+            sample(sx + dx * apart, sy + dy * apart)[2],
+        ]
     }
 
-    /// The backdrop seen through the rim, its colours parted and lit.
-    fn see(
-        self,
-        inset: f32,
-        [x, y]: [f32; 2],
-        [nx, ny]: [f32; 2],
-        sample: impl Fn(f32, f32) -> [u8; 3],
-    ) -> [u8; 3] {
-        let far = self.looks(inset);
-        let at = |far: f32| sample(x - nx * far, y - ny * far);
-        let parted = self.band * PARTED;
-        if inset >= parted {
-            return at(far);
-        }
-        let near = 1.0 - inset / parted;
-        let glow = (1.5 * near * near.sqrt()).exp2();
-        let seen = [
-            at(far * (1.0 - PARTS))[0],
-            at(far)[1],
-            at(far * (1.0 + PARTS))[2],
-        ];
-        seen.map(|channel| (f32::from(channel) * glow).min(255.0) as u8)
+    /// How much light the rim throws back: a hairline all round, gathering at
+    /// the corner facing the upper left and at the one opposite.
+    fn shine(self, inset: f32, [nx, ny]: [f32; 2]) -> f32 {
+        let facing = -(nx + ny) * std::f32::consts::FRAC_1_SQRT_2;
+        let lobe = facing.max(0.0).powi(3) + 0.8 * (-facing).max(0.0).powi(3);
+        let lit = HAIRLINE + (1.0 - HAIRLINE) * lobe.min(1.0);
+        let line = if inset < 8.0 {
+            0.85 * (-inset * inset).exp() + 0.15 * (-inset).exp()
+        } else {
+            0.0
+        };
+        let near = 1.0 - (inset / self.band).clamp(0.0, 1.0);
+        (SPECULAR * lit * (line + 0.14 * lobe * near * near * near)).min(1.0)
     }
 }
 
-/// Richer in colour, with black lifted and white held down, so that what is
-/// written over it stays readable.
-fn held(source: [u8; 3]) -> [u8; 3] {
-    let luma = 0.2126 * f32::from(source[0])
-        + 0.7152 * f32::from(source[1])
-        + 0.0722 * f32::from(source[2]);
-    source.map(|channel| {
-        let rich = (1.45 * f32::from(channel) - 0.45 * luma).clamp(0.0, 255.0);
-        (0.7 * rich + 0.07 * 255.0) as u8
+/// Adds `light` as light does, so that a little of it still shows on dark glass.
+fn lit(color: [u8; 3], light: f32) -> [u8; 3] {
+    color.map(|channel| {
+        let linear = (f32::from(channel) / 255.0).powi(2);
+        ((linear + (1.0 - linear) * light).sqrt() * 255.0).round() as u8
     })
 }
 
+/// The colours behind, a fifth richer.
+fn rich(source: [u8; 3]) -> [u8; 3] {
+    let luma = 0.2126 * f32::from(source[0])
+        + 0.7152 * f32::from(source[1])
+        + 0.0722 * f32::from(source[2]);
+    source.map(|channel| (luma + (f32::from(channel) - luma) * 1.2).clamp(0.0, 255.0) as u8)
+}
+
+/// Which way the edge of a pane faces, nearest to a point.
+fn normal([x, y]: [f32; 2], bounds: [f32; 4], radius: f32) -> [f32; 2] {
+    [
+        distance([x + 0.5, y], bounds, radius) - distance([x - 0.5, y], bounds, radius),
+        distance([x, y + 0.5], bounds, radius) - distance([x, y - 0.5], bounds, radius),
+    ]
+}
+
+/// The light on the rim of a pane, for what draws its own fill inside one.
+pub fn shine(point: [f32; 2], bounds: [f32; 4], radius: f32) -> f32 {
+    let inset = (-distance(point, bounds, radius)).max(0.0);
+    Lens::of(bounds).shine(inset, normal(point, bounds, radius))
+}
+
 #[inline]
-fn glass_pixel(source: [u8; 3], big: f32, t: f32) -> [u8; 3] {
+fn glass_pixel(source: [u8; 3], t: f32) -> [u8; 3] {
     let finish = GLASS_FINISH.load(Ordering::Relaxed);
     let (dark, surface, card) = current_tint();
     if finish == 2 {
@@ -1212,9 +1255,8 @@ fn glass_pixel(source: [u8; 3], big: f32, t: f32) -> [u8; 3] {
         let shade = if dark { [0, 0, 0] } else { card };
         return mix(mix(glass, [255; 3], sheen), shade, depth);
     }
-    let glass = mix(held(source), surface, 0.40 + 0.20 * against);
-    // A large pane holds white a little lower still.
-    mix(glass, [18; 3], 0.114 * big)
+    let veil = if dark { 0.28 } else { 0.42 };
+    mix(rich(source), surface, veil + 0.34 * against)
 }
 
 #[inline]
@@ -1226,7 +1268,7 @@ fn diagonal([x, y]: [f32; 2], [left, top, right, bottom]: [f32; 4]) -> f32 {
 fn interior_at(scale: f32, frame: SnapshotView<'_>, point: [f32; 2], bounds: [f32; 4]) -> [u8; 3] {
     // Flat in the middle: what is behind is seen as it is, only blurred.
     let source = frame.color(point[0] * scale, point[1] * scale, false);
-    glass_pixel(source, Lens::of(bounds).big, diagonal(point, bounds))
+    glass_pixel(source, diagonal(point, bounds))
 }
 
 #[inline]
@@ -1252,16 +1294,11 @@ fn liquid_at(
     if inset >= lens.band {
         return interior_at(scale, frame, [x, y], bounds);
     }
-    let nx = distance([x + 0.5, y], bounds, radius) - distance([x - 0.5, y], bounds, radius);
-    let ny = distance([x, y + 0.5], bounds, radius) - distance([x, y - 0.5], bounds, radius);
-    let source = lens.see(inset, [x, y], [nx, ny], |sx, sy| {
+    let source = lens.see(inset, [x, y], |sx, sy| {
         frame.color(sx * scale, sy * scale, false)
     });
-    let glass = glass_pixel(source, lens.big, diagonal([x, y], bounds));
-    // Light from the upper left, with its return at the lower right.
-    let facing = -(nx + ny) * std::f32::consts::FRAC_1_SQRT_2;
-    let light = 0.1 + 0.55 * facing.max(0.0) + 0.66 * (-facing).max(0.0);
-    mix(glass, [255; 3], (line * light).min(1.0))
+    let glass = glass_pixel(source, diagonal([x, y], bounds));
+    lit(glass, lens.shine(inset, normal([x, y], bounds, radius)))
 }
 
 pub fn render_liquid(
@@ -1740,7 +1777,7 @@ mod tests {
         let (width, height) = (128, 112);
         let mut pixels = vec![0x091023; (width * height) as usize];
         for row in pixels.chunks_exact_mut(width as usize) {
-            row[10..=24].fill(0xff1d08);
+            row[32..=46].fill(0xff1d08);
         }
         let frame = Snapshot {
             width,
@@ -1835,7 +1872,7 @@ mod tests {
     }
 
     #[test]
-    fn live_glass_holds_affinity_only_during_drag() {
+    fn dragging_never_hides_the_window_from_capture() {
         use windows::Win32::System::LibraryLoader::GetModuleHandleW;
         use windows::Win32::UI::WindowsAndMessaging::{
             CreateWindowExW, DestroyWindow, GetWindowDisplayAffinity, WINDOW_EX_STYLE, WS_POPUP,
@@ -1871,16 +1908,14 @@ mod tests {
                 value
             };
             assert_eq!(affinity(), WDA_NONE.0);
+            // A window being dragged is never hidden from capture: on some
+            // screens that hides it from the person dragging it.
             let mut glass = LiveGlass::new();
-            glass.begin_drag(hwnd, bounds);
-            assert_eq!(affinity(), WDA_EXCLUDEFROMCAPTURE.0);
-            glass.end_drag(hwnd);
+            glass.begin_drag(bounds);
             assert_eq!(affinity(), WDA_NONE.0);
-
-            glass.begin_drag(hwnd, bounds);
-            assert_eq!(affinity(), WDA_EXCLUDEFROMCAPTURE.0);
-            drop(glass);
+            glass.capture(hwnd, bounds, false, 1.0, 8.0, None);
             assert_eq!(affinity(), WDA_NONE.0);
+            glass.end_drag();
             let _ = DestroyWindow(hwnd);
         }
     }

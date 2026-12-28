@@ -1060,9 +1060,31 @@ impl Canvas<'_> {
         let vertical = card_height * 0.5;
         let bounds = [x - half, y - vertical, x + half, y + vertical];
         let skin = crate::theme::skin();
+        // One flat tile with one hairline: the dock's own glass, rim and all,
+        // is already under it.
+        let contrast = frame.material.contrast;
+        let liquid = glass::liquid();
         self.shape(bounds, |p| {
-            let (color, alpha, d) = frame.shade(p, bounds, 11.0);
-            (glass::mix(color, skin.card, 0.55), alpha, d)
+            let d = glass::distance(p, bounds, 11.0);
+            let line = (1.0 - (d + 0.5).abs()).clamp(0.0, 1.0);
+            let (fill, edge) = if contrast {
+                (255.0, 255.0)
+            } else {
+                (72.0, 120.0)
+            };
+            let base = if contrast { [0; 3] } else { skin.card };
+            // On Liquid the hairline catches the light as the dock's rim does.
+            let (hair, edge) = if liquid && !contrast {
+                let shine = glass::shine(p, bounds, 11.0);
+                ([255; 3], (fill + 420.0 * shine).min(230.0))
+            } else {
+                (skin.line, edge)
+            };
+            (
+                glass::mix(base, hair, line),
+                (fill + (edge - fill) * line).round() as u8,
+                d,
+            )
         });
         let mut media_view;
         let widget = if widget.kind == Widget::NowPlaying
@@ -1152,6 +1174,10 @@ impl Canvas<'_> {
     }
 
     fn reflection(&mut self, icon: &Icon, cx: f32, top: f32, diameter: f32) {
+        // Clear glass shows what is behind it, not a mirror of the icons.
+        if glass::liquid() {
+            return;
+        }
         self.reflect_pixels(&icon.pixels, icon.width, icon.height, cx, top, diameter);
     }
 
@@ -1164,6 +1190,9 @@ impl Canvas<'_> {
         top: f32,
         diameter: f32,
     ) {
+        if glass::liquid() {
+            return;
+        }
         if pixels.is_empty() || src_width == 0 || src_height == 0 {
             return;
         }
@@ -1373,6 +1402,10 @@ impl TileCanvas for DockTile<'_, '_> {
     }
 
     fn outline(&mut self, rect: [i32; 4], radius: i32, width: i32, color: Rgb) {
+        // A tile's own hairline would be a second border inside the dock's.
+        if width == 1 && color != crate::theme::skin().accent {
+            return;
+        }
         let b = self.bounds(rect);
         let r = (radius as f32 * self.scale).min((b[2] - b[0]).min(b[3] - b[1]) * 0.5);
         let half = (width as f32 * self.scale * 0.5).max(0.5);

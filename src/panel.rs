@@ -373,9 +373,7 @@ impl Panel {
         }
         if !drag.moved {
             if !self.material.get().contrast {
-                self.glass
-                    .borrow_mut()
-                    .begin_drag(self.hwnd, geometry.bounds());
+                self.glass.borrow_mut().begin_drag(geometry.bounds());
                 unsafe {
                     SetTimer(Some(self.hwnd), DRAG_FRAME, glass::DRAG_INTERVAL_MS, None);
                 }
@@ -421,7 +419,7 @@ impl Panel {
         unsafe {
             let _ = KillTimer(Some(self.hwnd), DRAG_FRAME);
         }
-        self.glass.borrow_mut().end_drag(self.hwnd);
+        self.glass.borrow_mut().end_drag();
     }
 
     pub fn draw_drag_frame(&self) {
@@ -584,7 +582,7 @@ impl Panel {
         if self.open.get() {
             self.capture();
         }
-        self.glass.borrow_mut().end_drag(self.hwnd);
+        self.glass.borrow_mut().end_drag();
         self.apply_frame();
     }
 

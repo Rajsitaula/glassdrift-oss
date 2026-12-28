@@ -711,7 +711,7 @@ impl QuickPanel {
         self.animation.set(None);
         self.model.borrow_mut().ask = None;
         self.sound(audio::Cmd::Watch(false));
-        self.glass.borrow_mut().end_drag(self.hwnd);
+        self.glass.borrow_mut().end_drag();
         let mut idle = self.idle.get();
         idle.mark_hidden(Instant::now());
         self.idle.set(idle);

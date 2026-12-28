@@ -3352,6 +3352,14 @@ impl Ui {
         }
     }
 
+    /// The app does not look for updates itself: the browser shows the releases.
+    fn open_releases(&self) {
+        self.open_app(apps::action(
+            "GlassDrift releases",
+            "https://github.com/Rajsitaula/glassdrift-oss/releases",
+        ));
+    }
+
     fn show_menu(&self, point: POINT) {
         self.hide_preview();
         let entries = [
@@ -3359,6 +3367,7 @@ impl Ui {
             (7, "Switch windows", false),
             (2, "Widgets", false),
             (3, "Settings", false),
+            (9, "Check for updates", false),
             (
                 4,
                 if self.editing.get() {
@@ -3398,6 +3407,7 @@ impl Ui {
             7 => self.open_window_switcher(),
             2 => self.show_studio(Page::Widgets),
             3 => self.show_studio(Page::Settings),
+            9 => self.open_releases(),
             4 => {
                 self.set_editing(!self.editing.get());
                 if self.editing.get() {
@@ -3530,6 +3540,10 @@ impl Ui {
                 self.studio.refresh_previews(
                     Widget::ALL.map(|item| self.widget_view(&settings, &widgets, item)),
                 );
+                return;
+            }
+            studio::UPDATES => {
+                self.open_releases();
                 return;
             }
             studio::EDIT_DOCK => {

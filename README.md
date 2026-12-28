@@ -215,7 +215,7 @@ Clipboard history is optional, stays in memory, is never written to disk, and le
 
 ## Install on Windows 11
 
-Run **Windows x64 Setup** from the [latest release](https://github.com/Rajsitaula/glassdrift-oss/releases/latest), or extract the portable ZIP and open `glassdrift.exe`. Uninstall from **Settings → Apps → Installed apps**. The installer is unsigned, so Windows may warn about it.
+Run **Windows x64 Setup** from the [latest release](https://github.com/Rajsitaula/glassdrift-oss/releases/latest), or extract the portable ZIP and open `glassdrift.exe`. Uninstall from **Settings → Apps → Installed apps**. The installer is unsigned, so Windows may warn about it. To update, choose **Check for updates** (right-click the dock, or Settings): it opens the releases page in your browser. GlassDrift does not check by itself.
 
 To build it, install [Rust](https://rustup.rs/) and Visual Studio Build Tools with **Desktop development with C++** and the Windows SDK.
 
@@ -241,7 +241,7 @@ $env:GLASSDRIFT_PREVIEWS = "$PWD\target\previews"; New-Item -ItemType Directory 
 - Windows shows the Wi-Fi network list to desktop apps only with location access allowed.
 - Networks that need a company sign-in (802.1X) are joined through Windows settings.
 - GlassDrift does not replace the Start menu, Alt+Tab or notifications.
-- The Windows taskbar stays unless you choose **Hide Windows taskbar** (right-click the dock, or Settings). It comes back when you quit or hide the dock.
+- GlassDrift hides the Windows taskbar by default, so only the dock appears at the bottom of the screen. To get the taskbar back, right-click the dock and choose **Show Windows taskbar**; choose **Hide Windows taskbar** to turn hiding on again (also in Settings). The taskbar also returns when you quit or hide the dock.
 - The Start menu always opens above the dock; Windows does not let other apps draw over it.
 
 ## Privacy and license

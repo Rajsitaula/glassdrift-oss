@@ -37,6 +37,7 @@ pub const TASKBAR: usize = 34;
 pub const WALLPAPER: usize = 35;
 pub const AUTO_WIDTH: usize = 36;
 pub const DISPLAY: usize = 37;
+pub const UPDATES: usize = 38;
 pub const THEME: usize = 200;
 pub const THEME_END: usize = THEME + APPEARANCES.len() - 1;
 pub const GLASS: usize = 203;
@@ -287,6 +288,7 @@ impl Studio {
                     35,
                     AUTO_WIDTH,
                     DISPLAY,
+                    UPDATES,
                     CALENDAR,
                 ];
                 ids.extend(WIDGET..=WIDGET_END);
@@ -419,7 +421,7 @@ impl Studio {
     pub fn hide(&self) {
         self.drag.set(None);
         self.move_drag.set(None);
-        self.glass.borrow_mut().end_drag(self.hwnd);
+        self.glass.borrow_mut().end_drag();
         {
             let mut tracker = self.idle.get();
             tracker.mark_hidden(std::time::Instant::now());
@@ -499,7 +501,7 @@ impl Studio {
     }
 
     fn finish_move_drag(&self, moved: bool) {
-        self.glass.borrow_mut().end_drag(self.hwnd);
+        self.glass.borrow_mut().end_drag();
         unsafe {
             let _ = SetTimer(Some(self.hwnd), GLASS_TIMER, glass::STILL_INTERVAL_MS, None);
         }
@@ -640,6 +642,7 @@ impl Studio {
                     Some([24 + 125 * (slot % 2), 312 + 40 * (slot / 2), 117, 34])
                 }
                 AUTO_WIDTH if !gallery => Some([24, 170, 242, 36]),
+                UPDATES if !gallery => Some([24, 214, 242, 36]),
                 CALENDAR if gallery => Some([860, 594, 146, 34]),
                 PREVIOUS_PAGE if gallery => Some([397, 594, 90, 34]),
                 NEXT_PAGE if gallery => Some([543, 594, 90, 34]),
@@ -697,6 +700,7 @@ impl Studio {
                             | PINNED_WIDGETS
                             | SEARCH
                             | AUTO_WIDTH
+                            | UPDATES
                             | FIRST_CATEGORY..=LAST_CATEGORY
                     ) {
                         x
@@ -903,9 +907,7 @@ impl Studio {
                 self.move_drag.set(Some((pointer, origin, moved)));
                 if !was_moved {
                     if !self.view.borrow().high_contrast {
-                        self.glass
-                            .borrow_mut()
-                            .begin_drag(self.hwnd, previous_bounds);
+                        self.glass.borrow_mut().begin_drag(previous_bounds);
                     }
                     unsafe {
                         let _ =
@@ -1834,6 +1836,7 @@ fn label(id: usize, v: &View) -> String {
         TASKBAR => "Windows taskbar",
         WALLPAPER => "Photo wallpaper",
         AUTO_WIDTH => "Fit width to apps",
+        UPDATES => "Check for updates",
         DISPLAY if v.display == "all" => "Display: All screens",
         THEME..=THEME_END => ["System", "Light", "Dark"][id - THEME],
         GLASS..=GLASS_END => ["Liquid", "Frosted", "Solid"][id - GLASS],

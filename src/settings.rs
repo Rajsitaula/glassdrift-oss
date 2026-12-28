@@ -106,7 +106,7 @@ impl Default for Settings {
         Self {
             version: VERSION,
             appearance: Appearance::System,
-            glass_finish: GlassFinish::Frosted,
+            glass_finish: GlassFinish::Liquid,
             accent: String::new(),
             pins: crate::apps::default_pins(),
             widget_sizes: BTreeMap::new(),
@@ -124,7 +124,7 @@ impl Default for Settings {
             clipboard_history: true,
             auto_hide_fullscreen: true,
             auto_hide_overlap: false,
-            hide_taskbar: false,
+            hide_taskbar: true,
             sample_backdrop: true,
             reduced_motion: false,
             high_contrast: false,

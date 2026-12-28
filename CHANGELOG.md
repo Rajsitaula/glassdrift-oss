@@ -1,5 +1,19 @@
 # GlassDrift changelog
 
+## v0.3.1
+
+### Liquid Glass dock
+
+- New installations now start with Liquid Glass. The dock has a clearer background, refracted edges and a thin highlight around each widget. Liquid Glass no longer mirrors the app icons.
+- Dragging a panel keeps its glass background visible on displays where the window could disappear or flicker.
+
+### Taskbar and updates
+
+- **New installations hide the Windows taskbar by default.** To keep it visible, right-click the dock and choose **Show Windows taskbar**. You can also change this in Dock Settings. Quitting or pausing GlassDrift restores the taskbar.
+- Choose **Check for updates** from the dock menu or Dock Settings to open the GitHub releases page. GlassDrift does not check for updates in the background.
+
+[Compare v0.3.0 with v0.3.1](https://github.com/Rajsitaula/glassdrift-oss/compare/v0.3.0...v0.3.1)
+
 ## v0.3.0
 
 ### Calendar
