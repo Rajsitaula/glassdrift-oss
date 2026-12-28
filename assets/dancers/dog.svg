@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+<ellipse cx="50" cy="80" rx="22" ry="16" fill="#e9b177" stroke="#3b2b45" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>
+<ellipse cx="50" cy="83" rx="12" ry="10" fill="#fff0d8"/>
+<ellipse cx="39" cy="93" rx="9" ry="5.5" fill="#f2c592" stroke="#3b2b45" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>
+<ellipse cx="61" cy="93" rx="9" ry="5.5" fill="#f2c592" stroke="#3b2b45" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>
+<path d="M72 84 C86 84 90 74 88 68 C82 70 74 74 70 80 Z" fill="#a96a45" stroke="#3b2b45" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>
+<ellipse cx="50" cy="44" rx="34" ry="30" fill="#e9b177" stroke="#3b2b45" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>
+<ellipse cx="64" cy="47" rx="14" ry="15" fill="#c9854f"/>
+<ellipse cx="50" cy="63" rx="17" ry="11" fill="#fff0d8"/><ellipse cx="50" cy="58.5" rx="5.8" ry="4.2" fill="#3b2b45"/><circle cx="48" cy="57" r="1.4" fill="#fff"/><path d="M45 67.5 Q50 76 55 67.5 Z" fill="#ff7f93" stroke="#3b2b45" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/><path d="M50 62 L50 66 M42 65 Q46 70 50 66 Q54 70 58 65" fill="none" stroke="#3b2b45" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round"/>
+<g id="open"><ellipse cx="37" cy="50" rx="7" ry="8.4" fill="#2a1d33"/><circle cx="39.4" cy="46.6" r="3" fill="#fff"/><circle cx="34.6" cy="53.4" r="1.5" fill="#fff"/><ellipse cx="63" cy="50" rx="7" ry="8.4" fill="#2a1d33"/><circle cx="65.4" cy="46.6" r="3" fill="#fff"/><circle cx="60.6" cy="53.4" r="1.5" fill="#fff"/></g>
+<g id="happy"><path d="M31 52 Q37 43 43 52" fill="none" stroke="#3b2b45" stroke-width="3.6" stroke-linejoin="round" stroke-linecap="round"/><path d="M57 52 Q63 43 69 52" fill="none" stroke="#3b2b45" stroke-width="3.6" stroke-linejoin="round" stroke-linecap="round"/></g>
+<ellipse cx="26" cy="60" rx="6.5" ry="4" fill="#ff8fa8" opacity="0.75"/>
+<ellipse cx="74" cy="60" rx="6.5" ry="4" fill="#ff8fa8" opacity="0.75"/>
+<path d="M17 40 C17 2 83 2 83 40" fill="none" stroke="#3b2b45" stroke-width="8" stroke-linecap="round"/>
+<path d="M17 40 C17 2 83 2 83 40" fill="none" stroke="#ff7fae" stroke-width="3.6" stroke-linecap="round"/>
+<rect x="9" y="34" width="13" height="22" rx="6.5" fill="#ff7fae" stroke="#3b2b45" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>
+<rect x="78" y="34" width="13" height="22" rx="6.5" fill="#ff7fae" stroke="#3b2b45" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>
+<path d="M24 18 C4 18 0 46 7 60 C13 70 24 62 25 48 C26 36 30 26 35 21 Z" fill="#a96a45" stroke="#3b2b45" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>
+<path d="M76 18 C96 18 100 46 93 60 C87 70 76 62 75 48 C74 36 70 26 65 21 Z" fill="#a96a45" stroke="#3b2b45" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>
+<g id="rest"><ellipse cx="28" cy="79" rx="9" ry="8" fill="#f2c592" stroke="#3b2b45" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/><ellipse cx="28" cy="80.5" rx="3.6" ry="3" fill="#ff8fa8"/><ellipse cx="72" cy="79" rx="9" ry="8" fill="#f2c592" stroke="#3b2b45" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/><ellipse cx="72" cy="80.5" rx="3.6" ry="3" fill="#ff8fa8"/></g>
+<g id="left"><ellipse cx="17" cy="63" rx="9" ry="8" fill="#f2c592" stroke="#3b2b45" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/><ellipse cx="17" cy="64.5" rx="3.6" ry="3" fill="#ff8fa8"/><ellipse cx="72" cy="80" rx="9" ry="8" fill="#f2c592" stroke="#3b2b45" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/><ellipse cx="72" cy="81.5" rx="3.6" ry="3" fill="#ff8fa8"/></g>
+<g id="right"><ellipse cx="28" cy="80" rx="9" ry="8" fill="#f2c592" stroke="#3b2b45" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/><ellipse cx="28" cy="81.5" rx="3.6" ry="3" fill="#ff8fa8"/><ellipse cx="83" cy="63" rx="9" ry="8" fill="#f2c592" stroke="#3b2b45" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/><ellipse cx="83" cy="64.5" rx="3.6" ry="3" fill="#ff8fa8"/></g>
+</svg>

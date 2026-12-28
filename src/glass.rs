@@ -1,0 +1,1761 @@
+use crate::dock::Dib;
+use std::sync::OnceLock;
+use std::time::Instant;
+use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::Win32::Graphics::Dwm::DwmFlush;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetWindowRect, IsIconic, IsWindowVisible, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE,
+    WDA_NONE,
+};
+
+pub const DRAG_INTERVAL_MS: u32 = 16;
+pub const STILL_INTERVAL_MS: u32 = 1_000;
+const DRAG_CAPTURE_STEP: i32 = 2;
+
+struct DragSource {
+    region: RECT,
+    step: i32,
+    dib: Dib,
+}
+
+pub struct Sampler {
+    buffer: Option<Dib>,
+    snapshot: Option<Snapshot>,
+    scratch: Vec<u32>,
+    temp: Vec<u32>,
+    frosted: Vec<u32>,
+    region: Option<RECT>,
+    drag_source: Option<DragSource>,
+    revision: u64,
+}
+
+impl Sampler {
+    pub fn new() -> Self {
+        Self {
+            buffer: None,
+            snapshot: None,
+            scratch: Vec::new(),
+            temp: Vec::new(),
+            frosted: Vec::new(),
+            region: None,
+            drag_source: None,
+            revision: 0,
+        }
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn update(
+        &mut self,
+        origin: POINT,
+        width: i32,
+        surface_height: i32,
+        monitor: RECT,
+        scale: f32,
+    ) -> bool {
+        let strip_height = surface_height.min((56.0 * scale).round() as i32);
+        let panel_bottom = origin.y + surface_height;
+        let above = origin.y - monitor.top;
+        let below = monitor.bottom - panel_bottom;
+        let (source_y, height) = if above >= strip_height || above >= below {
+            let height = strip_height.min(above);
+            (origin.y - height, height)
+        } else {
+            (panel_bottom, strip_height.min(below))
+        };
+        if width <= 0 || height <= 0 {
+            return self.clear();
+        }
+        self.size_buffer(width, height);
+        let Some(buffer) = &mut self.buffer else {
+            return self.clear();
+        };
+        unsafe {
+            let desktop = GetDC(None);
+            if desktop.is_invalid() {
+                return self.clear();
+            }
+            // The adjacent strip gives the glass a live source without
+            // copying its own icons and highlights back into the next frame.
+            let copied = BitBlt(
+                buffer.dc,
+                0,
+                0,
+                width,
+                height,
+                Some(desktop),
+                origin.x,
+                source_y,
+                SRCCOPY,
+            );
+            let _ = GdiFlush();
+            ReleaseDC(None, desktop);
+            if copied.is_err() {
+                return self.clear();
+            }
+        }
+        self.finish(surface_height, 0, scale)
+    }
+
+    pub fn update_region(
+        &mut self,
+        surface: RECT,
+        cover: Option<RECT>,
+        monitor: RECT,
+        scale: f32,
+    ) -> bool {
+        let pad = (20.0 * scale).round() as i32;
+        let region = RECT {
+            left: surface.left - pad,
+            top: surface.top - pad,
+            right: surface.right + pad,
+            bottom: surface.bottom + pad,
+        };
+        let width = region.right - region.left;
+        let height = region.bottom - region.top;
+        self.size_buffer(width, height);
+        let Some(buffer) = self.buffer.as_mut() else {
+            return self.clear();
+        };
+        let visible = intersection(region, monitor).unwrap_or(region);
+        let covered = cover.and_then(|cover| intersection(visible, cover));
+        if let Some(hole) = covered {
+            let copied = if let Some(drag) = self.drag_source.as_mut() {
+                let (dw, dh) = (drag.dib.width, drag.dib.height);
+                copy_region_stepped(
+                    buffer,
+                    region,
+                    drag.dib.pixels(),
+                    drag.region,
+                    dw,
+                    dh,
+                    drag.step,
+                    hole,
+                )
+            } else if let Some((source_region, frame)) = self.region.zip(self.snapshot.as_ref()) {
+                copy_region(buffer, region, frame.pixels.as_slice(), source_region, hole)
+            } else {
+                false
+            };
+            if !copied {
+                return false;
+            }
+        }
+        if !read_screen(buffer, region, visible, covered) {
+            return false;
+        }
+        // Extend the nearest display pixels if the panel sits against a monitor edge.
+        if visible != region {
+            let pixels = buffer.pixels();
+            for y in region.top..region.bottom {
+                for x in region.left..region.right {
+                    let src_x = x.clamp(visible.left, visible.right - 1) - region.left;
+                    let src_y = y.clamp(visible.top, visible.bottom - 1) - region.top;
+                    let dst = ((y - region.top) * width + x - region.left) as usize;
+                    pixels[dst] = pixels[(src_y * width + src_x) as usize];
+                }
+            }
+        }
+        let changed = self.finish(surface.bottom - surface.top, pad, scale);
+        self.region = self.snapshot.as_ref().map(|_| region);
+        changed
+    }
+
+    pub fn begin_drag(&mut self, monitor: RECT, cover: RECT) {
+        let Some((region, frame)) = self.region.zip(self.snapshot.as_ref()) else {
+            return;
+        };
+        let Some(covered) = intersection(monitor, cover) else {
+            return;
+        };
+        if intersection(covered, region) != Some(covered) {
+            return;
+        }
+        let step = DRAG_CAPTURE_STEP;
+        let (dib_w, dib_h) = drag_capture_size(monitor, step);
+        if dib_w <= 0 || dib_h <= 0 {
+            return;
+        }
+        let Ok(mut dib) = Dib::new(dib_w, dib_h) else {
+            return;
+        };
+        // Capture only the active monitor at half resolution (matching drag_frame's 2x stride)
+        // instead of allocating a full virtual-desktop bitmap across all monitors.
+        if read_screen_scaled(&dib, monitor)
+            && copy_region_downsampled(&mut dib, monitor, step, &frame.pixels, region, covered)
+        {
+            self.drag_source = Some(DragSource {
+                region: monitor,
+                step,
+                dib,
+            });
+        }
+    }
+
+    pub fn end_drag(&mut self) {
+        self.drag_source = None;
+    }
+
+    pub fn drag_frame(&mut self, surface: RECT, monitor: RECT, scale: f32) -> Option<Snapshot> {
+        let drag = self.drag_source.as_mut()?;
+        let visible = intersection(drag.region, monitor).unwrap_or(drag.region);
+        let width = (surface.right - surface.left + 1) / 2;
+        let height = (surface.bottom - surface.top + 1) / 2;
+        let (dw, dh) = (drag.dib.width, drag.dib.height);
+        let pixels = sample_drag_region_stepped(
+            drag.dib.pixels(),
+            drag.region,
+            dw,
+            dh,
+            drag.step,
+            surface,
+            visible,
+        );
+        crate::perf::record_capture(true, true);
+        Some(Snapshot {
+            width,
+            height,
+            surface_height: height,
+            pad: 0,
+            blurred: blur(
+                &pixels,
+                width as usize,
+                height as usize,
+                (2.0 * scale).round().max(1.0) as usize,
+            ),
+            pixels,
+        })
+    }
+
+    fn size_buffer(&mut self, width: i32, height: i32) {
+        if self
+            .buffer
+            .as_ref()
+            .is_none_or(|dib| dib.width != width || dib.height != height)
+        {
+            self.buffer = Dib::new(width, height).ok();
+        }
+    }
+
+    fn finish(&mut self, surface_height: i32, pad: i32, scale: f32) -> bool {
+        let Some(buffer) = self.buffer.as_mut() else {
+            return self.clear();
+        };
+        let (width, height) = (buffer.width, buffer.height);
+        let pixels = buffer.pixels();
+        // Failed or protected sources can yield black pixels. Avoid magnifying a blank frame.
+        let looks_blank = pixels.iter().step_by(41).all(|pixel| pixel & 0xffffff == 0);
+        if pad == 0 && looks_blank {
+            let cleared = self.clear();
+            crate::perf::record_capture(cleared, false);
+            return cleared;
+        }
+        if self.snapshot.as_ref().is_some_and(|frame| {
+            frame.width == width
+                && frame.height == height
+                && frame.surface_height == surface_height
+                && frame.pad == pad
+                && frames_equal_rgb(&frame.pixels, pixels)
+        }) {
+            crate::perf::record_capture(false, false);
+            return false;
+        }
+        let blur_radius = (4.0 * scale).round().max(1.0) as usize;
+        let mut frame = self.snapshot.take().unwrap_or_else(|| Snapshot {
+            width,
+            height,
+            surface_height,
+            pad,
+            pixels: Vec::new(),
+            blurred: Vec::new(),
+        });
+        frame.width = width;
+        frame.height = height;
+        frame.surface_height = surface_height;
+        frame.pad = pad;
+        frame.pixels.resize(pixels.len(), 0);
+        frame.pixels.copy_from_slice(pixels);
+        blur_into(
+            &frame.pixels,
+            &mut self.scratch,
+            &mut frame.blurred,
+            width as usize,
+            height as usize,
+            blur_radius,
+        );
+        self.snapshot = Some(frame);
+        self.revision = self.revision.wrapping_add(1);
+        crate::perf::record_capture(true, true);
+        true
+    }
+
+    pub fn clear(&mut self) -> bool {
+        self.region = None;
+        self.end_drag();
+        let had = self.snapshot.take().is_some();
+        if had {
+            self.revision = self.revision.wrapping_add(1);
+        }
+        had
+    }
+
+    /// Release retained DIBs and scratch pixel buffers when the owning window has stayed hidden.
+    pub fn release_buffers(&mut self) -> bool {
+        let had = self.buffer.is_some()
+            || self.snapshot.is_some()
+            || self.drag_source.is_some()
+            || self.scratch.capacity() > 0
+            || self.temp.capacity() > 0
+            || self.frosted.capacity() > 0;
+        self.buffer = None;
+        self.region = None;
+        self.end_drag();
+        if self.snapshot.take().is_some() {
+            self.revision = self.revision.wrapping_add(1);
+        }
+        self.scratch = Vec::new();
+        self.temp = Vec::new();
+        self.frosted = Vec::new();
+        had
+    }
+
+    /// The snapshot blurred further, so large panels never leave the text
+    /// behind them readable.
+    pub fn frosted(&self, scale: f32) -> Option<Snapshot> {
+        let frame = self.snapshot.as_ref()?;
+        let (width, height) = (frame.width as usize, frame.height as usize);
+        let radius = (7.0 * scale).round().max(1.0) as usize;
+        let blurred = blur(&frame.blurred, width, height, radius);
+        Some(Snapshot {
+            width: frame.width,
+            height: frame.height,
+            surface_height: frame.surface_height,
+            pad: frame.pad,
+            blurred: blur(&blurred, width, height, radius),
+            pixels: frame.pixels.clone(),
+        })
+    }
+
+    fn frosted_view(&mut self, scale: f32) -> Option<SnapshotView<'_>> {
+        let frame = self.snapshot.as_ref()?;
+        let (width, height) = (frame.width as usize, frame.height as usize);
+        let radius = (7.0 * scale).round().max(1.0) as usize;
+        blur_into(
+            &frame.blurred,
+            &mut self.scratch,
+            &mut self.temp,
+            width,
+            height,
+            radius,
+        );
+        blur_into(
+            &self.temp,
+            &mut self.scratch,
+            &mut self.frosted,
+            width,
+            height,
+            radius,
+        );
+        Some(SnapshotView {
+            width: frame.width,
+            height: frame.height,
+            surface_height: frame.surface_height,
+            pad: frame.pad,
+            pixels: &frame.pixels,
+            blurred: &self.frosted,
+        })
+    }
+
+    pub fn frame(&self) -> Option<&Snapshot> {
+        self.snapshot.as_ref()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RenderKey {
+    dark: bool,
+    width: i32,
+    height: i32,
+    scale_bits: u32,
+    radius_bits: u32,
+    sidebar_divider: Option<i32>,
+    reduced_density: bool,
+}
+
+struct ScopedAffinity(HWND);
+
+impl Drop for ScopedAffinity {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = SetWindowDisplayAffinity(self.0, WDA_NONE);
+        }
+    }
+}
+
+/// Shared live-glass surface controller for panels and popups.
+///
+/// Holds `WDA_EXCLUDEFROMCAPTURE` only while actively dragging, and turns it on
+/// around a single `DwmFlush` + `BitBlt` for stationary refreshes so user
+/// screenshots always include the window.
+pub struct LiveGlass {
+    sampler: Sampler,
+    image: Option<Dib>,
+    key: Option<RenderKey>,
+    dragging: bool,
+    affinity_held: bool,
+    affinity_hwnd: Option<HWND>,
+    last_drag_step: Option<Instant>,
+}
+
+impl LiveGlass {
+    pub fn new() -> Self {
+        Self {
+            sampler: Sampler::new(),
+            image: None,
+            key: None,
+            dragging: false,
+            affinity_held: false,
+            affinity_hwnd: None,
+            last_drag_step: None,
+        }
+    }
+
+    pub fn image(&self) -> Option<&Dib> {
+        self.image.as_ref()
+    }
+
+    pub fn has_image(&self) -> bool {
+        self.image.is_some()
+    }
+
+    pub fn is_dragging(&self) -> bool {
+        self.dragging
+    }
+
+    pub fn drag_ready(&self) -> bool {
+        self.last_drag_step
+            .is_none_or(|t| t.elapsed().as_millis() >= u128::from(DRAG_INTERVAL_MS))
+    }
+
+    pub fn begin_drag(&mut self, hwnd: HWND, current_bounds: RECT) {
+        if self.dragging {
+            return;
+        }
+        self.dragging = true;
+        self.last_drag_step = None;
+        let excluded = unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE).is_ok() };
+        if excluded {
+            self.affinity_held = true;
+            self.affinity_hwnd = Some(hwnd);
+            if unsafe { IsWindowVisible(hwnd).as_bool() } {
+                unsafe {
+                    let _ = DwmFlush();
+                }
+            }
+        } else {
+            self.affinity_held = false;
+            self.affinity_hwnd = None;
+            if let Some(monitor) = monitor_rect_for(current_bounds) {
+                self.sampler.begin_drag(monitor, current_bounds);
+            }
+        }
+    }
+
+    pub fn end_drag(&mut self, hwnd: HWND) {
+        self.dragging = false;
+        self.last_drag_step = None;
+        if self.affinity_held {
+            self.affinity_held = false;
+            let target = self.affinity_hwnd.take().unwrap_or(hwnd);
+            unsafe {
+                let _ = SetWindowDisplayAffinity(target, WDA_NONE);
+            }
+        } else {
+            self.affinity_hwnd = None;
+        }
+        self.sampler.end_drag();
+    }
+
+    pub fn clear(&mut self, hwnd: HWND) -> bool {
+        self.end_drag(hwnd);
+        self.sampler.clear();
+        self.key = None;
+        self.image.take().is_some()
+    }
+
+    /// Free all glass bitmaps and scratch buffers after the owning window stays hidden.
+    pub fn release_buffers(&mut self, hwnd: HWND) -> bool {
+        self.end_drag(hwnd);
+        let sampler_freed = self.sampler.release_buffers();
+        self.key = None;
+        let image_freed = self.image.take().is_some();
+        sampler_freed || image_freed
+    }
+
+    pub fn capture(
+        &mut self,
+        hwnd: HWND,
+        rect: RECT,
+        disabled: bool,
+        scale: f32,
+        radius: f32,
+        sidebar_divider: Option<i32>,
+    ) -> bool {
+        let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
+        if disabled || width <= 0 || height <= 0 {
+            self.sampler.clear();
+            self.key = None;
+            return self.image.take().is_some();
+        }
+        if unsafe { IsIconic(hwnd).as_bool() } {
+            return false;
+        }
+        if self.dragging {
+            self.last_drag_step = Some(Instant::now());
+        }
+        let Some(monitor) = monitor_rect_for(rect) else {
+            return false;
+        };
+
+        // Fallback when SetWindowDisplayAffinity failed during drag: keep
+        // today's pre-drag desktop snapshot behaviour.
+        if self.dragging
+            && !self.affinity_held
+            && let Some(drag_frame) = self.sampler.drag_frame(rect, monitor, scale)
+        {
+            let Some(dib) = ensure_dib(&mut self.image, width, height) else {
+                return false;
+            };
+            render_liquid_view(
+                dib.pixels(),
+                width,
+                height,
+                Some(drag_frame.as_view()),
+                scale,
+                scale * 0.5,
+                radius,
+                sidebar_divider,
+                true,
+            );
+            self.key = None;
+            return true;
+        }
+
+        let visible = unsafe { IsWindowVisible(hwnd).as_bool() };
+        let updated = if !visible || self.affinity_held {
+            self.sampler.update_region(rect, None, monitor, scale)
+        } else if unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE).is_ok() } {
+            let _reset = ScopedAffinity(hwnd);
+            unsafe {
+                let _ = DwmFlush();
+            }
+            self.sampler.update_region(rect, None, monitor, scale)
+        } else {
+            let cover = unsafe {
+                let mut current = RECT::default();
+                GetWindowRect(hwnd, &mut current).is_ok().then_some(current)
+            };
+            self.sampler.update_region(rect, cover, monitor, scale)
+        };
+
+        let reduced_density =
+            self.dragging && (width as usize).saturating_mul(height as usize) > 1_500_000;
+        let next_key = RenderKey {
+            dark: crate::theme::is_dark(),
+            width,
+            height,
+            scale_bits: scale.to_bits(),
+            radius_bits: radius.to_bits(),
+            sidebar_divider,
+            reduced_density,
+        };
+        if !updated
+            && self.key == Some(next_key)
+            && self
+                .image
+                .as_ref()
+                .is_some_and(|dib| dib.width == width && dib.height == height)
+        {
+            return false;
+        }
+
+        let frame = self.sampler.frosted_view(scale);
+        if frame.is_none() && sidebar_divider.is_none() {
+            self.key = None;
+            return self.image.take().is_some();
+        }
+        let Some(dib) = ensure_dib(&mut self.image, width, height) else {
+            return false;
+        };
+        render_liquid_view(
+            dib.pixels(),
+            width,
+            height,
+            frame,
+            scale,
+            scale,
+            radius,
+            sidebar_divider,
+            reduced_density,
+        );
+        self.key = Some(next_key);
+        true
+    }
+}
+
+impl Drop for LiveGlass {
+    fn drop(&mut self) {
+        if self.affinity_held
+            && let Some(hwnd) = self.affinity_hwnd.take()
+        {
+            unsafe {
+                let _ = SetWindowDisplayAffinity(hwnd, WDA_NONE);
+            }
+        }
+    }
+}
+
+fn ensure_dib(slot: &mut Option<Dib>, width: i32, height: i32) -> Option<&mut Dib> {
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    if slot
+        .as_ref()
+        .is_none_or(|dib| dib.width != width || dib.height != height)
+    {
+        *slot = Dib::new(width, height).ok();
+    }
+    slot.as_mut()
+}
+
+fn monitor_rect_for(rect: RECT) -> Option<RECT> {
+    let center = POINT {
+        x: rect.left + (rect.right - rect.left) / 2,
+        y: rect.top + (rect.bottom - rect.top) / 2,
+    };
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        let monitor = MonitorFromPoint(center, MONITOR_DEFAULTTONEAREST);
+        GetMonitorInfoW(monitor, &mut info)
+            .as_bool()
+            .then_some(info.rcMonitor)
+    }
+}
+
+fn drag_capture_size(monitor: RECT, step: i32) -> (i32, i32) {
+    let step = step.max(1);
+    let width = (monitor.right - monitor.left).max(0);
+    let height = (monitor.bottom - monitor.top).max(0);
+    ((width + step - 1) / step, (height + step - 1) / step)
+}
+
+fn frames_equal_rgb(a: &[u32], b: &[u32]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    // Fast strided probe rejects changed frames in ~1/37th the work before checking exact match.
+    if !a
+        .iter()
+        .step_by(37)
+        .zip(b.iter().step_by(37))
+        .all(|(x, y)| (x ^ y) & 0xffffff == 0)
+    {
+        return false;
+    }
+    a.iter().zip(b.iter()).all(|(x, y)| (x ^ y) & 0xffffff == 0)
+}
+
+fn read_screen_scaled(buffer: &Dib, source: RECT) -> bool {
+    let src_w = source.right - source.left;
+    let src_h = source.bottom - source.top;
+    if src_w <= 0 || src_h <= 0 || buffer.width <= 0 || buffer.height <= 0 {
+        return false;
+    }
+    unsafe {
+        let desktop = GetDC(None);
+        if desktop.is_invalid() {
+            return false;
+        }
+        let _ = SetStretchBltMode(buffer.dc, HALFTONE);
+        let copied = StretchBlt(
+            buffer.dc,
+            0,
+            0,
+            buffer.width,
+            buffer.height,
+            Some(desktop),
+            source.left,
+            source.top,
+            src_w,
+            src_h,
+            SRCCOPY,
+        )
+        .as_bool();
+        let _ = GdiFlush();
+        ReleaseDC(None, desktop);
+        copied
+    }
+}
+
+#[cfg(test)]
+fn sample_drag_region(pixels: &[u32], desktop: RECT, surface: RECT, visible: RECT) -> Vec<u32> {
+    sample_drag_region_stepped(
+        pixels,
+        desktop,
+        desktop.right - desktop.left,
+        desktop.bottom - desktop.top,
+        1,
+        surface,
+        visible,
+    )
+}
+
+fn sample_drag_region_stepped(
+    pixels: &[u32],
+    source_rect: RECT,
+    source_width: i32,
+    source_height: i32,
+    source_step: i32,
+    surface: RECT,
+    visible: RECT,
+) -> Vec<u32> {
+    let step = source_step.max(1);
+    let max_x = (source_width - 1).max(0);
+    let max_y = (source_height - 1).max(0);
+    let mut region = Vec::with_capacity(
+        (((surface.right - surface.left + 1) / 2) * ((surface.bottom - surface.top + 1) / 2))
+            as usize,
+    );
+    if pixels.is_empty() || source_width <= 0 || source_height <= 0 {
+        return region;
+    }
+    // Sample in desktop coordinates so a fixed feature stays in the same place
+    // on screen as the glass moves over it.
+    for y in (surface.top..surface.bottom).step_by(2) {
+        let sy =
+            ((y.clamp(visible.top, visible.bottom - 1) - source_rect.top) / step).clamp(0, max_y);
+        let row = sy * source_width;
+        for x in (surface.left..surface.right).step_by(2) {
+            let sx = ((x.clamp(visible.left, visible.right - 1) - source_rect.left) / step)
+                .clamp(0, max_x);
+            region.push(pixels[(row + sx) as usize]);
+        }
+    }
+    region
+}
+
+fn copy_region_downsampled(
+    buffer: &mut Dib,
+    target: RECT,
+    step: i32,
+    pixels: &[u32],
+    source: RECT,
+    region: RECT,
+) -> bool {
+    if intersection(region, source) != Some(region) || step <= 0 {
+        return false;
+    }
+    let source_width = source.right - source.left;
+    let source_height = source.bottom - source.top;
+    if source_width <= 0 || source_height <= 0 || buffer.width <= 0 || buffer.height <= 0 {
+        return false;
+    }
+    let target_width = buffer.width;
+    let target_height = buffer.height;
+    let target_pixels = buffer.pixels();
+    let dst_left = ((region.left - target.left) / step).clamp(0, target_width);
+    let dst_right = ((region.right - target.left + step - 1) / step).clamp(0, target_width);
+    let dst_top = ((region.top - target.top) / step).clamp(0, target_height);
+    let dst_bottom = ((region.bottom - target.top + step - 1) / step).clamp(0, target_height);
+    for dy in dst_top..dst_bottom {
+        let sy = (target.top + dy * step - source.top).clamp(0, source_height - 1);
+        for dx in dst_left..dst_right {
+            let sx = (target.left + dx * step - source.left).clamp(0, source_width - 1);
+            target_pixels[(dy * target_width + dx) as usize] =
+                pixels[(sy * source_width + sx) as usize];
+        }
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn copy_region_stepped(
+    buffer: &mut Dib,
+    target: RECT,
+    pixels: &[u32],
+    source: RECT,
+    source_width: i32,
+    source_height: i32,
+    step: i32,
+    region: RECT,
+) -> bool {
+    if intersection(region, source) != Some(region)
+        || source_width <= 0
+        || source_height <= 0
+        || step <= 0
+    {
+        return false;
+    }
+    let target_width = buffer.width;
+    let target_pixels = buffer.pixels();
+    for y in region.top..region.bottom {
+        let sy = ((y - source.top) / step).clamp(0, source_height - 1);
+        let to_row = (y - target.top) * target_width;
+        for x in region.left..region.right {
+            let sx = ((x - source.left) / step).clamp(0, source_width - 1);
+            target_pixels[(to_row + x - target.left) as usize] =
+                pixels[(sy * source_width + sx) as usize];
+        }
+    }
+    true
+}
+
+fn copy_region(buffer: &mut Dib, target: RECT, pixels: &[u32], source: RECT, region: RECT) -> bool {
+    if intersection(region, source) != Some(region) {
+        return false;
+    }
+    let source_width = source.right - source.left;
+    let target_width = buffer.width;
+    let target_pixels = buffer.pixels();
+    let length = (region.right - region.left) as usize;
+    for y in region.top..region.bottom {
+        let from = ((y - source.top) * source_width + region.left - source.left) as usize;
+        let to = ((y - target.top) * target_width + region.left - target.left) as usize;
+        target_pixels[to..to + length].copy_from_slice(&pixels[from..from + length]);
+    }
+    true
+}
+
+fn read_screen(buffer: &Dib, region: RECT, visible: RECT, covered: Option<RECT>) -> bool {
+    let pieces = if let Some(hole) = covered {
+        [
+            RECT {
+                bottom: hole.top,
+                ..visible
+            },
+            RECT {
+                top: hole.bottom,
+                ..visible
+            },
+            RECT {
+                top: hole.top,
+                bottom: hole.bottom,
+                right: hole.left,
+                ..visible
+            },
+            RECT {
+                top: hole.top,
+                bottom: hole.bottom,
+                left: hole.right,
+                ..visible
+            },
+        ]
+    } else {
+        [visible, RECT::default(), RECT::default(), RECT::default()]
+    };
+    unsafe {
+        let desktop = GetDC(None);
+        if desktop.is_invalid() {
+            return false;
+        }
+        let copied = pieces.into_iter().all(|rect| {
+            rect.right <= rect.left
+                || rect.bottom <= rect.top
+                || BitBlt(
+                    buffer.dc,
+                    rect.left - region.left,
+                    rect.top - region.top,
+                    rect.right - rect.left,
+                    rect.bottom - rect.top,
+                    Some(desktop),
+                    rect.left,
+                    rect.top,
+                    SRCCOPY,
+                )
+                .is_ok()
+        });
+        let _ = GdiFlush();
+        ReleaseDC(None, desktop);
+        copied
+    }
+}
+
+fn intersection(a: RECT, b: RECT) -> Option<RECT> {
+    let rect = RECT {
+        left: a.left.max(b.left),
+        top: a.top.max(b.top),
+        right: a.right.min(b.right),
+        bottom: a.bottom.min(b.bottom),
+    };
+    (rect.left < rect.right && rect.top < rect.bottom).then_some(rect)
+}
+
+#[derive(Clone, Copy)]
+struct SnapshotView<'a> {
+    width: i32,
+    height: i32,
+    surface_height: i32,
+    pad: i32,
+    pixels: &'a [u32],
+    blurred: &'a [u32],
+}
+
+impl SnapshotView<'_> {
+    #[inline]
+    fn color(self, x: f32, y: f32, sharp: bool) -> [u8; 3] {
+        let pad = self.pad as f32;
+        let x = (pad + x).round().clamp(0.0, (self.width - 1) as f32) as usize;
+        let scale = (self.height - 2 * self.pad) as f32 / self.surface_height as f32;
+        let y = (pad + y * scale)
+            .round()
+            .clamp(0.0, (self.height - 1) as f32) as usize;
+        let index = y * self.width as usize + x;
+        rgb(if sharp {
+            self.pixels[index]
+        } else {
+            self.blurred[index]
+        })
+    }
+}
+
+pub struct Snapshot {
+    width: i32,
+    height: i32,
+    surface_height: i32,
+    pad: i32,
+    pixels: Vec<u32>,
+    blurred: Vec<u32>,
+}
+
+impl Snapshot {
+    #[inline]
+    fn as_view(&self) -> SnapshotView<'_> {
+        SnapshotView {
+            width: self.width,
+            height: self.height,
+            surface_height: self.surface_height,
+            pad: self.pad,
+            pixels: &self.pixels,
+            blurred: &self.blurred,
+        }
+    }
+
+    #[inline]
+    fn color(&self, x: f32, y: f32, sharp: bool) -> [u8; 3] {
+        self.as_view().color(x, y, sharp)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub struct Material {
+    pub scale: f32,
+    pub contrast: bool,
+    pub opacity: u8,
+    pub tint: u8,
+}
+
+impl Material {
+    /// Light liquid glass for panels: the desktop shows through gently
+    /// magnified, still recognisable under a thin veil that thickens only over
+    /// dark backgrounds. It bends and splits colour at the rim and catches a
+    /// sheen from the upper left.
+    pub fn liquid(
+        self,
+        frame: &Snapshot,
+        point: [f32; 2],
+        bounds: [f32; 4],
+        radius: f32,
+    ) -> [u8; 3] {
+        let color = liquid_at(self.scale, frame.as_view(), point, bounds, radius);
+        if crate::theme::is_dark() {
+            crate::theme::dark_glass(color)
+        } else {
+            color
+        }
+    }
+
+    pub fn shade(
+        self,
+        frame: Option<&Snapshot>,
+        [x, y]: [f32; 2],
+        bounds: [f32; 4],
+        radius: f32,
+    ) -> ([u8; 3], u8, f32) {
+        let d = distance([x, y], bounds, radius);
+        if d > 1.0 {
+            return ([0; 3], 0, d);
+        }
+        let depth = ((y - bounds[1]) / (bounds[3] - bounds[1])).clamp(0.0, 1.0);
+        let line = (1.1 - (d + 0.45).abs()).clamp(0.0, 1.0);
+        if self.contrast {
+            return (mix([0, 0, 0], [255; 3], line), 255, d);
+        }
+        let tint = f32::from(self.tint) / 100.0;
+        let ink = mix([17, 23, 32], [19, 36, 43], tint * 0.50);
+        let opacity = f32::from(self.opacity) / 100.0;
+        if let Some(frame) = frame {
+            let rim = (1.0 - ((d + 2.8).abs() / 3.8)).clamp(0.0, 1.0);
+            let softened = frame.color(x * self.scale, y * self.scale, false);
+            let source = if rim > 0.0 {
+                // Pull the sharp sample inward along the edge normal only in the rim.
+                let shift = 8.0 * rim * rim;
+                let nx =
+                    distance([x + 0.5, y], bounds, radius) - distance([x - 0.5, y], bounds, radius);
+                let ny =
+                    distance([x, y + 0.5], bounds, radius) - distance([x, y - 0.5], bounds, radius);
+                let refracted = frame.color(
+                    (x - nx * shift) * self.scale,
+                    (y - ny * shift) * self.scale,
+                    true,
+                );
+                mix(softened, refracted, rim * 0.90)
+            } else {
+                softened
+            };
+            let center = mix(source, ink, (0.10 + 0.26 * opacity) * (1.0 - rim * 0.78));
+            let highlight = line * (0.30 - depth * 0.18);
+            (mix(center, [235, 247, 255], highlight), 255, d)
+        } else {
+            let color = mix(ink, [229, 241, 248], line * (0.40 - 0.21 * depth));
+            let alpha = (0.25 + 0.64 * opacity) * 255.0;
+            (color, alpha.round() as u8, d)
+        }
+    }
+}
+
+pub fn rgb(pixel: u32) -> [u8; 3] {
+    [(pixel >> 16) as u8, (pixel >> 8) as u8, pixel as u8]
+}
+
+pub fn packed([r, g, b]: [u8; 3]) -> u32 {
+    (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b)
+}
+
+pub fn mix(a: [u8; 3], b: [u8; 3], weight: f32) -> [u8; 3] {
+    std::array::from_fn(|i| {
+        (f32::from(a[i]) * (1.0 - weight) + f32::from(b[i]) * weight).round() as u8
+    })
+}
+
+#[inline]
+pub fn distance([x, y]: [f32; 2], [l, t, r, b]: [f32; 4], radius: f32) -> f32 {
+    let dx = (x - (l + r) * 0.5).abs() - (r - l) * 0.5 + radius;
+    let dy = (y - (t + b) * 0.5).abs() - (b - t) * 0.5 + radius;
+    if dx > 0.0 && dy > 0.0 {
+        (dx * dx + dy * dy).sqrt() - radius
+    } else {
+        dx.max(dy) - radius
+    }
+}
+
+/// How far in from the edge the glass bends and splits colour.
+const BEVEL: f32 = 30.0;
+
+/// Light liquid glass for panels: the desktop shows through gently magnified
+/// and still recognisable, under a thin veil that thickens only over dark
+/// backdrops. It bends and splits colour at the rim and catches a sheen from
+/// the upper left.
+#[inline]
+fn glass_pixel(source: [u8; 3], bevel: f32, t: f32) -> [u8; 3] {
+    let luma =
+        (u32::from(source[0]) * 54 + u32::from(source[1]) * 183 + u32::from(source[2]) * 19) / 256;
+    let vivid = source.map(|channel| {
+        (luma as f32 + (f32::from(channel) - luma as f32) * 1.6).clamp(0.0, 255.0) as u8
+    });
+    // Dark backdrops get a thicker veil so dark text on top stays readable.
+    let dark = 1.0 - luma as f32 / 255.0;
+    let veil = (0.30 + 0.34 * dark) * (1.0 - 0.55 * bevel * bevel);
+    let glass = mix(vivid, [246, 248, 255], veil);
+    // The far corner sinks slightly, which gives the slab its depth.
+    let sheen = 0.20 * (1.0 - (t / 0.55).min(1.0)).powi(2);
+    let depth = 0.07 * ((t - 0.55) / 0.45).clamp(0.0, 1.0);
+    mix(mix(glass, [255; 3], sheen), [150, 165, 200], depth)
+}
+
+/// A thick lens: the whole pane magnifies, more towards the edges.
+#[inline]
+fn lens([x, y]: [f32; 2], [left, top, right, bottom]: [f32; 4]) -> [f32; 2] {
+    let (cx, cy) = ((left + right) * 0.5, (top + bottom) * 0.5);
+    let (dx, dy) = (
+        (x - cx) / ((right - left) * 0.5),
+        (y - cy) / ((bottom - top) * 0.5),
+    );
+    let pull = 0.05 * ((dx * dx + dy * dy) * 0.5).min(1.0);
+    [x - (x - cx) * pull, y - (y - cy) * pull]
+}
+
+#[inline]
+fn diagonal([x, y]: [f32; 2], [left, top, right, bottom]: [f32; 4]) -> f32 {
+    (((x - left) / (right - left) + (y - top) / (bottom - top)) * 0.5).clamp(0.0, 1.0)
+}
+
+#[inline]
+fn interior_at(scale: f32, frame: SnapshotView<'_>, point: [f32; 2], bounds: [f32; 4]) -> [u8; 3] {
+    let [lx, ly] = lens(point, bounds);
+    // Only the blurred backdrop: a sharp copy would leave readable ghost text.
+    let source = frame.color(lx * scale, ly * scale, false);
+    glass_pixel(source, 0.0, diagonal(point, bounds))
+}
+
+#[inline]
+fn liquid_at(
+    scale: f32,
+    frame: SnapshotView<'_>,
+    [x, y]: [f32; 2],
+    bounds: [f32; 4],
+    radius: f32,
+) -> [u8; 3] {
+    let edge = distance([x, y], bounds, radius);
+    let inset = (-edge).max(0.0);
+    if inset >= BEVEL {
+        return interior_at(scale, frame, [x, y], bounds);
+    }
+    let bevel = (1.0 - inset / BEVEL).clamp(0.0, 1.0);
+    let sample = |sx: f32, sy: f32, sharp| frame.color(sx * scale, sy * scale, sharp);
+    let nx = distance([x + 0.5, y], bounds, radius) - distance([x - 0.5, y], bounds, radius);
+    let ny = distance([x, y + 0.5], bounds, radius) - distance([x, y - 0.5], bounds, radius);
+    let [lx, ly] = lens([x, y], bounds);
+    let mut source = sample(lx, ly, false);
+    let bend = 34.0 * bevel * bevel;
+    let split = [1.14, 1.0, 0.86]
+        .map(|spread| sample(lx - nx * bend * spread, ly - ny * bend * spread, true));
+    source = mix(source, [split[0][0], split[1][1], split[2][2]], bevel);
+    let glass = glass_pixel(source, bevel, diagonal([x, y], bounds));
+    // Light from the upper left, with a weaker return on the far edge.
+    let facing = (nx * 0.55 + ny * 0.83).abs();
+    let rim = (1.0 - (inset - 1.0).abs() / 1.4).max(0.0) * (0.30 + 0.70 * facing);
+    let halo = (1.0 - inset / 14.0).clamp(0.0, 1.0).powi(2) * 0.2;
+    mix(glass, [255; 3], (rim + halo).min(1.0))
+}
+
+pub fn render_liquid(
+    pixels: &mut [u32],
+    width: i32,
+    height: i32,
+    frame: &Snapshot,
+    scale: f32,
+    radius: f32,
+) {
+    render_liquid_view(
+        pixels,
+        width,
+        height,
+        Some(frame.as_view()),
+        scale,
+        scale,
+        radius,
+        None,
+        false,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_liquid_view(
+    pixels: &mut [u32],
+    width: i32,
+    height: i32,
+    frame: Option<SnapshotView<'_>>,
+    layout_scale: f32,
+    sample_scale: f32,
+    radius: f32,
+    sidebar_divider: Option<i32>,
+    reduced_density: bool,
+) {
+    if width <= 0 || height <= 0 {
+        return;
+    }
+    let w = width as usize;
+    let h = height as usize;
+    let inv_scale = 1.0 / layout_scale;
+    let bounds = [
+        0.0,
+        0.0,
+        width as f32 * inv_scale,
+        height as f32 * inv_scale,
+    ];
+    let direct_view = frame.filter(|view| {
+        (layout_scale - sample_scale).abs() <= 1e-5
+            && view.pad >= 0
+            && view.width - 2 * view.pad == width
+            && view.height - 2 * view.pad == height
+            && view.surface_height == height
+    });
+    let safe_x = ((radius.max(BEVEL) * layout_scale).ceil() as usize + 1).min(w / 2);
+    let safe_y = ((BEVEL * layout_scale).ceil() as usize + 1).min(h / 2);
+
+    let dark = crate::theme::is_dark();
+    let tint_sidebar = |col: usize, glass: [u8; 3]| {
+        let tint = if dark { [87, 112, 143] } else { [255; 3] };
+        match sidebar_divider {
+            Some(divider) if col as i32 == divider => mix(glass, tint, 0.7),
+            Some(divider) if (col as i32) < divider => mix(glass, tint, 0.28),
+            _ => glass,
+        }
+    };
+    let tint_glass = |color| {
+        if dark {
+            crate::theme::dark_glass(color)
+        } else {
+            color
+        }
+    };
+
+    let paint_pixel = |col: usize, y: f32, vertical: f32| -> u32 {
+        let x = col as f32 * inv_scale;
+        let glass = match frame {
+            Some(view) => tint_glass(liquid_at(sample_scale, view, [x, y], bounds, radius)),
+            None => crate::theme::frost(None, x / bounds[2].max(1.0), vertical),
+        };
+        packed(tint_sidebar(col, glass))
+    };
+
+    let paint_single_row = |py: usize, row: &mut [u32]| {
+        let y = py as f32 * inv_scale;
+        let vertical = y / bounds[3].max(1.0);
+        if let Some(view) = direct_view
+            && py >= safe_y
+            && py + safe_y < h
+            && safe_x * 2 < w
+        {
+            let interior_end = w - safe_x;
+            for (col, pixel) in row[..safe_x].iter_mut().enumerate() {
+                *pixel = paint_pixel(col, y, vertical);
+            }
+            for (offset, dst) in row[safe_x..interior_end].iter_mut().enumerate() {
+                let col = safe_x + offset;
+                let glass = interior_at(sample_scale, view, [col as f32 * inv_scale, y], bounds);
+                *dst = packed(tint_sidebar(col, tint_glass(glass)));
+            }
+            for (offset, pixel) in row[interior_end..].iter_mut().enumerate() {
+                *pixel = paint_pixel(interior_end + offset, y, vertical);
+            }
+        } else {
+            for (col, pixel) in row.iter_mut().enumerate() {
+                *pixel = paint_pixel(col, y, vertical);
+            }
+        }
+    };
+
+    let paint_rows = |y_start: usize, band: &mut [u32]| {
+        if reduced_density {
+            for (pair_idx, pair) in band.chunks_mut(w * 2).enumerate() {
+                let py = y_start + pair_idx * 2;
+                let (top_row, rest) = pair.split_at_mut(w.min(pair.len()));
+                let y = py as f32 * inv_scale;
+                let vertical = y / bounds[3].max(1.0);
+                let mut col = 0usize;
+                while col < top_row.len() {
+                    let px = paint_pixel(col, y, vertical);
+                    top_row[col] = px;
+                    if col + 1 < top_row.len() {
+                        let on_divider = sidebar_divider
+                            .is_some_and(|div| col as i32 == div || (col + 1) as i32 == div);
+                        top_row[col + 1] = if on_divider {
+                            paint_pixel(col + 1, y, vertical)
+                        } else {
+                            px
+                        };
+                    }
+                    col += 2;
+                }
+                if rest.len() == w {
+                    rest.copy_from_slice(top_row);
+                }
+            }
+        } else {
+            for (dy, row) in band.chunks_exact_mut(w).enumerate() {
+                paint_single_row(y_start + dy, row);
+            }
+        }
+    };
+
+    let workers = worker_count(w * h).min(h);
+    if workers <= 1 {
+        paint_rows(0, pixels);
+        return;
+    }
+    let mut rows_per_worker = h.div_ceil(workers);
+    if reduced_density && !rows_per_worker.is_multiple_of(2) {
+        rows_per_worker += 1;
+    }
+    let mut bands = pixels.chunks_mut(rows_per_worker * w);
+    let Some(first_band) = bands.next() else {
+        return;
+    };
+    std::thread::scope(|scope| {
+        for (index, band) in bands.enumerate() {
+            let y_start = (index + 1) * rows_per_worker;
+            scope.spawn(move || paint_rows(y_start, band));
+        }
+        paint_rows(0, first_band);
+    });
+}
+
+pub fn bitmap_info(width: i32, height: i32) -> BITMAPINFO {
+    BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width,
+            biHeight: -height,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+fn worker_count(pixel_count: usize) -> usize {
+    const MIN_PARALLEL_PIXELS: usize = 96_000;
+    if pixel_count < MIN_PARALLEL_PIXELS {
+        return 1;
+    }
+    static WORKERS: OnceLock<usize> = OnceLock::new();
+    *WORKERS.get_or_init(|| {
+        std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(4)
+            .clamp(1, 8)
+    })
+}
+
+fn blur(pixels: &[u32], width: usize, height: usize, radius: usize) -> Vec<u32> {
+    let mut scratch = Vec::new();
+    let mut output = Vec::new();
+    blur_into(pixels, &mut scratch, &mut output, width, height, radius);
+    output
+}
+
+fn blur_into(
+    source: &[u32],
+    scratch: &mut Vec<u32>,
+    output: &mut Vec<u32>,
+    width: usize,
+    height: usize,
+    radius: usize,
+) {
+    let len = width * height;
+    output.resize(len, 0);
+    if len == 0 || source.len() < len {
+        return;
+    }
+    if radius == 0 {
+        output.copy_from_slice(&source[..len]);
+        return;
+    }
+    scratch.resize(len, 0);
+    let workers = worker_count(len).min(height);
+    if workers <= 1 {
+        blur_horizontal_rows(&source[..len], &mut scratch[..len], width, radius);
+        blur_vertical_rows(
+            &scratch[..len],
+            &mut output[..len],
+            0,
+            width,
+            height,
+            radius,
+        );
+        return;
+    }
+    let rows_per_worker = height.div_ceil(workers);
+    let band_len = rows_per_worker * width;
+    std::thread::scope(|scope| {
+        let mut pairs = source[..len]
+            .chunks(band_len)
+            .zip(scratch[..len].chunks_mut(band_len));
+        if let Some((first_src, first_dst)) = pairs.next() {
+            for (src_band, dst_band) in pairs {
+                scope.spawn(move || blur_horizontal_rows(src_band, dst_band, width, radius));
+            }
+            blur_horizontal_rows(first_src, first_dst, width, radius);
+        }
+    });
+    let horiz = &scratch[..len];
+    std::thread::scope(|scope| {
+        let mut bands = output[..len].chunks_mut(band_len);
+        if let Some(first_dst) = bands.next() {
+            for (index, dst_band) in bands.enumerate() {
+                let y_start = (index + 1) * rows_per_worker;
+                scope.spawn(move || {
+                    blur_vertical_rows(horiz, dst_band, y_start, width, height, radius);
+                });
+            }
+            blur_vertical_rows(horiz, first_dst, 0, width, height, radius);
+        }
+    });
+}
+
+fn blur_horizontal_rows(source: &[u32], output: &mut [u32], width: usize, r: usize) {
+    let denom = (r * 2 + 1) as u64;
+    let recip = ((1u64 << 32) / denom) + 1;
+    let r1 = (r + 1) as u32;
+    let last = width - 1;
+    for (src_row, dst_row) in source
+        .chunks_exact(width)
+        .zip(output.chunks_exact_mut(width))
+    {
+        let first = rgb(src_row[0]);
+        let mut sum = [
+            u32::from(first[0]) * r1,
+            u32::from(first[1]) * r1,
+            u32::from(first[2]) * r1,
+        ];
+        for i in 1..=r {
+            let sample = rgb(src_row[i.min(last)]);
+            sum[0] += u32::from(sample[0]);
+            sum[1] += u32::from(sample[1]);
+            sum[2] += u32::from(sample[2]);
+        }
+        for (x, out) in dst_row.iter_mut().enumerate() {
+            *out = packed([
+                ((u64::from(sum[0]) * recip) >> 32) as u8,
+                ((u64::from(sum[1]) * recip) >> 32) as u8,
+                ((u64::from(sum[2]) * recip) >> 32) as u8,
+            ]);
+            let removed = rgb(src_row[x.saturating_sub(r)]);
+            let added = rgb(src_row[(x + r + 1).min(last)]);
+            sum[0] = sum[0] + u32::from(added[0]) - u32::from(removed[0]);
+            sum[1] = sum[1] + u32::from(added[1]) - u32::from(removed[1]);
+            sum[2] = sum[2] + u32::from(added[2]) - u32::from(removed[2]);
+        }
+    }
+}
+
+fn blur_vertical_rows(
+    horiz: &[u32],
+    output: &mut [u32],
+    y_start: usize,
+    width: usize,
+    height: usize,
+    r: usize,
+) {
+    let denom = (r * 2 + 1) as u64;
+    let recip = ((1u64 << 32) / denom) + 1;
+    let mut sums = vec![[0u32; 3]; width];
+    let max_y = (height - 1) as isize;
+    for k in -(r as isize)..=(r as isize) {
+        let sy = (y_start as isize + k).clamp(0, max_y) as usize;
+        let row = &horiz[sy * width..(sy + 1) * width];
+        for (acc, &px) in sums.iter_mut().zip(row.iter()) {
+            let [cr, cg, cb] = rgb(px);
+            acc[0] += u32::from(cr);
+            acc[1] += u32::from(cg);
+            acc[2] += u32::from(cb);
+        }
+    }
+    let last_y = height - 1;
+    for (dy, dst_row) in output.chunks_exact_mut(width).enumerate() {
+        let y = y_start + dy;
+        for (out, acc) in dst_row.iter_mut().zip(sums.iter()) {
+            *out = packed([
+                ((u64::from(acc[0]) * recip) >> 32) as u8,
+                ((u64::from(acc[1]) * recip) >> 32) as u8,
+                ((u64::from(acc[2]) * recip) >> 32) as u8,
+            ]);
+        }
+        let rem_row = &horiz[y.saturating_sub(r) * width..][..width];
+        let add_row = &horiz[(y + r + 1).min(last_y) * width..][..width];
+        for ((acc, &add_px), &rem_px) in sums.iter_mut().zip(add_row.iter()).zip(rem_row.iter()) {
+            let [ar, ag, ab] = rgb(add_px);
+            let [rr, rg, rb] = rgb(rem_px);
+            acc[0] = acc[0] + u32::from(ar) - u32::from(rr);
+            acc[1] = acc[1] + u32::from(ag) - u32::from(rg);
+            acc[2] = acc[2] + u32::from(ab) - u32::from(rb);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_backed_glass_keeps_its_tint_over_light_app_content() {
+        let material = Material {
+            scale: 1.0,
+            contrast: false,
+            opacity: 65,
+            tint: 100,
+        };
+        let (color, alpha, _) = material.shade(None, [40.0, 20.0], [0.0, 0.0, 80.0, 40.0], 10.0);
+        let blended = rgb(crate::dock::over(0xffffffff, color, alpha.into()));
+        assert!(
+            blended.into_iter().all(|channel| channel < 115),
+            "{blended:?}"
+        );
+        assert!(alpha < 255);
+    }
+
+    #[test]
+    fn rim_displaces_a_line_from_the_background() {
+        let width = 48;
+        let height = 36;
+        let mut pixels = vec![0; (width * height) as usize];
+        pixels[(11 * width) as usize..(12 * width) as usize].fill(0x00ff00);
+        let frame = Snapshot {
+            width,
+            height,
+            surface_height: height,
+            pad: 0,
+            blurred: blur(&pixels, width as usize, height as usize, 4),
+            pixels,
+        };
+        let material = Material {
+            scale: 1.0,
+            contrast: false,
+            opacity: 84,
+            tint: 65,
+        };
+        let (rim, _, _) = material.shade(Some(&frame), [24.0, 2.8], [0.0, 0.0, 48.0, 36.0], 8.0);
+        assert_eq!(frame.color(24.0, 3.0, true)[1], 0);
+        assert!(
+            rim[1] > 170,
+            "the line should appear eight pixels nearer the edge"
+        );
+    }
+
+    #[test]
+    fn panel_bevel_moves_background_detail_away_from_its_original_pixel() {
+        let (width, height) = (128, 112);
+        let mut pixels = vec![0x091023; (width * height) as usize];
+        for row in pixels.chunks_exact_mut(width as usize) {
+            row[28..=38].fill(0xff1d08);
+        }
+        let frame = Snapshot {
+            width,
+            height,
+            surface_height: height,
+            pad: 0,
+            blurred: blur(&pixels, width as usize, height as usize, 4),
+            pixels,
+        };
+        let material = Material {
+            scale: 1.0,
+            contrast: false,
+            opacity: 84,
+            tint: 65,
+        };
+        assert_eq!(frame.color(5.0, 60.0, true)[0], 9);
+        let bent = material.liquid(&frame, [3.0, 60.0], [0.0, 0.0, 128.0, 112.0], 24.0);
+        assert!(bent[0] > bent[2].saturating_add(40), "{bent:?}");
+    }
+
+    #[test]
+    fn moving_the_panel_resamples_the_desktop_instead_of_moving_the_texture() {
+        let desktop = RECT {
+            left: -4,
+            top: -2,
+            right: 8,
+            bottom: 2,
+        };
+        let pixels: Vec<_> = (0..48).collect();
+        let first = RECT {
+            left: -4,
+            top: -2,
+            right: 2,
+            bottom: 2,
+        };
+        let next = RECT {
+            left: 0,
+            right: 6,
+            ..first
+        };
+        assert_eq!(
+            sample_drag_region(&pixels, desktop, first, desktop),
+            [0, 2, 4, 24, 26, 28]
+        );
+        assert_eq!(
+            sample_drag_region(&pixels, desktop, next, desktop),
+            [4, 6, 8, 28, 30, 32]
+        );
+    }
+
+    #[test]
+    fn fast_panel_render_matches_liquid_material() {
+        let (width, height, pad) = (160i32, 120i32, 20i32);
+        let (bw, bh) = ((width + 2 * pad) as usize, (height + 2 * pad) as usize);
+        let pixels: Vec<u32> = (0..(bw * bh))
+            .map(|i| {
+                let (x, y) = ((i % bw) as u32, (i / bw) as u32);
+                packed([
+                    (x * 255 / bw as u32) as u8,
+                    (y * 255 / bh as u32) as u8,
+                    120,
+                ])
+            })
+            .collect();
+        let frame = Snapshot {
+            width: bw as i32,
+            height: bh as i32,
+            surface_height: height,
+            pad,
+            blurred: blur(&pixels, bw, bh, 7),
+            pixels,
+        };
+        let mut rendered = vec![0u32; (width * height) as usize];
+        render_liquid(&mut rendered, width, height, &frame, 1.0, 20.0);
+        let material = Material {
+            scale: 1.0,
+            contrast: false,
+            opacity: 65,
+            tint: 100,
+        };
+        let bounds = [0.0, 0.0, width as f32, height as f32];
+        for &[px, py] in &[[2, 2], [4, 60], [80, 3], [80, 60], [130, 90], [157, 117]] {
+            let expected = material.liquid(&frame, [px as f32, py as f32], bounds, 20.0);
+            let actual = rgb(rendered[(py * width + px) as usize]);
+            for c in 0..3 {
+                assert!(
+                    expected[c].abs_diff(actual[c]) <= 1,
+                    "at ({px}, {py}) expected {expected:?}, got {actual:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn live_glass_holds_affinity_only_during_drag() {
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, GetWindowDisplayAffinity, WINDOW_EX_STYLE, WS_POPUP,
+        };
+        use windows::core::w;
+
+        unsafe {
+            let instance = GetModuleHandleW(None).unwrap().into();
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("Static"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                32,
+                32,
+                None,
+                None,
+                Some(instance),
+                None,
+            )
+            .unwrap();
+            let bounds = RECT {
+                left: 0,
+                top: 0,
+                right: 32,
+                bottom: 32,
+            };
+            let affinity = || {
+                let mut value = u32::MAX;
+                GetWindowDisplayAffinity(hwnd, &mut value).unwrap();
+                value
+            };
+            assert_eq!(affinity(), WDA_NONE.0);
+            let mut glass = LiveGlass::new();
+            glass.begin_drag(hwnd, bounds);
+            assert_eq!(affinity(), WDA_EXCLUDEFROMCAPTURE.0);
+            glass.end_drag(hwnd);
+            assert_eq!(affinity(), WDA_NONE.0);
+
+            glass.begin_drag(hwnd, bounds);
+            assert_eq!(affinity(), WDA_EXCLUDEFROMCAPTURE.0);
+            drop(glass);
+            assert_eq!(affinity(), WDA_NONE.0);
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+
+    #[test]
+    fn drag_capture_size_halves_5k_monitor_dimensions() {
+        let monitor = RECT {
+            left: 0,
+            top: 0,
+            right: 5120,
+            bottom: 2880,
+        };
+        let (w, h) = drag_capture_size(monitor, DRAG_CAPTURE_STEP);
+        assert_eq!((w, h), (2560, 1440));
+        // 2560 * 1440 * 4 bytes = 14.7 MB (vs 59 MB full monitor or 140+ MB virtual desktop).
+        assert!((w as u64) * (h as u64) * 4 < 16 * 1024 * 1024);
+    }
+
+    #[test]
+    fn stepped_drag_sampling_tracks_screen_coordinates_at_half_resolution() {
+        let monitor = RECT {
+            left: 0,
+            top: 0,
+            right: 8,
+            bottom: 4,
+        };
+        // 4x2 downsampled grid (step = 2).
+        let pixels = vec![10, 20, 30, 40, 50, 60, 70, 80];
+        let first = RECT {
+            left: 0,
+            top: 0,
+            right: 4,
+            bottom: 4,
+        };
+        let shifted = RECT {
+            left: 2,
+            top: 0,
+            right: 6,
+            bottom: 4,
+        };
+        assert_eq!(
+            sample_drag_region_stepped(&pixels, monitor, 4, 2, 2, first, monitor),
+            [10, 20, 50, 60]
+        );
+        assert_eq!(
+            sample_drag_region_stepped(&pixels, monitor, 4, 2, 2, shifted, monitor),
+            [20, 30, 60, 70]
+        );
+    }
+
+    #[test]
+    fn sampler_release_buffers_frees_scratch_memory_and_bumps_revision() {
+        let mut sampler = Sampler::new();
+        sampler.scratch = vec![1; 4096];
+        sampler.temp = vec![2; 4096];
+        sampler.frosted = vec![3; 4096];
+        sampler.snapshot = Some(Snapshot {
+            width: 4,
+            height: 4,
+            surface_height: 4,
+            pad: 0,
+            pixels: vec![0x112233; 16],
+            blurred: vec![0x112233; 16],
+        });
+        let rev_before = sampler.revision();
+        assert!(sampler.release_buffers());
+        assert_eq!(sampler.scratch.capacity(), 0);
+        assert_eq!(sampler.temp.capacity(), 0);
+        assert_eq!(sampler.frosted.capacity(), 0);
+        assert!(sampler.frame().is_none());
+        assert_ne!(sampler.revision(), rev_before);
+        assert!(!sampler.release_buffers());
+    }
+
+    #[test]
+    fn frames_equal_rgb_ignores_alpha_and_catches_single_pixel_change() {
+        let mut a = vec![0xFF112233u32; 200];
+        let mut b = vec![0x00112233u32; 200];
+        assert!(frames_equal_rgb(&a, &b));
+        b[199] = 0x00112234;
+        assert!(!frames_equal_rgb(&a, &b));
+        a[0] = 0x00abcdef;
+        assert!(!frames_equal_rgb(&a, &b));
+    }
+
+    #[test]
+    fn still_glass_interval_respects_one_hz_idle_ceiling() {
+        const {
+            assert!(STILL_INTERVAL_MS >= 1_000);
+        }
+    }
+}

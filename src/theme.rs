@@ -1,0 +1,436 @@
+//! The one set of colours, glass treatment and text-field behaviour shared by
+//! every GlassDrift window.
+
+use crate::dock::Dib;
+use crate::glass::{self, Sampler};
+use std::sync::atomic::{AtomicBool, Ordering};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
+};
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
+use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetClientRect, GetParent, GetWindowTextLengthW, SendMessageW, WM_CONTEXTMENU, WM_GETFONT,
+    WM_KEYUP, WM_KILLFOCUS, WM_PAINT, WM_SETFOCUS, WM_SETTEXT,
+};
+use windows::core::{PCWSTR, w};
+
+/// The one typeface used by every GlassDrift window.
+pub const FONT_FACE: PCWSTR = w!("Segoe UI Variable Text");
+
+/// The type scale, in logical pixels.
+pub const TITLE: i32 = 24;
+pub const SECTION: i32 = 18;
+pub const BODY: i32 = 14;
+pub const CAPTION: i32 = 12;
+
+static DARK: AtomicBool = AtomicBool::new(false);
+
+pub fn refresh_system_appearance() {
+    DARK.store(
+        crate::widget_data::system::read_light_theme() == Some(false),
+        Ordering::Relaxed,
+    );
+}
+
+pub fn is_dark() -> bool {
+    DARK.load(Ordering::Relaxed)
+}
+
+static HIGH_CONTRAST: AtomicBool = AtomicBool::new(false);
+
+pub fn set_high_contrast(high: bool) {
+    HIGH_CONTRAST.store(high, Ordering::Relaxed);
+}
+
+pub const fn rgb(r: u32, g: u32, b: u32) -> COLORREF {
+    COLORREF(r | (g << 8) | (b << 16))
+}
+
+pub fn channels(color: COLORREF) -> [u8; 3] {
+    let [r, g, b, _] = color.0.to_le_bytes();
+    [r, g, b]
+}
+
+#[derive(Clone, Copy)]
+pub struct Palette {
+    pub high: bool,
+    pub background: COLORREF,
+    pub header: COLORREF,
+    pub card: COLORREF,
+    pub control: COLORREF,
+    pub edge: COLORREF,
+    pub rim: COLORREF,
+    pub ink: COLORREF,
+    pub muted: COLORREF,
+    pub accent: COLORREF,
+    pub selected: COLORREF,
+    /// Tint behind a highlighted row; keeps `ink` readable on top.
+    pub selection: COLORREF,
+    pub preview: COLORREF,
+    pub track: COLORREF,
+    pub positive: COLORREF,
+    pub warning: COLORREF,
+    pub danger: COLORREF,
+}
+
+impl Palette {
+    pub fn new(high: bool) -> Self {
+        Self::for_appearance(high, is_dark())
+    }
+
+    pub const fn for_appearance(high: bool, dark: bool) -> Self {
+        if high {
+            let black = rgb(0, 0, 0);
+            let white = rgb(255, 255, 255);
+            let cyan = rgb(143, 247, 231);
+            return Self {
+                high,
+                background: black,
+                header: black,
+                card: black,
+                control: black,
+                edge: white,
+                rim: white,
+                ink: white,
+                muted: white,
+                accent: cyan,
+                selected: rgb(22, 51, 55),
+                selection: rgb(22, 51, 55),
+                preview: black,
+                track: rgb(70, 70, 70),
+                positive: cyan,
+                warning: rgb(255, 214, 102),
+                danger: rgb(255, 150, 160),
+            };
+        }
+        if dark {
+            return Self {
+                high,
+                background: rgb(25, 33, 47),
+                header: rgb(32, 42, 58),
+                card: rgb(34, 45, 62),
+                control: rgb(35, 48, 65),
+                edge: rgb(81, 99, 121),
+                rim: rgb(105, 127, 153),
+                ink: rgb(240, 246, 255),
+                muted: rgb(180, 201, 221),
+                accent: rgb(150, 214, 255),
+                selected: rgb(24, 91, 143),
+                selection: rgb(40, 71, 105),
+                preview: rgb(31, 48, 69),
+                track: rgb(54, 71, 94),
+                positive: rgb(120, 229, 174),
+                warning: rgb(255, 208, 132),
+                danger: rgb(255, 169, 179),
+            };
+        }
+        Self {
+            high,
+            background: rgb(232, 244, 252),
+            header: rgb(246, 250, 255),
+            card: rgb(250, 252, 255),
+            control: rgb(255, 255, 255),
+            edge: rgb(214, 224, 238),
+            rim: rgb(255, 255, 255),
+            ink: rgb(25, 28, 33),
+            muted: rgb(73, 84, 98),
+            accent: rgb(0, 78, 153),
+            selected: rgb(0, 78, 153),
+            selection: rgb(215, 233, 252),
+            preview: rgb(232, 240, 251),
+            track: rgb(205, 216, 232),
+            positive: rgb(17, 122, 82),
+            warning: rgb(166, 90, 0),
+            danger: rgb(180, 35, 52),
+        }
+    }
+
+    pub fn current() -> Self {
+        Self::new(HIGH_CONTRAST.load(Ordering::Relaxed))
+    }
+}
+
+/// Creates the app font. Only the weights Segoe UI really has are used, so
+/// text looks the same from one window to the next.
+pub fn font(height: i32, weight: i32) -> HFONT {
+    let weight = match weight {
+        ..500 => 400,
+        500..700 => 600,
+        _ => 700,
+    };
+    unsafe {
+        CreateFontW(
+            height,
+            0,
+            0,
+            0,
+            weight,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY,
+            0,
+            FONT_FACE,
+        )
+    }
+}
+
+/// The frosted surface colour at a relative position, optionally letting a
+/// little of the sampled desktop through.
+pub fn frost(sample: Option<[u8; 3]>, horizontal: f32, vertical: f32) -> [u8; 3] {
+    let upper = glass::mix([250, 248, 255], [215, 247, 250], horizontal);
+    let lower = glass::mix([218, 226, 245], [223, 246, 254], horizontal);
+    let frost = glass::mix(upper, lower, vertical);
+    let frost = sample.map_or(frost, |sample| glass::mix(frost, sample, 0.10));
+    if is_dark() { dark_glass(frost) } else { frost }
+}
+
+pub fn dark_glass(color: [u8; 3]) -> [u8; 3] {
+    glass::mix([13, 23, 38], color, 0.22)
+}
+
+/// How much of a surface colour covers the glass behind it.
+fn coverage(fill: COLORREF, palette: &Palette) -> f32 {
+    if palette.high {
+        1.0
+    } else if fill == palette.card {
+        0.46
+    } else if fill == palette.control || fill == palette.header {
+        0.62
+    } else if fill == palette.preview {
+        0.44
+    } else {
+        1.0
+    }
+}
+
+/// Fills and outlines a rounded rectangle with smooth edges. Surface colours
+/// are translucent and get a specular rim; `diameter` is the corner ellipse.
+pub fn round(dc: HDC, r: RECT, diameter: i32, fill: COLORREF, edge: COLORREF, width: i32) {
+    let palette = Palette::current();
+    shape(dc, r, diameter, fill, edge, width, coverage(fill, &palette));
+}
+
+fn shape(
+    dc: HDC,
+    r: RECT,
+    diameter: i32,
+    fill: COLORREF,
+    edge: COLORREF,
+    width: i32,
+    opacity: f32,
+) {
+    let (w, h) = (r.right - r.left, r.bottom - r.top);
+    let Ok(mut image) = crate::dock::Dib::new(w.max(1), h.max(1)) else {
+        return;
+    };
+    let palette = Palette::current();
+    let radius = (diameter as f32 / 2.0).min(w.min(h) as f32 / 2.0);
+    let bounds = [0.0, 0.0, w as f32, h as f32];
+    // Neutral outlines become light on glass; accents and focus rings stay.
+    let specular = !palette.high
+        && !is_dark()
+        && (edge == palette.edge || edge == palette.rim || edge == fill);
+    let width = width.max(1) as f32;
+    let base = channels(fill);
+    let outline = channels(edge);
+    let white = [255; 3];
+    for (index, pixel) in image.pixels().iter_mut().enumerate() {
+        let x = (index % w.max(1) as usize) as f32 + 0.5;
+        let y = (index / w.max(1) as usize) as f32 + 0.5;
+        let d = glass::distance([x, y], bounds, radius);
+        let inside = (0.5 - d).clamp(0.0, 1.0);
+        if inside == 0.0 {
+            continue;
+        }
+        let depth = y / h.max(1) as f32;
+        let line = (width + 0.5 + d).clamp(0.0, 1.0);
+        let mut color = base;
+        let mut alpha = opacity;
+        if specular {
+            if !palette.high {
+                // A soft sheen on the upper half and a bright top and bottom edge.
+                color = glass::mix(color, white, 0.16 * (1.0 - depth * 2.0).max(0.0));
+                let shine = line * (0.95 * (1.0 - depth).powi(2) + 0.55 * depth.powi(2) + 0.08);
+                color = glass::mix(color, white, shine.min(1.0));
+                alpha += (1.0 - alpha) * shine.min(1.0);
+            }
+        } else {
+            color = glass::mix(color, outline, line);
+            alpha += (1.0 - alpha) * line;
+        }
+        let alpha = inside * alpha;
+        let [red, green, blue] = color.map(|channel| (f32::from(channel) * alpha).round() as u32);
+        *pixel = (((alpha * 255.0).round() as u32) << 24) | (red << 16) | (green << 8) | blue;
+    }
+    unsafe {
+        let _ = AlphaBlend(
+            dc,
+            r.left,
+            r.top,
+            w,
+            h,
+            image.dc,
+            0,
+            0,
+            w,
+            h,
+            BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+                ..Default::default()
+            },
+        );
+    }
+}
+
+/// The frame drawn around a borderless edit control. It stays opaque because
+/// the edit control inside it cannot be translucent.
+pub fn field(dc: HDC, r: RECT, edit: HWND, palette: &Palette, scale: f32) {
+    let focused = unsafe { GetFocus() } == edit;
+    shape(
+        dc,
+        r,
+        (22.0 * scale).round() as i32,
+        palette.control,
+        if focused {
+            palette.accent
+        } else {
+            palette.edge
+        },
+        if focused {
+            (2.0 * scale).round() as i32
+        } else {
+            1
+        },
+        1.0,
+    );
+}
+
+/// Rounds a top-level popup and replaces the square system border.
+pub fn round_window(hwnd: HWND, palette: &Palette) {
+    unsafe {
+        let corners = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&corners as *const windows::Win32::Graphics::Dwm::DWM_WINDOW_CORNER_PREFERENCE).cast(),
+            std::mem::size_of_val(&corners) as u32,
+        );
+        let border = palette.edge;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            (&border as *const COLORREF).cast(),
+            std::mem::size_of_val(&border) as u32,
+        );
+    }
+}
+
+/// Fills a whole window with the shared frosted gradient.
+pub fn backdrop(dc: HDC, r: RECT, palette: &Palette) {
+    const STRIPS: i32 = 64;
+    let width = r.right - r.left;
+    for strip in 0..STRIPS {
+        let color = if palette.high {
+            palette.background
+        } else {
+            let [red, green, blue] = frost(None, strip as f32 / (STRIPS - 1) as f32, 0.5);
+            rgb(red.into(), green.into(), blue.into())
+        };
+        let part = RECT {
+            left: r.left + width * strip / STRIPS,
+            right: r.left + width * (strip + 1) / STRIPS,
+            ..r
+        };
+        unsafe {
+            let brush = CreateSolidBrush(color);
+            FillRect(dc, &part, brush);
+            let _ = DeleteObject(brush.into());
+        }
+    }
+}
+
+/// The desktop behind `area` rendered as liquid glass, one pixel per device
+/// pixel. Call before the window covers the area.
+pub fn glass_image(area: RECT, monitor: RECT, scale: f32, radius: f32) -> Option<Dib> {
+    let mut sampler = Sampler::new();
+    if !sampler.update_region(area, None, monitor, scale) {
+        return None;
+    }
+    let frame = sampler.frosted(scale)?;
+    let (width, height) = (area.right - area.left, area.bottom - area.top);
+    let mut image = Dib::new(width, height).ok()?;
+    glass::render_liquid(image.pixels(), width, height, &frame, scale, radius);
+    Some(image)
+}
+
+/// Gives an edit control the app's right-click menu and placeholder, and lets
+/// its parent redraw the surrounding field when focus moves. The placeholder is
+/// painted here because the system cue banner needs common controls 6.
+pub fn style_edit(edit: HWND, placeholder: PCWSTR) {
+    unsafe {
+        let _ = SetWindowSubclass(edit, Some(edit_proc), 2, placeholder.0 as usize);
+    }
+}
+
+fn paint_placeholder(edit: HWND, placeholder: *const u16) {
+    unsafe {
+        if placeholder.is_null() || GetWindowTextLengthW(edit) != 0 {
+            return;
+        }
+        let mut text = PCWSTR(placeholder).as_wide().to_vec();
+        let mut bounds = RECT::default();
+        let _ = GetClientRect(edit, &mut bounds);
+        bounds.left += 2;
+        let dc = GetDC(Some(edit));
+        let font = SendMessageW(edit, WM_GETFONT, None, None).0;
+        let previous = SelectObject(dc, HGDIOBJ(font as *mut _));
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, Palette::current().muted);
+        DrawTextW(
+            dc,
+            &mut text,
+            &mut bounds,
+            DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
+        );
+        SelectObject(dc, previous);
+        ReleaseDC(Some(edit), dc);
+    }
+}
+
+unsafe extern "system" fn edit_proc(
+    hwnd: HWND,
+    message: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    _: usize,
+    placeholder: usize,
+) -> LRESULT {
+    if message == WM_CONTEXTMENU && crate::ui::edit_menu(hwnd, lp) {
+        return LRESULT(0);
+    }
+    let result = unsafe { DefSubclassProc(hwnd, message, wp, lp) };
+    // The edit paints typed and erased text directly, outside WM_PAINT too.
+    if matches!(
+        message,
+        WM_PAINT | WM_SETFOCUS | WM_KILLFOCUS | WM_KEYUP | WM_SETTEXT
+    ) {
+        paint_placeholder(hwnd, placeholder as *const u16);
+    }
+    if matches!(message, WM_SETFOCUS | WM_KILLFOCUS)
+        && let Ok(parent) = unsafe { GetParent(hwnd) }
+    {
+        unsafe {
+            let _ = InvalidateRect(Some(parent), None, false);
+        }
+    }
+    result
+}

@@ -1,0 +1,1565 @@
+use crate::glass::{self, Material, Snapshot};
+use crate::icons::Icon;
+use crate::widget_icons::{self, Icon as WidgetIcon};
+use crate::widget_tiles::{self, TileCanvas};
+use crate::widgets::{Widget, WidgetView};
+use std::time::Instant;
+use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT, SIZE};
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::Result;
+
+pub const MAX_APPS: usize = 30;
+pub const APP_SLOT_WIDTH: f32 = 53.0;
+const LEFT: f32 = 11.0;
+const BRAND_WIDTH: f32 = 48.0;
+const BRAND_GAP: f32 = 7.0;
+const BRAND_RESERVE: f32 = BRAND_WIDTH + BRAND_GAP;
+const HEIGHT: f32 = 72.0;
+const BOTTOM_MARGIN: f32 = 15.0;
+const WIDGET_CARD_HEIGHT: f32 = 54.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Item {
+    Brand,
+    Pin(usize),
+    Search,
+    Battery,
+    Hidden,
+    Date,
+    Weather,
+}
+
+#[derive(Clone, Copy)]
+pub enum ResizeEdge {
+    Top,
+    Left,
+    Right,
+}
+
+const STATUS_WIDTH: f32 = 168.0;
+const BATTERY_WIDTH: f32 = 51.0;
+#[derive(Clone, Copy)]
+pub struct Layout {
+    pub origin: POINT,
+    pub width: i32,
+    pub height: i32,
+    pub scale: f32,
+    pub dpi_scale: f32,
+    pub display_left: i32,
+    pub display_width: i32,
+    count: usize,
+    slot_centers: [f32; MAX_APPS + 1],
+    slot_widths: [f32; MAX_APPS + 1],
+    battery: bool,
+    boundaries: [usize; 3],
+}
+
+impl Layout {
+    pub fn new(
+        area: RECT,
+        dpi: u32,
+        size: u8,
+        width_percent: Option<f32>,
+        pin_widths: &[f32],
+        [pinned, recent]: [usize; 2],
+        battery: bool,
+    ) -> Self {
+        let dpi_scale = dpi as f32 / 96.0;
+        let scale = dpi_scale * f32::from(size) / 100.0;
+        let display_width = area.right - area.left;
+        let screen_dip = display_width as f32 / scale;
+        let status_width = STATUS_WIDTH + if battery { BATTERY_WIDTH } else { 0.0 };
+        let count = pin_widths.len();
+        let boundaries = [pinned, count.saturating_sub(recent), count];
+        let gaps = boundaries
+            .iter()
+            .enumerate()
+            .filter(|&(i, &start)| start > 0 && (i == 0 || boundaries[i - 1] != start))
+            .count();
+        let fixed = 2.0 * LEFT + BRAND_RESERVE + 7.0 * gaps as f32 + status_width;
+        let available = (screen_dip - fixed).max(2.0);
+        let base_total = APP_SLOT_WIDTH * (count + 1) as f32;
+        let base_width = APP_SLOT_WIDTH * (available / base_total).min(1.0);
+        let extra_total: f32 = pin_widths.iter().map(|width| width - APP_SLOT_WIDTH).sum();
+        let expansion = if extra_total > 0.0 {
+            ((available - base_total) / extra_total).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let content = fixed + base_width * (count + 1) as f32 + extra_total * expansion;
+        let width_dip = content
+            .max(screen_dip * width_percent.unwrap_or(0.0) / 100.0)
+            .min(screen_dip);
+        let middle_width = content - 2.0 * LEFT - BRAND_RESERVE - status_width;
+        let middle_min_x = LEFT + BRAND_RESERVE;
+        let middle_max_x = (width_dip - LEFT - status_width - middle_width).max(middle_min_x);
+        let mut x = ((width_dip - middle_width) * 0.5).clamp(middle_min_x, middle_max_x);
+        let mut slot_centers = [0.0; MAX_APPS + 1];
+        let mut slot_widths = [0.0; MAX_APPS + 1];
+        for index in 0..count + 1 {
+            if index > 0 && boundaries.contains(&index) {
+                x += 7.0;
+            }
+            let requested = pin_widths.get(index).copied().unwrap_or(APP_SLOT_WIDTH);
+            let width = base_width + (requested - APP_SLOT_WIDTH) * expansion;
+            slot_centers[index] = x + width * 0.5;
+            slot_widths[index] = width;
+            x += width;
+        }
+        let width = ((width_dip * scale).ceil() as i32).min(display_width);
+        let height = (HEIGHT * scale).ceil() as i32;
+        let origin = POINT {
+            x: area.left + (area.right - area.left - width) / 2,
+            y: area.bottom - height - (BOTTOM_MARGIN * scale).round() as i32,
+        };
+        Self {
+            origin,
+            width,
+            height,
+            scale,
+            dpi_scale,
+            display_left: area.left,
+            display_width,
+            count,
+            slot_centers,
+            slot_widths,
+            battery,
+            boundaries,
+        }
+    }
+
+    pub fn resize_edge(self, point: POINT) -> Option<ResizeEdge> {
+        let x = point.x as f32 / self.scale;
+        let y = point.y as f32 / self.scale;
+        let width = self.width as f32 / self.scale;
+        if (1.0..=10.0).contains(&y) && (x - width * 0.5).abs() <= 22.0 {
+            Some(ResizeEdge::Top)
+        } else if (20.0..=49.0).contains(&y) && (1.0..=10.0).contains(&x) {
+            Some(ResizeEdge::Left)
+        } else if (20.0..=49.0).contains(&y) && (1.0..=10.0).contains(&(width - x)) {
+            Some(ResizeEdge::Right)
+        } else {
+            None
+        }
+    }
+
+    pub fn drop_insertion(self, point: POINT, pinned: usize) -> Option<usize> {
+        if point.x < 0 || point.x >= self.width || point.y < 0 || point.y >= self.height {
+            return None;
+        }
+        let x = point.x as f32 / self.scale;
+        Some(
+            (0..pinned)
+                .find(|&i| x <= self.center(Item::Pin(i)))
+                .unwrap_or(pinned),
+        )
+    }
+
+    pub fn center(self, item: Item) -> f32 {
+        let index = match item {
+            Item::Brand => return LEFT + BRAND_WIDTH * 0.5,
+            Item::Pin(index) => index,
+            Item::Search => self.count,
+            Item::Battery => return self.status_start() - 25.0,
+            Item::Hidden => return self.status_start() + 19.0,
+            Item::Date => return self.status_start() + 68.0,
+            Item::Weather => return self.status_start() + 130.0,
+        };
+        self.slot_centers[index]
+    }
+
+    fn status_start(self) -> f32 {
+        self.width as f32 / self.scale - LEFT - STATUS_WIDTH
+    }
+
+    pub fn item_half_width(self, item: Item) -> f32 {
+        match item {
+            Item::Brand => BRAND_WIDTH * 0.48,
+            Item::Battery => 23.0,
+            Item::Hidden => 16.0,
+            Item::Date => 28.0,
+            Item::Weather => 38.0,
+            Item::Pin(index) => self.slot_widths[index] * 0.48,
+            Item::Search => self.slot_widths[self.count] * 0.48,
+        }
+    }
+
+    pub fn has_same_slots(self, other: Self) -> bool {
+        self.slot_widths == other.slot_widths && self.slot_centers == other.slot_centers
+    }
+
+    pub fn search_anchor(self) -> POINT {
+        POINT {
+            x: self.origin.x + (self.center(Item::Search) * self.scale).round() as i32,
+            y: self.origin.y + (33.0 * self.scale).round() as i32,
+        }
+    }
+
+    pub fn pin_insertion(self, point: POINT, pinned: usize) -> Option<usize> {
+        let x = point.x as f32 / self.scale;
+        let y = point.y as f32 / self.scale;
+        let end = if pinned > 0 {
+            self.marker_x(pinned) + 4.0
+        } else {
+            self.center(Item::Search) + self.slot_widths[self.count] * 0.5
+        };
+        if !(0.0..=end).contains(&x) || !(1.0..=68.0).contains(&y) {
+            return None;
+        }
+        Some(
+            (0..pinned)
+                .find(|&i| x <= self.center(Item::Pin(i)))
+                .unwrap_or(pinned),
+        )
+    }
+
+    fn marker_x(self, insertion: usize) -> f32 {
+        if insertion == 0 {
+            self.slot_centers[0] - self.slot_widths[0] * 0.5
+        } else {
+            self.slot_centers[insertion - 1] + self.slot_widths[insertion - 1] * 0.5
+        }
+    }
+
+    pub fn dragged_outside(self, point: POINT) -> bool {
+        let margin = (18.0 * self.scale).round() as i32;
+        point.y < -margin
+            || point.y > self.height + margin
+            || point.x < -margin
+            || point.x > self.width + margin
+    }
+
+    pub fn items(self) -> impl Iterator<Item = Item> {
+        [Item::Brand]
+            .into_iter()
+            .chain((0..self.count).map(Item::Pin))
+            .chain([Item::Search])
+            .chain(self.battery.then_some(Item::Battery))
+            .chain([Item::Hidden, Item::Date, Item::Weather])
+    }
+
+    pub fn hit(self, point: POINT, visual: &Visual) -> Option<Item> {
+        let x = point.x as f32 / self.scale;
+        let y = point.y as f32 / self.scale;
+        self.items().find(|item| {
+            let lift = visual.lift(*item);
+            let center = self.center(*item) + visual.offset(*item);
+            let cy = 32.0 - 4.0 * lift;
+            (x - center).abs() <= self.item_half_width(*item) && (y - cy).abs() <= 25.0
+        })
+    }
+
+    fn badge_center(self, index: usize) -> [f32; 2] {
+        [
+            self.center(Item::Pin(index)) + (self.slot_widths[index] * 0.5 - 8.0).max(0.0),
+            12.0,
+        ]
+    }
+
+    pub fn remove_at(self, point: POINT) -> Option<usize> {
+        let x = point.x as f32 / self.scale;
+        let y = point.y as f32 / self.scale;
+        (0..self.count).find(|&index| {
+            let [cx, cy] = self.badge_center(index);
+            (x - cx).hypot(y - cy) <= 10.0
+        })
+    }
+
+    pub fn hash_into(&self, hasher: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        self.origin.x.hash(hasher);
+        self.origin.y.hash(hasher);
+        self.width.hash(hasher);
+        self.height.hash(hasher);
+        self.scale.to_bits().hash(hasher);
+        self.dpi_scale.to_bits().hash(hasher);
+        self.display_left.hash(hasher);
+        self.display_width.hash(hasher);
+        self.count.hash(hasher);
+        self.battery.hash(hasher);
+        self.boundaries.hash(hasher);
+        for index in 0..=self.count {
+            self.slot_centers[index].to_bits().hash(hasher);
+            self.slot_widths[index].to_bits().hash(hasher);
+        }
+    }
+}
+
+pub struct Visual {
+    pub hover: Option<Item>,
+    pub pressed: Option<Item>,
+    pub focus: Option<Item>,
+    pub insertion: Option<usize>,
+    current: [f32; MAX_APPS + 6],
+    offset: [f32; MAX_APPS],
+    previous: Option<Instant>,
+}
+
+impl Default for Visual {
+    fn default() -> Self {
+        Self {
+            hover: None,
+            pressed: None,
+            focus: None,
+            insertion: None,
+            current: [0.0; MAX_APPS + 6],
+            offset: [0.0; MAX_APPS],
+            previous: None,
+        }
+    }
+}
+
+impl Visual {
+    fn slot(item: Item) -> usize {
+        match item {
+            Item::Pin(index) => index,
+            Item::Search => MAX_APPS,
+            Item::Battery => MAX_APPS + 1,
+            Item::Hidden => MAX_APPS + 2,
+            Item::Date => MAX_APPS + 3,
+            Item::Weather => MAX_APPS + 4,
+            Item::Brand => MAX_APPS + 5,
+        }
+    }
+
+    fn lift(&self, item: Item) -> f32 {
+        self.current[Self::slot(item)]
+    }
+
+    fn offset(&self, item: Item) -> f32 {
+        match item {
+            Item::Pin(index) => self.offset[index],
+            _ => 0.0,
+        }
+    }
+
+    pub fn reordered(&mut self, layout: Layout, from: usize, to: usize) {
+        self.offset.fill(0.0);
+        let width = layout.slot_widths[from];
+        let adjustment = (layout.slot_widths[to] - width) * 0.5;
+        let destination =
+            layout.slot_centers[to] + if from < to { adjustment } else { -adjustment };
+        self.offset[to] = layout.slot_centers[from] - destination;
+        if from < to {
+            self.offset[from..to].fill(width);
+        } else if from > to {
+            self.offset[to + 1..=from].fill(-width);
+        }
+    }
+
+    pub fn tick(&mut self, now: Instant, reduced: bool) -> bool {
+        let elapsed = self
+            .previous
+            .replace(now)
+            .map_or(0.016, |last| now.duration_since(last).as_secs_f32());
+        let amount = if reduced {
+            1.0
+        } else {
+            1.0 - (-elapsed * 23.0).exp()
+        };
+        let mut moving = false;
+        for (index, value) in self.current.iter_mut().enumerate() {
+            let target = f32::from(
+                self.hover
+                    .or(self.focus)
+                    .is_some_and(|item| Self::slot(item) == index),
+            );
+            if (*value - target).abs() < 0.014 || reduced {
+                *value = target;
+            } else {
+                *value += (target - *value) * amount;
+                moving = true;
+            }
+        }
+        for offset in &mut self.offset {
+            if offset.abs() < 0.2 || reduced {
+                *offset = 0.0;
+            } else {
+                *offset *= 1.0 - amount;
+                moving = true;
+            }
+        }
+        if !moving {
+            self.previous = None;
+        }
+        moving
+    }
+
+    pub fn hash_into(&self, hasher: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        self.hover.hash(hasher);
+        self.pressed.hash(hasher);
+        self.focus.hash(hasher);
+        self.insertion.hash(hasher);
+        for value in self.current {
+            value.to_bits().hash(hasher);
+        }
+        for value in self.offset {
+            value.to_bits().hash(hasher);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum Indicator {
+    #[default]
+    Hidden,
+    Running,
+    Active,
+}
+
+pub struct Renderer {
+    dib: Option<Dib>,
+    text: Option<Dib>,
+}
+
+pub struct Frame<'a> {
+    pub layout: Layout,
+    pub material: Material,
+    pub backdrop: Option<&'a Snapshot>,
+    pub visual: &'a Visual,
+    pub items: &'a [EntryFrame<'a>],
+    pub icon_size: u8,
+    pub panel_open: bool,
+    pub editing: bool,
+    pub status: crate::status::Reading<'a>,
+}
+
+pub struct EntryFrame<'a> {
+    pub icon: Option<&'a Icon>,
+    pub indicator: Indicator,
+    pub widget: Option<WidgetView>,
+}
+
+impl Renderer {
+    pub fn new() -> Self {
+        Self {
+            dib: None,
+            text: None,
+        }
+    }
+
+    /// Release retained dock back-buffers when the dock has stayed hidden.
+    pub fn release_buffers(&mut self) -> bool {
+        let had = self.dib.is_some() || self.text.is_some();
+        self.dib = None;
+        self.text = None;
+        had
+    }
+
+    pub fn draw(&mut self, hwnd: HWND, frame: Frame<'_>) -> Result<()> {
+        let layout = frame.layout;
+        if self
+            .dib
+            .as_ref()
+            .is_none_or(|dib| dib.width != layout.width || dib.height != layout.height)
+        {
+            self.dib = Some(Dib::new(layout.width, layout.height)?);
+        }
+        let dib = self.dib.as_mut().expect("dock surface allocated");
+        let mut canvas = Canvas {
+            pixels: dib.pixels(),
+            layout,
+            text: &mut self.text,
+        };
+        canvas.pixels.fill(0);
+        let width = layout.width as f32 / layout.scale;
+        let bounds = [1.0, 1.0, width - 1.0, 69.0];
+        canvas.shape(bounds, |p| {
+            frame.material.shade(frame.backdrop, p, bounds, 15.0)
+        });
+        let date = layout.center(Item::Date);
+        let weather = layout.center(Item::Weather);
+        let clock_face = [date - 28.0, 13.0, weather + 38.0, 55.0];
+        canvas.round(
+            clock_face,
+            9.0,
+            [16, 27, 38],
+            if frame.material.contrast { 255 } else { 94 },
+        );
+        let seam = (date + weather) * 0.5;
+        canvas.round([seam, 21.0, seam + 0.6, 47.0], 0.3, [200, 226, 239], 68);
+        let brand_divider = LEFT + BRAND_WIDTH + 3.5;
+        canvas.round(
+            [brand_divider - 0.45, 18.0, brand_divider + 0.45, 52.0],
+            0.45,
+            [230, 245, 250],
+            108,
+        );
+        let mut previous = 0;
+        for boundary in layout.boundaries {
+            if boundary <= previous {
+                continue;
+            }
+            let x = layout.marker_x(boundary) + 3.5;
+            let opacity = if boundary == layout.count { 108 } else { 58 };
+            canvas.round(
+                [x - 0.45, 18.0, x + 0.45, 52.0],
+                0.45,
+                [230, 245, 250],
+                opacity,
+            );
+            previous = boundary;
+        }
+
+        let raised = frame
+            .visual
+            .pressed
+            .or(frame.visual.hover)
+            .or(frame.visual.focus);
+        for item in layout.items().filter(|item| Some(*item) != raised).chain(
+            raised.filter(|item| !matches!(item, Item::Pin(index) if *index >= layout.count)),
+        ) {
+            canvas.item(item, &frame);
+        }
+        if let Some(insertion) = frame.visual.insertion {
+            let x = layout.marker_x(insertion);
+            canvas.round([x - 1.2, 11.0, x + 1.2, 57.0], 1.2, [204, 245, 255], 245);
+        }
+        let grip = width * 0.5;
+        canvas.round(
+            [grip - 13.0, 4.5, grip + 13.0, 7.5],
+            1.5,
+            [218, 240, 251],
+            140,
+        );
+        for x in [5.5, width - 5.5] {
+            canvas.round([x - 1.5, 25.0, x + 1.5, 44.0], 1.5, [218, 240, 251], 140);
+        }
+        if frame.editing {
+            for index in 0..frame.items.len() {
+                let [x, y] = layout.badge_center(index);
+                canvas.round([x - 9.1, y - 9.1, x + 9.1, y + 9.1], 9.1, [46, 21, 29], 255);
+                canvas.round(
+                    [x - 7.2, y - 7.2, x + 7.2, y + 7.2],
+                    7.2,
+                    [226, 101, 114],
+                    255,
+                );
+                canvas.round(
+                    [x - 3.6, y - 0.9, x + 3.6, y + 0.9],
+                    0.7,
+                    [255, 247, 244],
+                    255,
+                );
+            }
+        }
+        dib.present(hwnd, layout.origin)
+    }
+
+    pub fn print(&self, dc: HDC) {
+        if let Some(dib) = &self.dib {
+            // WM_PRINT supplies a DC from the caller. The buffer is our last rendered frame.
+            unsafe {
+                let _ = AlphaBlend(
+                    dc,
+                    0,
+                    0,
+                    dib.width,
+                    dib.height,
+                    dib.dc,
+                    0,
+                    0,
+                    dib.width,
+                    dib.height,
+                    BLENDFUNCTION {
+                        BlendOp: AC_SRC_OVER as u8,
+                        SourceConstantAlpha: 255,
+                        AlphaFormat: AC_SRC_ALPHA as u8,
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+    }
+}
+
+pub struct Dib {
+    pub dc: HDC,
+    bitmap: HBITMAP,
+    previous: HGDIOBJ,
+    bits: *mut u32,
+    pub width: i32,
+    pub height: i32,
+}
+
+impl Dib {
+    pub fn new(width: i32, height: i32) -> Result<Self> {
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width,
+                biHeight: -height,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // The selected bitmap owns the buffer until it is explicitly deselected in Drop.
+        unsafe {
+            let dc = CreateCompatibleDC(None);
+            if dc.is_invalid() {
+                return Err(windows::core::Error::from_win32());
+            }
+            let mut bits = std::ptr::null_mut();
+            let bitmap = match CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0)
+            {
+                Ok(bitmap) => bitmap,
+                Err(error) => {
+                    let _ = DeleteDC(dc);
+                    return Err(error);
+                }
+            };
+            let previous = SelectObject(dc, bitmap.into());
+            Ok(Self {
+                dc,
+                bitmap,
+                previous,
+                bits: bits.cast(),
+                width,
+                height,
+            })
+        }
+    }
+
+    pub fn pixels(&mut self) -> &mut [u32] {
+        // This DIB is only selected into our DC, and the UI thread is its sole owner.
+        unsafe {
+            std::slice::from_raw_parts_mut(self.bits, self.width as usize * self.height as usize)
+        }
+    }
+
+    fn present(&self, hwnd: HWND, origin: POINT) -> Result<()> {
+        let size = SIZE {
+            cx: self.width,
+            cy: self.height,
+        };
+        let source = POINT::default();
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        // All parameters stay live, and the pixel buffer is premultiplied BGRA.
+        unsafe {
+            UpdateLayeredWindow(
+                hwnd,
+                None,
+                Some(&origin),
+                Some(&size),
+                Some(self.dc),
+                Some(&source),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            )
+        }
+    }
+}
+
+impl Drop for Dib {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.previous);
+            let _ = DeleteObject(self.bitmap.into());
+            let _ = DeleteDC(self.dc);
+        }
+    }
+}
+
+type Rgb = [u8; 3];
+
+struct Canvas<'a> {
+    pixels: &'a mut [u32],
+    layout: Layout,
+    text: &'a mut Option<Dib>,
+}
+
+impl Canvas<'_> {
+    fn item(&mut self, item: Item, frame: &Frame<'_>) {
+        let lift = frame.visual.lift(item);
+        let center_x = self.layout.center(item) + frame.visual.offset(item);
+        let center_y = 32.0 - 4.0 * lift
+            + if frame.visual.pressed == Some(item) {
+                2.5
+            } else {
+                0.0
+            };
+        match item {
+            Item::Brand => {
+                let diameter =
+                    (f32::from(frame.icon_size) + 6.0 + lift * 5.0).clamp(20.0, BRAND_WIDTH - 4.0);
+                // Rasterize once at a fixed crisp cache size per scale so hover animations
+                // scale smoothly via bilinear sampling without churning the SVG raster cache.
+                let base_px = ((BRAND_WIDTH - 2.0) * self.layout.scale).round().max(32.0) as i32;
+                if let Some(pixels) =
+                    widget_icons::pixels(WidgetIcon::GlassDrift, base_px, [255, 255, 255])
+                {
+                    let side = base_px as usize;
+                    if !frame.material.contrast {
+                        self.reflect_pixels(
+                            &pixels,
+                            side,
+                            side,
+                            center_x,
+                            center_y + diameter * 0.43,
+                            diameter,
+                        );
+                    }
+                    self.blit_pixels(&pixels, side, side, center_x, center_y, diameter);
+                }
+            }
+            Item::Battery | Item::Hidden | Item::Date | Item::Weather => {
+                self.status_item(item, center_x, frame)
+            }
+            Item::Pin(index) => {
+                let Some(entry) = frame.items.get(index) else {
+                    return;
+                };
+                if let Some(widget) = &entry.widget {
+                    self.widget(index, center_x, center_y, widget, frame);
+                } else if let Some(icon) = entry.icon {
+                    let diameter = (f32::from(frame.icon_size) + 10.0 + lift * 6.0)
+                        .min(self.layout.slot_widths[index] - 5.0)
+                        .max(1.0);
+                    let light_tile = needs_light_icon_backing(icon);
+                    if !frame.material.contrast && !light_tile {
+                        self.reflection(icon, center_x, center_y + diameter * 0.43, diameter);
+                    }
+                    let icon_diameter = if light_tile {
+                        let half = diameter * 0.44;
+                        self.round(
+                            [
+                                center_x - half,
+                                center_y - half,
+                                center_x + half,
+                                center_y + half,
+                            ],
+                            diameter * 0.19,
+                            [23, 32, 44],
+                            115,
+                        );
+                        self.round(
+                            [
+                                center_x - half + 0.8,
+                                center_y - half + 0.8,
+                                center_x + half - 0.8,
+                                center_y + half - 0.8,
+                            ],
+                            diameter * 0.17,
+                            [250, 251, 253],
+                            255,
+                        );
+                        diameter * 0.76
+                    } else {
+                        diameter
+                    };
+                    self.icon(icon, center_x, center_y, icon_diameter);
+                }
+                match entry.indicator {
+                    Indicator::Active => {
+                        self.round(
+                            [center_x - 8.5, 59.0, center_x + 8.5, 62.0],
+                            1.5,
+                            [14, 22, 31],
+                            240,
+                        );
+                        self.round(
+                            [center_x - 7.0, 59.7, center_x + 7.0, 61.3],
+                            0.8,
+                            [206, 244, 255],
+                            255,
+                        );
+                    }
+                    Indicator::Running => {
+                        self.round(
+                            [center_x - 2.4, 58.3, center_x + 2.4, 63.1],
+                            2.4,
+                            [21, 28, 39],
+                            230,
+                        );
+                        self.round(
+                            [center_x - 1.45, 59.25, center_x + 1.45, 62.15],
+                            1.45,
+                            [245, 248, 254],
+                            255,
+                        );
+                    }
+                    Indicator::Hidden => {}
+                }
+            }
+            Item::Search => {
+                self.mark([center_x - 2.0, center_y - 2.0], 6.6, true);
+                self.line(
+                    [center_x + 3.2, center_y + 3.2],
+                    [center_x + 8.5, center_y + 8.5],
+                );
+                if frame.panel_open {
+                    self.round(
+                        [center_x - 6.0, 59.0, center_x + 6.0, 61.0],
+                        1.0,
+                        [214, 245, 255],
+                        255,
+                    );
+                }
+            }
+        }
+        if frame.visual.focus == Some(item) {
+            let width = self.layout.item_half_width(item).max(2.0) - 1.0;
+            let outline = [center_x - width, 7.0, center_x + width, 54.0];
+            self.shape(outline, |p| {
+                (
+                    [244, 250, 255],
+                    220,
+                    glass::distance(p, outline, 11.0).abs() - 0.65,
+                )
+            });
+        }
+    }
+
+    fn status_item(&mut self, item: Item, x: f32, frame: &Frame<'_>) {
+        let reading = &frame.status;
+        let half = self.layout.item_half_width(item) - 1.0;
+        let bounds = [x - half, 13.0, x + half, 55.0];
+        let hover = frame.visual.hover == Some(item) || frame.visual.focus == Some(item);
+        if matches!(item, Item::Battery | Item::Hidden) {
+            self.round(
+                bounds,
+                10.0,
+                if hover { [47, 91, 109] } else { [17, 30, 42] },
+                if frame.material.contrast { 255 } else { 190 },
+            );
+        } else if hover {
+            self.round(
+                [bounds[0] + 2.0, 15.0, bounds[2] - 2.0, 53.0],
+                9.0,
+                [62, 107, 131],
+                92,
+            );
+        }
+        let ink = [244, 249, 252];
+        let dim = [177, 213, 228];
+        let accent = [255, 103, 92];
+        match item {
+            Item::Battery => {
+                if let Some(level) = reading.battery.level {
+                    let top = bounds[3] - 2.0 - f32::from(level) * 0.38;
+                    let liquid = if level <= 15 {
+                        [181, 67, 82]
+                    } else {
+                        [29, 104, 160]
+                    };
+                    self.shape(bounds, |[px, py]| {
+                        let wave = ((px - x) * 0.22 + reading.wave).sin() * 1.8;
+                        let inside = glass::distance([px, py], bounds, 10.0);
+                        (liquid, 245, inside.max(top + wave - py))
+                    });
+                    self.label(x, 15.0, &format!("{level}%"), 15.0, ink);
+                    self.label(x, 36.0, reading.battery.description(), 9.0, ink);
+                }
+            }
+            Item::Hidden => {
+                self.line([x - 6.0, 35.0], [x, 29.0]);
+                self.line([x, 29.0], [x + 6.0, 35.0]);
+            }
+            Item::Date => {
+                self.label_sized(
+                    x,
+                    19.0,
+                    &reading.weekday.to_ascii_uppercase(),
+                    8.5,
+                    accent,
+                    66.0,
+                    14.0,
+                );
+                self.label_sized(x, 32.0, &reading.date, 16.0, ink, 62.0, 21.0);
+            }
+            Item::Weather => {
+                self.label_sized(x - 9.0, 15.0, &reading.time, 16.0, ink, 47.0, 22.0);
+                self.label_sized(x + 27.0, 20.0, reading.meridiem, 8.0, dim, 23.0, 15.0);
+                if let Some(condition) = reading.condition {
+                    self.weather_icon(x - 22.0, 43.0, condition);
+                    self.label_sized(x + 4.0, 36.0, reading.weather, 11.0, dim, 58.0, 18.0);
+                } else {
+                    self.label_sized(x, 37.0, reading.weather, 10.0, dim, 76.0, 17.0);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn weather_icon(&mut self, x: f32, y: f32, condition: &str) {
+        if condition == "Clear" {
+            let gold = [255, 204, 119];
+            self.round([x - 2.8, y - 2.8, x + 2.8, y + 2.8], 2.8, gold, 255);
+            for (dx, dy) in [
+                (0.0, 4.7),
+                (0.0, -4.7),
+                (4.7, 0.0),
+                (-4.7, 0.0),
+                (3.4, 3.4),
+                (-3.4, -3.4),
+                (3.4, -3.4),
+                (-3.4, 3.4),
+            ] {
+                self.round(
+                    [x + dx - 0.65, y + dy - 0.65, x + dx + 0.65, y + dy + 0.65],
+                    0.65,
+                    gold,
+                    255,
+                );
+            }
+        } else {
+            let cloud = [177, 213, 228];
+            self.round([x - 5.4, y - 1.5, x + 5.4, y + 2.4], 1.9, cloud, 255);
+            self.round([x - 3.0, y - 4.1, x + 2.6, y + 1.6], 2.7, cloud, 255);
+            if matches!(condition, "Rain" | "Snow" | "Storm") {
+                for dx in [-2.9, 0.0, 2.9] {
+                    self.round(
+                        [x + dx - 0.55, y + 3.6, x + dx + 0.55, y + 5.1],
+                        0.55,
+                        [114, 207, 248],
+                        255,
+                    );
+                }
+            }
+        }
+    }
+
+    fn label(&mut self, x: f32, top: f32, label: &str, size: f32, ink: Rgb) {
+        self.label_sized(x, top, label, size, ink, 84.0, 24.0);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn label_sized(
+        &mut self,
+        x: f32,
+        top: f32,
+        label: &str,
+        size: f32,
+        ink: Rgb,
+        width_dip: f32,
+        height_dip: f32,
+    ) {
+        self.label_aligned(x, top, label, size, ink, width_dip, height_dip, DT_CENTER);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn label_aligned(
+        &mut self,
+        x: f32,
+        top: f32,
+        label: &str,
+        size: f32,
+        ink: Rgb,
+        width_dip: f32,
+        height_dip: f32,
+        alignment: DRAW_TEXT_FORMAT,
+    ) {
+        let scale = self.layout.scale;
+        let width = (width_dip * scale).ceil() as i32;
+        let height = (height_dip * scale).ceil() as i32;
+        if self
+            .text
+            .as_ref()
+            .is_none_or(|old| old.width != width * 2 || old.height != height * 2)
+        {
+            *self.text = Dib::new(width * 2, height * 2).ok();
+        }
+        let Some(mask) = self.text.as_mut() else {
+            return;
+        };
+        mask.pixels().fill(0);
+        let mut rect = RECT {
+            right: width * 2,
+            bottom: height * 2,
+            ..Default::default()
+        };
+        let mut label = crate::wide(label);
+        let length = label.len() - 1;
+        unsafe {
+            let font = crate::theme::font(-(size * scale * 2.0).round() as i32, 600);
+            let old = SelectObject(mask.dc, font.into());
+            SetTextColor(mask.dc, COLORREF(0xffffff));
+            SetBkMode(mask.dc, TRANSPARENT);
+            DrawTextW(
+                mask.dc,
+                &mut label[..length],
+                &mut rect,
+                alignment | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+            );
+            SelectObject(mask.dc, old);
+            let _ = DeleteObject(font.into());
+            let _ = GdiFlush();
+        }
+        let left = (x * scale).round() as i32 - width / 2;
+        let top = (top * scale).round() as i32;
+        let pixels = mask.pixels();
+        let stride = (2 * width) as usize;
+        for y in 0..height {
+            for x in 0..width {
+                let i = (y as usize * stride + x as usize) * 2;
+                let alpha = ([i, i + 1, i + stride, i + stride + 1]
+                    .into_iter()
+                    .map(|i| pixels[i] & 255)
+                    .sum::<u32>()
+                    + 2)
+                    / 4;
+                let (dx, dy) = (left + x, top + y);
+                if alpha > 0
+                    && (0..self.layout.width).contains(&dx)
+                    && (0..self.layout.height).contains(&dy)
+                {
+                    let dest = &mut self.pixels[(dy * self.layout.width + dx) as usize];
+                    *dest = over(*dest, ink, alpha);
+                }
+            }
+        }
+    }
+
+    fn widget(&mut self, index: usize, x: f32, y: f32, widget: &WidgetView, frame: &Frame<'_>) {
+        let available = (self.layout.slot_widths[index] - 6.0).max(1.0);
+        type TileDraw = fn(&mut dyn TileCanvas, &WidgetView);
+        let (size, draw): ([i32; 2], TileDraw) = if available >= 185.0 {
+            (widget_tiles::PREVIEW_SIZE, widget_tiles::detailed)
+        } else if available >= 105.0 {
+            (widget_tiles::MEDIUM_SIZE, widget_tiles::medium)
+        } else {
+            (widget_tiles::COMPACT_SIZE, widget_tiles::compact)
+        };
+        let [width, height] = size.map(|value| value as f32);
+        let card_height = (f32::from(frame.icon_size) + 20.0).clamp(43.0, WIDGET_CARD_HEIGHT);
+        let scale = (available / width).min(card_height / height);
+        let half = available * 0.5;
+        let vertical = card_height * 0.5;
+        let bounds = [x - half, y - vertical, x + half, y + vertical];
+        self.shape(bounds, |p| {
+            let (color, alpha, d) = frame.material.shade(frame.backdrop, p, bounds, 11.0);
+            (glass::mix(color, [11, 21, 31], 0.44), alpha, d)
+        });
+        let mut media_view;
+        let widget = if widget.kind == Widget::NowPlaying
+            && widget.active
+            && (widget.visualizer != crate::widgets::Visualizer::Off
+                || widget.visualizer_appearance.pets.contains(&true))
+            && frame.visual.hover != Some(Item::Pin(index))
+            && frame.visual.focus != Some(Item::Pin(index))
+        {
+            media_view = widget.clone();
+            media_view.media_controls = false;
+            &media_view
+        } else {
+            widget
+        };
+        draw(
+            &mut DockTile {
+                canvas: self,
+                origin: [x - width * scale / 2.0, y - height * scale / 2.0],
+                scale,
+            },
+            widget,
+        );
+    }
+
+    fn icon(&mut self, icon: &Icon, cx: f32, cy: f32, diameter: f32) {
+        self.blit_pixels(&icon.pixels, icon.width, icon.height, cx, cy, diameter);
+    }
+
+    fn blit_pixels(
+        &mut self,
+        pixels: &[u32],
+        src_width: usize,
+        src_height: usize,
+        cx: f32,
+        cy: f32,
+        diameter: f32,
+    ) {
+        if pixels.is_empty() || src_width == 0 || src_height == 0 {
+            return;
+        }
+        let scale = self.layout.scale;
+        let size = (diameter * scale).round().max(1.0) as usize;
+        let x0 = (cx * scale - size as f32 / 2.0).round() as i32;
+        let y0 = (cy * scale - size as f32 / 2.0).round() as i32;
+        for y in 0..size {
+            let dest_y = y0 + y as i32;
+            if dest_y < 0 || dest_y >= self.layout.height {
+                continue;
+            }
+            for x in 0..size {
+                let dest_x = x0 + x as i32;
+                if dest_x < 0 || dest_x >= self.layout.width {
+                    continue;
+                }
+                let sx = ((x as f32 + 0.5) * src_width as f32 / size as f32 - 0.5)
+                    .clamp(0.0, src_width.saturating_sub(1) as f32);
+                let sy = ((y as f32 + 0.5) * src_height as f32 / size as f32 - 0.5)
+                    .clamp(0.0, src_height.saturating_sub(1) as f32);
+                let x0 = sx.floor() as usize;
+                let y0 = sy.floor() as usize;
+                let x1 = (x0 + 1).min(src_width - 1);
+                let y1 = (y0 + 1).min(src_height - 1);
+                let fx = sx - x0 as f32;
+                let fy = sy - y0 as f32;
+                let samples = [
+                    pixels[y0 * src_width + x0],
+                    pixels[y0 * src_width + x1],
+                    pixels[y1 * src_width + x0],
+                    pixels[y1 * src_width + x1],
+                ];
+                let mut value = 0u32;
+                for shift in [0, 8, 16, 24] {
+                    let top = (samples[0] >> shift & 255) as f32 * (1.0 - fx)
+                        + (samples[1] >> shift & 255) as f32 * fx;
+                    let bottom = (samples[2] >> shift & 255) as f32 * (1.0 - fx)
+                        + (samples[3] >> shift & 255) as f32 * fx;
+                    value |= ((top * (1.0 - fy) + bottom * fy).round() as u32) << shift;
+                }
+                let alpha = value >> 24;
+                let background = &mut self.pixels[(dest_y * self.layout.width + dest_x) as usize];
+                if alpha != 0 {
+                    *background = composite(*background, value, alpha);
+                }
+            }
+        }
+    }
+
+    fn reflection(&mut self, icon: &Icon, cx: f32, top: f32, diameter: f32) {
+        self.reflect_pixels(&icon.pixels, icon.width, icon.height, cx, top, diameter);
+    }
+
+    fn reflect_pixels(
+        &mut self,
+        pixels: &[u32],
+        src_width: usize,
+        src_height: usize,
+        cx: f32,
+        top: f32,
+        diameter: f32,
+    ) {
+        if pixels.is_empty() || src_width == 0 || src_height == 0 {
+            return;
+        }
+        let scale = self.layout.scale;
+        let width = (diameter * scale).round().max(1.0) as usize;
+        let height = (diameter * scale * 0.42).round().max(1.0) as usize;
+        let x0 = (cx * scale - width as f32 / 2.0).round() as i32;
+        let y0 = (top * scale).round() as i32;
+        for y in 0..height {
+            let dest_y = y0 + y as i32;
+            if dest_y < 0 || dest_y >= (66.0 * scale).round() as i32 {
+                continue;
+            }
+            let fade = (1.0 - y as f32 / height as f32).powf(1.35) * 0.37;
+            let sy = src_height - 1 - y * src_height / height;
+            for x in 0..width {
+                let dest_x = x0 + x as i32;
+                if dest_x < 0 || dest_x >= self.layout.width {
+                    continue;
+                }
+                let value = pixels[sy * src_width + x * src_width / width];
+                let alpha = ((value >> 24) as f32 * fade).round() as u32;
+                if alpha == 0 {
+                    continue;
+                }
+                let channel = |shift| (((value >> shift) & 255u32) as f32 * fade).round() as u32;
+                let reflection =
+                    (alpha << 24) | (channel(16) << 16) | (channel(8) << 8) | channel(0);
+                let background = &mut self.pixels[(dest_y * self.layout.width + dest_x) as usize];
+                *background = composite(*background, reflection, alpha);
+            }
+        }
+    }
+
+    fn mark(&mut self, [x, y]: [f32; 2], radius: f32, ring: bool) {
+        let extent = radius + 2.0;
+        let bounds = [x - extent, y - extent, x + extent, y + extent];
+        self.shape(bounds, |[px, py]| {
+            let d = (px - x).hypot(py - y) - radius;
+            let d = if ring { d.abs() - 0.75 } else { d };
+            ([21, 30, 39], 235, d - 0.8)
+        });
+        self.shape(bounds, |[px, py]| {
+            let d = (px - x).hypot(py - y) - radius;
+            ([242, 249, 253], 255, if ring { d.abs() - 0.8 } else { d })
+        });
+    }
+
+    fn line(&mut self, [x, y]: [f32; 2], [u, v]: [f32; 2]) {
+        let bounds = [
+            x.min(u) - 2.0,
+            y.min(v) - 2.0,
+            x.max(u) + 2.0,
+            y.max(v) + 2.0,
+        ];
+        for (color, radius) in [([21, 30, 39], 1.55), ([242, 249, 253], 0.8)] {
+            self.shape(bounds, |[px, py]| {
+                let (dx, dy) = (u - x, v - y);
+                let t = (((px - x) * dx + (py - y) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
+                (
+                    color,
+                    255,
+                    (px - x - t * dx).hypot(py - y - t * dy) - radius,
+                )
+            });
+        }
+    }
+
+    fn round(&mut self, bounds: [f32; 4], radius: f32, color: Rgb, alpha: u8) {
+        self.shape(bounds, |p| {
+            (color, alpha, glass::distance(p, bounds, radius))
+        });
+    }
+
+    fn shape(&mut self, bounds: [f32; 4], paint: impl Fn([f32; 2]) -> (Rgb, u8, f32)) {
+        let s = self.layout.scale;
+        let px = |x: f32, size: i32| ((x * s).floor() as i32).clamp(0, size);
+        for y in px(bounds[1] - 1.0, self.layout.height)..px(bounds[3] + 2.0, self.layout.height) {
+            for x in px(bounds[0] - 1.0, self.layout.width)..px(bounds[2] + 2.0, self.layout.width)
+            {
+                let point = [(x as f32 + 0.5) / s, (y as f32 + 0.5) / s];
+                let (color, alpha, distance) = paint(point);
+                let alpha =
+                    (f32::from(alpha) * (0.5 - distance * s).clamp(0.0, 1.0)).round() as u32;
+                if alpha == 0 {
+                    continue;
+                }
+                let pixel = &mut self.pixels[(y * self.layout.width + x) as usize];
+                *pixel = over(*pixel, color, alpha);
+            }
+        }
+    }
+}
+
+struct DockTile<'a, 'frame> {
+    canvas: &'a mut Canvas<'frame>,
+    origin: [f32; 2],
+    scale: f32,
+}
+
+impl DockTile<'_, '_> {
+    fn point(&self, [x, y]: [i32; 2]) -> [f32; 2] {
+        [
+            self.origin[0] + x as f32 * self.scale,
+            self.origin[1] + y as f32 * self.scale,
+        ]
+    }
+
+    fn bounds(&self, [l, t, r, b]: [i32; 4]) -> [f32; 4] {
+        let [l, t] = self.point([l, t]);
+        let [r, b] = self.point([r, b]);
+        [l, t, r, b]
+    }
+
+    /// Draws a square premultiplied image centred in a tile rectangle.
+    fn sprite(&mut self, rect: [i32; 4], render: impl FnOnce(i32) -> Option<std::rc::Rc<[u32]>>) {
+        let [left, top, right, bottom] = self
+            .bounds(rect)
+            .map(|dip| (dip * self.canvas.layout.scale).round() as i32);
+        let size = (right - left).min(bottom - top);
+        let Some(pixels) = render(size) else {
+            return;
+        };
+        let x = (left + right - size) / 2;
+        let y = (top + bottom - size) / 2;
+        let width = self.canvas.layout.width;
+        let height = self.canvas.layout.height;
+        for dy in y.max(0)..(y + size).min(height) {
+            for dx in x.max(0)..(x + size).min(width) {
+                let source = pixels[((dy - y) * size + dx - x) as usize];
+                let index = (dy * width + dx) as usize;
+                self.canvas.pixels[index] =
+                    composite(self.canvas.pixels[index], source, source >> 24);
+            }
+        }
+    }
+}
+
+impl TileCanvas for DockTile<'_, '_> {
+    fn fill(&mut self, rect: [i32; 4], radius: i32, color: Rgb) {
+        self.canvas
+            .round(self.bounds(rect), radius as f32 * self.scale, color, 255);
+    }
+
+    fn outline(&mut self, rect: [i32; 4], radius: i32, width: i32, color: Rgb) {
+        let b = self.bounds(rect);
+        let r = (radius as f32 * self.scale).min((b[2] - b[0]).min(b[3] - b[1]) * 0.5);
+        let half = (width as f32 * self.scale * 0.5).max(0.5);
+        self.canvas
+            .shape([b[0] - half, b[1] - half, b[2] + half, b[3] + half], |p| {
+                (color, 255, glass::distance(p, b, r).abs() - half)
+            });
+    }
+
+    fn icon(&mut self, icon: WidgetIcon, rect: [i32; 4], ink: Rgb) {
+        self.sprite(rect, |size| widget_icons::pixels(icon, size, ink));
+    }
+
+    fn dancer(&mut self, dancer: widget_icons::Dancer, rect: [i32; 4]) {
+        self.sprite(rect, |size| widget_icons::dancer(dancer, size));
+    }
+
+    fn stroke(&mut self, from: [i32; 2], to: [i32; 2], width: i32, color: Rgb) {
+        let [x, y] = self.point(from);
+        let [u, v] = self.point(to);
+        let radius = width as f32 * self.scale / 2.0;
+        let [dx, dy] = [u - x, v - y];
+        let length_sq = (dx * dx + dy * dy).max(f32::EPSILON);
+        self.canvas.shape(
+            [
+                x.min(u) - radius,
+                y.min(v) - radius,
+                x.max(u) + radius,
+                y.max(v) + radius,
+            ],
+            |[px, py]| {
+                let t = (((px - x) * dx + (py - y) * dy) / length_sq).clamp(0.0, 1.0);
+                (
+                    color,
+                    255,
+                    (px - x - t * dx).hypot(py - y - t * dy) - radius,
+                )
+            },
+        );
+    }
+
+    fn caption(&mut self, text: &str, rect: [i32; 4], size: i32, color: Rgb, _bold: bool) {
+        self.draw_caption(text, rect, size, color, DT_CENTER);
+    }
+
+    fn left_caption(&mut self, text: &str, rect: [i32; 4], size: i32, color: Rgb, _bold: bool) {
+        self.draw_caption(text, rect, size, color, DT_LEFT);
+    }
+
+    fn right_caption(&mut self, text: &str, rect: [i32; 4], size: i32, color: Rgb, _bold: bool) {
+        self.draw_caption(text, rect, size, color, DT_RIGHT);
+    }
+}
+
+impl DockTile<'_, '_> {
+    fn draw_caption(
+        &mut self,
+        text: &str,
+        rect: [i32; 4],
+        size: i32,
+        color: Rgb,
+        align: DRAW_TEXT_FORMAT,
+    ) {
+        let [l, t, r, b] = self.bounds(rect);
+        let size = size as f32 * self.scale;
+        let top = t + ((b - t - size * 1.2) / 2.0).max(0.0);
+        self.canvas
+            .label_aligned((l + r) * 0.5, top, text, size, color, r - l, b - top, align);
+    }
+}
+
+pub(crate) fn composite(background: u32, foreground: u32, alpha: u32) -> u32 {
+    let channel = |shift| {
+        ((foreground >> shift) & 255u32)
+            + (((background >> shift) & 255u32) * (255u32 - alpha) + 127u32) / 255u32
+    };
+    (channel(24) << 24) | (channel(16) << 16) | (channel(8) << 8) | channel(0)
+}
+
+fn needs_light_icon_backing(icon: &Icon) -> bool {
+    let mut visible = 0usize;
+    let mut opaque = 0usize;
+    let mut luminance_sum = 0u64;
+    let mut chroma_sum = 0u64;
+    for &pixel in &icon.pixels {
+        let alpha = (pixel >> 24) & 255;
+        if alpha < 32 {
+            continue;
+        }
+        visible += 1;
+        if alpha > 220 {
+            opaque += 1;
+        }
+        // Icon buffers are premultiplied BGRA, so recover the source color
+        // before measuring it. Transparent dark glyphs need a light tile.
+        let unpremultiply =
+            |shift: u32| -> u32 { ((((pixel >> shift) & 255) * 255 + alpha / 2) / alpha).min(255) };
+        let red = unpremultiply(16) as u64;
+        let green = unpremultiply(8) as u64;
+        let blue = unpremultiply(0) as u64;
+        luminance_sum += 2126 * red + 7152 * green + 722 * blue;
+        chroma_sum += red.max(green).max(blue) - red.min(green).min(blue);
+    }
+    if visible == 0 {
+        return false;
+    }
+    let low_luminance = luminance_sum / (visible as u64) < 68 * 10_000;
+    let monochrome = chroma_sum / (visible as u64) < 38;
+    let transparent_glyph = opaque * 100 < icon.pixels.len() * 68;
+    low_luminance && monochrome && transparent_glyph
+}
+
+pub fn over(background: u32, [r, g, b]: Rgb, alpha: u32) -> u32 {
+    let inverse = 255 - alpha;
+    let channel = |foreground: u32, shift: u32| -> u32 {
+        (foreground * alpha + ((background >> shift) & 255u32) * inverse + 127) / 255
+    };
+    ((alpha + ((background >> 24) * inverse + 127) / 255) << 24)
+        | (channel(u32::from(r), 16) << 16)
+        | (channel(u32::from(g), 8) << 8)
+        | channel(u32::from(b), 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wide_widget_reserves_space_and_responds_at_its_edge() {
+        let display = RECT {
+            right: 1200,
+            bottom: 900,
+            ..Default::default()
+        };
+        let layout = Layout::new(display, 96, 100, None, &[53.0, 232.0, 53.0], [2, 1], false);
+        let widget = Item::Pin(1);
+        let right_side = POINT {
+            x: (layout.center(widget) + 100.0) as i32,
+            y: 32,
+        };
+        assert!(layout.hit(right_side, &Visual::default()) == Some(widget));
+        assert_eq!(layout.pin_insertion(right_side, 2), Some(2));
+        assert_eq!(layout.item_half_width(Item::Pin(0)), APP_SLOT_WIDTH * 0.48);
+        assert!(layout.marker_x(2) < layout.center(Item::Pin(2)));
+    }
+
+    #[test]
+    fn widget_expansion_yields_to_app_slots_on_a_crowded_dock() {
+        let display = RECT {
+            right: 520,
+            bottom: 900,
+            ..Default::default()
+        };
+        let layout = Layout::new(display, 96, 100, None, &[232.0, 53.0, 164.0], [3, 0], false);
+        assert_eq!(layout.width, 520);
+        assert_eq!(layout.item_half_width(Item::Pin(1)), APP_SLOT_WIDTH * 0.48);
+        assert!(layout.item_half_width(Item::Pin(0)) < 232.0 * 0.48);
+        assert!(
+            layout.center(Item::Search) + layout.item_half_width(Item::Search)
+                < layout.status_start()
+        );
+    }
+
+    #[test]
+    fn switching_unequal_widgets_preserves_their_animated_start_positions() {
+        let display = RECT {
+            right: 1200,
+            bottom: 900,
+            ..Default::default()
+        };
+        let before = Layout::new(display, 96, 100, None, &[53.0, 232.0, 164.0], [3, 0], false);
+        let after = Layout::new(display, 96, 100, None, &[232.0, 164.0, 53.0], [3, 0], false);
+        let mut visual = Visual::default();
+        visual.reordered(before, 0, 2);
+        for (old, new) in [(0, 2), (1, 0), (2, 1)] {
+            assert_eq!(
+                after.center(Item::Pin(new)) + visual.offset(Item::Pin(new)),
+                before.center(Item::Pin(old))
+            );
+        }
+        visual.reordered(after, 2, 0);
+        for (old, new) in [(2, 0), (0, 1), (1, 2)] {
+            assert_eq!(
+                before.center(Item::Pin(new)) + visual.offset(Item::Pin(new)),
+                after.center(Item::Pin(old))
+            );
+        }
+    }
+
+    #[test]
+    fn full_width_leaves_dock_height_and_app_spacing_unchanged() {
+        let display = RECT {
+            left: -128,
+            top: 0,
+            right: 2432,
+            bottom: 1440,
+        };
+        let compact = Layout::new(display, 144, 75, None, &[APP_SLOT_WIDTH; 8], [4, 1], false);
+        let expanded = Layout::new(
+            display,
+            144,
+            75,
+            Some(100.0),
+            &[APP_SLOT_WIDTH; 8],
+            [4, 1],
+            false,
+        );
+        assert_eq!(expanded.width, 2560);
+        assert_eq!(expanded.origin.x, display.left);
+        assert_eq!(expanded.origin.y, compact.origin.y);
+        assert_eq!(expanded.height, compact.height);
+        assert_eq!(
+            expanded.item_half_width(Item::Search),
+            compact.item_half_width(Item::Search)
+        );
+        assert!(expanded.center(Item::Weather) > expanded.width as f32 / expanded.scale - 60.0);
+    }
+
+    #[test]
+    fn battery_absence_removes_the_tile_and_its_space() {
+        let display = RECT {
+            right: 1920,
+            bottom: 1080,
+            ..Default::default()
+        };
+        let desktop = Layout::new(display, 96, 100, None, &[APP_SLOT_WIDTH; 3], [3, 0], false);
+        let laptop = Layout::new(display, 96, 100, None, &[APP_SLOT_WIDTH; 3], [3, 0], true);
+        assert!(!desktop.items().any(|item| item == Item::Battery));
+        assert!(laptop.items().any(|item| item == Item::Battery));
+        assert_eq!(laptop.width - desktop.width, BATTERY_WIDTH as i32);
+    }
+
+    #[test]
+    fn brand_icon_sits_on_left_edge_and_stays_clear_of_pins_and_resize_handle() {
+        let display = RECT {
+            right: 1920,
+            bottom: 1080,
+            ..Default::default()
+        };
+        for width_percent in [None, Some(100.0)] {
+            let layout = Layout::new(
+                display,
+                96,
+                100,
+                width_percent,
+                &[APP_SLOT_WIDTH; 4],
+                [4, 0],
+                false,
+            );
+            assert_eq!(layout.items().next(), Some(Item::Brand));
+            let brand_x = layout.center(Item::Brand);
+            let brand_half = layout.item_half_width(Item::Brand);
+            assert!(brand_x - brand_half > 10.0, "must clear left resize edge");
+            assert!(
+                brand_x + brand_half
+                    < layout.center(Item::Pin(0)) - layout.item_half_width(Item::Pin(0)),
+                "must stay clear of first pinned item"
+            );
+            let hit = layout.hit(
+                POINT {
+                    x: brand_x.round() as i32,
+                    y: 32,
+                },
+                &Visual::default(),
+            );
+            assert_eq!(hit, Some(Item::Brand));
+            assert!(
+                layout
+                    .resize_edge(POINT {
+                        x: brand_x.round() as i32,
+                        y: 32,
+                    })
+                    .is_none()
+            );
+        }
+    }
+}

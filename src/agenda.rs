@@ -1,0 +1,2190 @@
+use crate::{net, wide};
+use occur::{
+    Occurrence,
+    civil::{Date, DateTime},
+    sets::{RecurrenceSet, Stamp},
+};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Dwm::*;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::Security::Cryptography::*;
+use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::UI::{Controls::*, WindowsAndMessaging::*};
+use windows::core::{PCWSTR, Result, w};
+
+pub const PROVIDERS: [&str; 4] = ["Google", "Outlook", "iCloud", "Other"];
+pub const KINDS: [&str; 5] = ["Event", "Renewal", "Payout", "AI limit reset", "Due date"];
+pub const ADD: usize = 52;
+pub const REMOVE: usize = 53;
+pub const CONNECT: usize = 54;
+pub const DISCONNECT: usize = 55;
+pub const REFRESH: usize = 56;
+pub const WEATHER: usize = 57;
+pub const TODAY: usize = 58;
+pub const MINIMIZE: usize = 59;
+pub const CLOSE: usize = 60;
+pub const ENTRY_KIND: usize = 1;
+pub const GLASS_TIMER: usize = 1;
+const CHROME_HEIGHT: i32 = 66;
+const CALENDAR_WIDTH: i32 = 1080;
+const CALENDAR_HEIGHT: i32 = 820;
+type Bounds = [i32; 4];
+const MONTH_BAR: Bounds = [42, 70, 404, 108];
+const MONTH_PREV: Bounds = [46, 74, 76, 104];
+const MONTH_NEXT: Bounds = [370, 74, 400, 104];
+const DAY_GRID: Bounds = [35, 117, 411, 371];
+const DAY_LEFT: i32 = 48;
+const DAY_TOP: i32 = 144;
+const DAY_WIDTH: i32 = 50;
+const DAY_HEIGHT: i32 = 36;
+const DAY_AGENDA: Bounds = [458, 70, 1042, 410];
+const FIRST_EVENT_Y: i32 = 83;
+const EVENT_HEIGHT: i32 = 48;
+const TODAY_BUTTON: Bounds = [42, 386, 125, 422];
+const REMOVE_BUTTON: Bounds = [42, 429, 132, 465];
+const TITLE_FIELD: Bounds = [458, 429, 679, 467];
+const TIME_FIELD: Bounds = [687, 429, 779, 467];
+const KIND_FIELD: Bounds = [787, 429, 932, 467];
+const ADD_BUTTON: Bounds = [940, 429, 1042, 467];
+const PROVIDER_BUTTONS: [Bounds; 4] = [
+    [42, 550, 139, 588],
+    [147, 550, 252, 588],
+    [260, 550, 350, 588],
+    [358, 550, 430, 588],
+];
+const CONNECT_BUTTON: Bounds = [818, 550, 1036, 588];
+const REFRESH_BUTTON: Bounds = [546, 550, 665, 588];
+const DISCONNECT_BUTTON: Bounds = [675, 550, 808, 588];
+const VISIBLE_EVENTS: usize = 6;
+pub const FIRST_PROVIDER: usize = 70;
+const ACTIONS: [(Bounds, usize, &str, bool); 7] = [
+    (TODAY_BUTTON, TODAY, "Today", false),
+    (REMOVE_BUTTON, REMOVE, "Remove", false),
+    (ADD_BUTTON, ADD, "Add event", true),
+    (CONNECT_BUTTON, CONNECT, "Connect Google feed", true),
+    (REFRESH_BUTTON, REFRESH, "Refresh feeds", false),
+    (DISCONNECT_BUTTON, DISCONNECT, "Disconnect", false),
+    (SAVE_CITY, WEATHER, "Save city", true),
+];
+const CITY_FIELD: Bounds = [175, 653, 437, 691];
+const SAVE_CITY: Bounds = [445, 653, 550, 691];
+const FIELD_FILL: u32 = 0x00ff_ffff;
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct Entry {
+    pub date: u32,
+    pub time: String,
+    pub title: String,
+    pub kind: String,
+}
+
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
+pub struct Feed {
+    pub provider: usize,
+    pub protected_url: Vec<u8>,
+}
+
+impl Feed {
+    pub fn new(provider: usize, url: &str) -> Option<Self> {
+        let normalized = url
+            .strip_prefix("webcal://")
+            .map(|url| format!("https://{url}"));
+        let url = normalized.as_deref().unwrap_or(url);
+        if !url.starts_with("https://") || url.len() < 12 {
+            return None;
+        }
+        protect(url.as_bytes(), false).map(|protected_url| Self {
+            provider,
+            protected_url,
+        })
+    }
+
+    pub fn fetch(&self) -> std::result::Result<Vec<Entry>, String> {
+        let name = PROVIDERS.get(self.provider).ok_or("Unknown provider.")?;
+        let bytes = protect(&self.protected_url, true)
+            .ok_or("Windows could not unlock the calendar address.")?;
+        let url = String::from_utf8(bytes).map_err(|_| "Invalid calendar address.")?;
+        let body = net::get(&url)?;
+        let text = std::str::from_utf8(&body).map_err(|_| "The feed is not a UTF-8 calendar.")?;
+        if !text.contains("BEGIN:VCALENDAR") {
+            return Err("The address did not return an iCalendar feed.".into());
+        }
+        let now = unsafe { GetLocalTime() };
+        let today = Date::new(i32::from(now.wYear), now.wMonth as u8, now.wDay as u8)
+            .ok_or("Windows returned an invalid local date.")?;
+        parse_calendar(text, name, today)
+    }
+}
+
+pub(crate) fn protect(input: &[u8], decrypt: bool) -> Option<Vec<u8>> {
+    let source = CRYPT_INTEGER_BLOB {
+        cbData: input.len().try_into().ok()?,
+        pbData: input.as_ptr().cast_mut(),
+    };
+    let mut result = CRYPT_INTEGER_BLOB::default();
+    unsafe {
+        let success = if decrypt {
+            CryptUnprotectData(
+                &source,
+                None,
+                None,
+                None,
+                None,
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut result,
+            )
+        } else {
+            CryptProtectData(
+                &source,
+                w!("GlassDrift calendar"),
+                None,
+                None,
+                None,
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut result,
+            )
+        };
+        success.ok()?;
+        if result.pbData.is_null() {
+            return None;
+        }
+        let bytes = std::slice::from_raw_parts(result.pbData, result.cbData as usize).to_vec();
+        let _ = LocalFree(Some(HLOCAL(result.pbData.cast())));
+        Some(bytes)
+    }
+}
+
+#[derive(Default)]
+struct FeedEvent {
+    uid: String,
+    title: Option<String>,
+    cancelled: bool,
+    recurrence_id: Option<String>,
+    dates: Vec<String>,
+}
+
+fn parse_calendar(
+    text: &str,
+    provider: &str,
+    today: Date,
+) -> std::result::Result<Vec<Entry>, String> {
+    let mut lines: Vec<String> = Vec::new();
+    for line in text.trim_start_matches('﻿').lines() {
+        if let Some(rest) = line.strip_prefix([' ', '\t']) {
+            if let Some(previous) = lines.last_mut() {
+                previous.push_str(rest);
+            }
+        } else {
+            lines.push(line.to_owned());
+        }
+    }
+
+    let mut zones = String::new();
+    let mut in_zone = false;
+    let mut event: Option<FeedEvent> = None;
+    let mut events = Vec::new();
+    let mut subcomponent = 0usize;
+    for line in lines {
+        if line.eq_ignore_ascii_case("BEGIN:VTIMEZONE") {
+            in_zone = true;
+        }
+        if in_zone {
+            zones.push_str(&line);
+            zones.push('\n');
+            in_zone = !line.eq_ignore_ascii_case("END:VTIMEZONE");
+            continue;
+        }
+        if line.eq_ignore_ascii_case("BEGIN:VEVENT") {
+            event = Some(FeedEvent::default());
+            subcomponent = 0;
+        } else if line.eq_ignore_ascii_case("END:VEVENT") {
+            if let Some(event) = event.take() {
+                events.push(event);
+            }
+        } else if let Some(event) = event.as_mut()
+            && let Some((property, value)) = line.split_once(':')
+        {
+            let name = property
+                .split(';')
+                .next()
+                .unwrap_or_default()
+                .to_ascii_uppercase();
+            match name.as_str() {
+                "BEGIN" => subcomponent += 1,
+                "END" => subcomponent = subcomponent.saturating_sub(1),
+                _ if subcomponent > 0 => {}
+                "UID" => event.uid = value.into(),
+                "SUMMARY" => event.title = Some(unescape_calendar_text(value)),
+                "STATUS" => event.cancelled = value.eq_ignore_ascii_case("CANCELLED"),
+                "RECURRENCE-ID" => {
+                    event.recurrence_id = Some(format!("EXDATE{}", &line[name.len()..]))
+                }
+                "DTSTART" | "RRULE" | "RDATE" | "EXDATE" => event.dates.push(line),
+                _ => {}
+            }
+        }
+    }
+
+    let mut exclusions = HashMap::<&str, Vec<&str>>::new();
+    let mut titles = HashMap::<&str, &str>::new();
+    for event in &events {
+        if event.uid.is_empty() {
+            continue;
+        }
+        if let Some(id) = &event.recurrence_id {
+            exclusions.entry(&event.uid).or_default().push(id);
+        } else if let Some(title) = &event.title {
+            titles.insert(&event.uid, title);
+        }
+    }
+
+    let mut entries = Vec::new();
+    let mut skipped = 0;
+    for event in &events {
+        const FEED_ENTRY_LIMIT: usize = 20_000;
+        if entries.len() >= FEED_ENTRY_LIMIT {
+            return Err("The feed contains more than 20,000 event occurrences.".into());
+        }
+        if event.cancelled {
+            continue;
+        }
+        let mut contents = zones.clone();
+        for line in &event.dates {
+            contents.push_str(line);
+            contents.push('\n');
+        }
+        if event.recurrence_id.is_none()
+            && let Some(excluded) = exclusions.get(event.uid.as_str())
+        {
+            for line in excluded {
+                contents.push_str(line);
+                contents.push('\n');
+            }
+        }
+        let options = occur::options::Options::default().with_step_budget(100_000);
+        let Ok(set) = RecurrenceSet::parse_with(&contents, &options) else {
+            skipped += 1;
+            continue;
+        };
+        let recurring = event.dates.iter().any(|line| {
+            line.get(..5)
+                .is_some_and(|name| name.eq_ignore_ascii_case("RRULE"))
+        });
+        let occurrences = if recurring {
+            recurrence_window(&set, today)
+        } else {
+            set.iter().map(|iter| iter.take(1_024).collect())
+        };
+        let Ok(occurrences) = occurrences else {
+            skipped += 1;
+            continue;
+        };
+        let title = event
+            .title
+            .as_deref()
+            .or_else(|| titles.get(event.uid.as_str()).copied())
+            .unwrap_or("Busy");
+        if entries.len() + occurrences.len() > FEED_ENTRY_LIMIT {
+            return Err("The feed contains more than 20,000 event occurrences.".into());
+        }
+        entries.extend(
+            occurrences
+                .into_iter()
+                .filter_map(|occurrence| feed_entry(occurrence, title, provider)),
+        );
+    }
+    if entries.is_empty() && skipped > 0 {
+        return Err("The feed contains calendar events GlassDrift could not read.".into());
+    }
+    Ok(entries)
+}
+
+fn unescape_calendar_text(value: &str) -> String {
+    let mut plain = String::new();
+    let mut chars = value.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('n' | 'N') => plain.push(' '),
+                Some(escaped @ (',' | ';' | '\\')) => plain.push(escaped),
+                Some(other) => plain.extend(['\\', other]),
+                None => plain.push('\\'),
+            }
+        } else {
+            plain.push(ch);
+        }
+    }
+    plain
+}
+
+fn recurrence_window(
+    set: &RecurrenceSet,
+    today: Date,
+) -> std::result::Result<Vec<Occurrence>, occur::Error> {
+    let as_stamp = |date| match set.dtstart() {
+        Stamp::Date(_) => Stamp::Date(date),
+        Stamp::Floating(_) => Stamp::Floating(DateTime::midnight(date)),
+        _ => Stamp::Utc(DateTime::midnight(date)),
+    };
+    let start = as_stamp(today.add_days(-366));
+    let end = as_stamp(today.add_days(731));
+    set.between_limited(&start, &end, 4_096)
+}
+
+fn feed_entry(occurrence: Occurrence, title: &str, provider: &str) -> Option<Entry> {
+    let (year, month, day, time) = match occurrence {
+        Occurrence::Date(date) => (date.year(), date.month(), date.day(), "All day".into()),
+        Occurrence::Floating(value) => {
+            let date = value.date();
+            (
+                date.year(),
+                date.month(),
+                date.day(),
+                format!("{:02}:{:02}", value.hour(), value.minute()),
+            )
+        }
+        _ => {
+            use occur::jiff::{Timestamp, ZonedDateTime, tz::TimeZone};
+            let local = ZonedDateTime::new(
+                Timestamp::from_second(occurrence.key()).ok()?,
+                TimeZone::system(),
+            );
+            (
+                i32::from(local.year()),
+                local.month() as u8,
+                local.day() as u8,
+                format!("{:02}:{:02}", local.hour(), local.minute()),
+            )
+        }
+    };
+    Some(Entry {
+        date: u32::try_from(year).ok()? * 10_000 + u32::from(month) * 100 + u32::from(day),
+        time,
+        title: title.into(),
+        kind: provider.into(),
+    })
+}
+
+pub struct Calendar {
+    pub hwnd: HWND,
+    control_font: HFONT,
+    edit_brush: HBRUSH,
+    dark_edit_brush: HBRUSH,
+    paint_buffer: std::cell::RefCell<Option<crate::dock::Dib>>,
+    glass: std::cell::RefCell<crate::glass::LiveGlass>,
+    title: HWND,
+    time: HWND,
+    kind: HWND,
+    selected_kind: std::cell::Cell<usize>,
+    selected_provider: std::cell::Cell<usize>,
+    city: HWND,
+    connect: HWND,
+    high_contrast: std::cell::Cell<bool>,
+    notice: HWND,
+    account_status: std::cell::RefCell<String>,
+    visible_local: std::cell::RefCell<Vec<Option<usize>>>,
+    selected_date: std::cell::Cell<u32>,
+    month_view: std::cell::Cell<(i32, u32)>,
+    day_entries: std::cell::RefCell<Vec<Entry>>,
+    event_dates: std::cell::RefCell<HashSet<u32>>,
+    selected_row: std::cell::Cell<Option<usize>>,
+    first_row: std::cell::Cell<usize>,
+    viewport: std::cell::Cell<(i32, i32)>,
+    controls: Vec<(HWND, [i32; 4])>,
+    idle: std::cell::Cell<crate::perf::BufferIdleTracker>,
+}
+
+impl Calendar {
+    pub fn new(instance: HINSTANCE, procedure: WNDPROC) -> Result<Self> {
+        unsafe {
+            let class = w!("GlassDriftCalendar");
+            if RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: procedure,
+                hInstance: instance,
+                hCursor: LoadCursorW(None, IDC_ARROW)?,
+                hbrBackground: HBRUSH((COLOR_WINDOW.0 as usize + 1) as *mut _),
+                lpszClassName: class,
+                ..Default::default()
+            }) == 0
+            {
+                return Err(windows::core::Error::from_win32());
+            }
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_COMPOSITED,
+                class,
+                w!("GlassDrift Calendar"),
+                WS_POPUP | WS_CLIPCHILDREN,
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
+                CALENDAR_WIDTH,
+                CALENDAR_HEIGHT,
+                None,
+                None,
+                Some(instance),
+                None,
+            )?;
+            let backdrop = DWMSBT_TRANSIENTWINDOW;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_SYSTEMBACKDROP_TYPE,
+                (&backdrop as *const DWM_SYSTEMBACKDROP_TYPE).cast(),
+                std::mem::size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
+            );
+            let corners = DWMWCP_ROUND;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                (&corners as *const DWM_WINDOW_CORNER_PREFERENCE).cast(),
+                std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+            );
+            let control_font = crate::theme::font(-14, 400);
+            let controls = std::cell::RefCell::new(Vec::new());
+            let control = |class: PCWSTR,
+                           label: PCWSTR,
+                           extra: WINDOW_STYLE,
+                           id: usize,
+                           [x, y, width, height]: [i32; 4]|
+             -> Result<HWND> {
+                let child = CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    class,
+                    label,
+                    WS_CHILD | WS_VISIBLE | extra,
+                    x,
+                    y,
+                    width,
+                    height,
+                    Some(hwnd),
+                    (id != 0).then_some(HMENU(id as *mut _)),
+                    Some(instance),
+                    None,
+                )?;
+                SendMessageW(
+                    child,
+                    WM_SETFONT,
+                    Some(WPARAM(control_font.0 as usize)),
+                    None,
+                );
+                controls.borrow_mut().push((child, [x, y, width, height]));
+                Ok(child)
+            };
+            let edit = |[left, top, right, _]: Bounds, hint: PCWSTR| -> Result<HWND> {
+                let child = control(
+                    w!("EDIT"),
+                    PCWSTR::null(),
+                    WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+                    0,
+                    [left + 10, CHROME_HEIGHT + top + 10, right - left - 20, 21],
+                )?;
+                SendMessageW(
+                    child,
+                    EM_SETMARGINS,
+                    Some(WPARAM((EC_LEFTMARGIN | EC_RIGHTMARGIN) as usize)),
+                    Some(LPARAM(0)),
+                );
+                crate::theme::style_edit(child, hint);
+                Ok(child)
+            };
+            let title = edit(TITLE_FIELD, w!("Event title"))?;
+            let time = edit(TIME_FIELD, w!("HH:MM"))?;
+            let [left, top, right, bottom] = KIND_FIELD;
+            let kind = control(
+                w!("BUTTON"),
+                w!("Event type: Event"),
+                WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32),
+                ENTRY_KIND,
+                [left, CHROME_HEIGHT + top, right - left, bottom - top],
+            )?;
+            let city = edit(CITY_FIELD, w!("City"))?;
+            let action = |id, text: &str, [left, top, right, bottom]: Bounds| {
+                let text = wide(text);
+                control(
+                    w!("BUTTON"),
+                    PCWSTR(text.as_ptr()),
+                    WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32),
+                    id,
+                    [left, CHROME_HEIGHT + top, right - left, bottom - top],
+                )
+            };
+            for (index, (name, bounds)) in PROVIDERS.into_iter().zip(PROVIDER_BUTTONS).enumerate() {
+                action(FIRST_PROVIDER + index, name, bounds)?;
+            }
+            let mut connect = HWND::default();
+            for (bounds, id, name, _) in ACTIONS {
+                let child = action(id, name, bounds)?;
+                if id == CONNECT {
+                    connect = child;
+                }
+            }
+            let notice = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!(""),
+                WS_CHILD,
+                0,
+                0,
+                0,
+                0,
+                Some(hwnd),
+                None,
+                Some(instance),
+                None,
+            )?;
+            let now = GetLocalTime();
+            let selected_date =
+                u32::from(now.wYear) * 10000 + u32::from(now.wMonth) * 100 + u32::from(now.wDay);
+            Ok(Self {
+                hwnd,
+                control_font,
+                edit_brush: CreateSolidBrush(COLORREF(FIELD_FILL)),
+                dark_edit_brush: CreateSolidBrush(
+                    crate::theme::Palette::for_appearance(false, true).control,
+                ),
+                paint_buffer: Default::default(),
+                glass: std::cell::RefCell::new(crate::glass::LiveGlass::new()),
+                title,
+                time,
+                kind,
+                selected_kind: Default::default(),
+                selected_provider: std::cell::Cell::new(0),
+                city,
+                connect,
+                high_contrast: std::cell::Cell::new(false),
+                notice,
+                account_status: std::cell::RefCell::new("No calendar account connected".to_owned()),
+                visible_local: Default::default(),
+                selected_date: std::cell::Cell::new(selected_date),
+                month_view: std::cell::Cell::new((i32::from(now.wYear), u32::from(now.wMonth))),
+                day_entries: Default::default(),
+                event_dates: Default::default(),
+                selected_row: std::cell::Cell::new(None),
+                first_row: std::cell::Cell::new(0),
+                viewport: std::cell::Cell::new((CALENDAR_WIDTH, CALENDAR_HEIGHT)),
+                controls: controls.into_inner(),
+                idle: std::cell::Cell::new(crate::perf::BufferIdleTracker::new()),
+            })
+        }
+    }
+
+    pub fn show(&self, city: &str, weather: bool, high_contrast: bool) {
+        {
+            let mut tracker = self.idle.get();
+            tracker.mark_shown();
+            self.idle.set(tracker);
+        }
+        self.set_high_contrast(high_contrast);
+        set_text(self.city, city);
+        unsafe {
+            self.fit_to_display();
+            let _ = self.capture_glass(false);
+            let _ = ShowWindow(self.hwnd, SW_SHOW);
+            let _ = SetTimer(
+                Some(self.hwnd),
+                GLASS_TIMER,
+                crate::glass::STILL_INTERVAL_MS,
+                None,
+            );
+            let _ = SetForegroundWindow(self.hwnd);
+            windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(if weather {
+                self.city
+            } else {
+                self.title
+            }))
+            .ok();
+        }
+    }
+
+    pub fn hide(&self) {
+        self.glass.borrow_mut().end_drag(self.hwnd);
+        {
+            let mut tracker = self.idle.get();
+            tracker.mark_hidden(std::time::Instant::now());
+            self.idle.set(tracker);
+        }
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), GLASS_TIMER);
+            let _ = ShowWindow(self.hwnd, SW_HIDE);
+        }
+    }
+
+    pub fn trim_if_hidden(&self, now: std::time::Instant) -> bool {
+        if unsafe { IsWindowVisible(self.hwnd).as_bool() } {
+            return false;
+        }
+        let mut tracker = self.idle.get();
+        if !tracker.should_release(now) {
+            return false;
+        }
+        let buf = self.paint_buffer.borrow_mut().take().is_some();
+        let glass = self.glass.borrow_mut().release_buffers(self.hwnd);
+        tracker.mark_released();
+        self.idle.set(tracker);
+        buf || glass
+    }
+
+    pub fn set_high_contrast(&self, high: bool) {
+        if self.high_contrast.replace(high) == high {
+            return;
+        }
+        if unsafe { IsWindowVisible(self.hwnd).as_bool() } {
+            let _ = self.capture_glass(false);
+        }
+        self.invalidate();
+        for &(child, _) in &self.controls {
+            unsafe {
+                let _ = InvalidateRect(Some(child), None, true);
+            }
+        }
+    }
+
+    pub fn begin_drag(&self) {
+        if !self.high_contrast.get() {
+            let mut area = RECT::default();
+            if unsafe { GetWindowRect(self.hwnd, &mut area) }.is_ok() {
+                self.glass.borrow_mut().begin_drag(self.hwnd, area);
+            }
+        }
+        unsafe {
+            let _ = SetTimer(
+                Some(self.hwnd),
+                GLASS_TIMER,
+                crate::glass::DRAG_INTERVAL_MS,
+                None,
+            );
+        }
+    }
+
+    pub fn on_move(&self) {
+        if self.glass.borrow().is_dragging() && self.glass.borrow().drag_ready() {
+            self.refresh_glass(true);
+        }
+    }
+
+    pub fn end_drag(&self) {
+        self.glass.borrow_mut().end_drag(self.hwnd);
+        unsafe {
+            let _ = SetTimer(
+                Some(self.hwnd),
+                GLASS_TIMER,
+                crate::glass::STILL_INTERVAL_MS,
+                None,
+            );
+        }
+        self.refresh_glass(true);
+    }
+
+    pub fn on_glass_timer(&self) {
+        let dragging = self.glass.borrow().is_dragging();
+        self.refresh_glass(dragging);
+    }
+
+    fn capture_glass(&self, require_visible: bool) -> bool {
+        unsafe {
+            if (require_visible && !IsWindowVisible(self.hwnd).as_bool())
+                || IsIconic(self.hwnd).as_bool()
+            {
+                return false;
+            }
+            let mut area = RECT::default();
+            if GetWindowRect(self.hwnd, &mut area).is_err() || area.right <= area.left {
+                return false;
+            }
+            let scale = ((area.right - area.left) as f32 / CALENDAR_WIDTH as f32).max(0.25);
+            self.glass.borrow_mut().capture(
+                self.hwnd,
+                area,
+                self.high_contrast.get(),
+                scale,
+                24.0,
+                None,
+            )
+        }
+    }
+
+    fn refresh_glass(&self, urgent: bool) {
+        if self.capture_glass(true) {
+            unsafe {
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
+                for &(child, _) in &self.controls {
+                    if child != self.title && child != self.time && child != self.city {
+                        let _ = InvalidateRect(Some(child), None, false);
+                    }
+                }
+                if urgent {
+                    let _ = UpdateWindow(self.hwnd);
+                }
+            }
+        }
+    }
+
+    fn fit_to_display(&self) {
+        unsafe {
+            let monitor = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            let mut window = RECT::default();
+            if !GetMonitorInfoW(monitor, &mut info).as_bool()
+                || GetWindowRect(self.hwnd, &mut window).is_err()
+            {
+                return;
+            }
+            let work = info.rcWork;
+            let scale = ((work.right - work.left) as f32 / CALENDAR_WIDTH as f32)
+                .min((work.bottom - work.top) as f32 / CALENDAR_HEIGHT as f32)
+                .min(1.0);
+            let units = |value: i32| (value as f32 * scale).round() as i32;
+            let width = units(CALENDAR_WIDTH);
+            let height = units(CALENDAR_HEIGHT);
+            if width <= 0 || height <= 0 {
+                return;
+            }
+            let changed = self.viewport.replace((width, height)) != (width, height);
+            let _ = SetWindowPos(
+                self.hwnd,
+                None,
+                window.left.clamp(work.left, work.right - width),
+                window.top.clamp(work.top, work.bottom - height),
+                width,
+                height,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            if changed {
+                for &(child, [x, y, w, h]) in &self.controls {
+                    let _ = SetWindowPos(
+                        child,
+                        None,
+                        units(x),
+                        units(y),
+                        units(w),
+                        units(h),
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+            }
+        }
+    }
+
+    pub fn logical_point(&self, point: POINT) -> POINT {
+        let (width, height) = self.viewport.get();
+        POINT {
+            x: point.x * CALENDAR_WIDTH / width,
+            y: point.y * CALENDAR_HEIGHT / height,
+        }
+    }
+
+    pub fn today(&self) {
+        let today = unsafe { GetLocalTime() };
+        let date =
+            u32::from(today.wYear) * 10000 + u32::from(today.wMonth) * 100 + u32::from(today.wDay);
+        self.selected_date.set(date);
+        self.month_view
+            .set((i32::from(today.wYear), u32::from(today.wMonth)));
+        self.selected_row.set(None);
+        self.invalidate();
+    }
+
+    pub fn date(&self) -> u32 {
+        self.selected_date.get()
+    }
+
+    pub fn click(&self, point: POINT) -> Option<usize> {
+        let point = self.logical_point(point);
+        let (x, mut y) = (point.x, point.y);
+        if (0..CHROME_HEIGHT).contains(&y) {
+            if (976..=1014).contains(&x) && (12..=48).contains(&y) {
+                return Some(MINIMIZE);
+            }
+            if (1020..=1058).contains(&x) && (12..=48).contains(&y) {
+                return Some(CLOSE);
+            }
+            return None;
+        }
+        y -= CHROME_HEIGHT;
+        for (bounds, step) in [(MONTH_PREV, -1), (MONTH_NEXT, 1)] {
+            if inside(bounds, x, y) {
+                self.shift_month(step);
+                return Some(0);
+            }
+        }
+        if inside(
+            [
+                DAY_LEFT,
+                DAY_TOP,
+                DAY_LEFT + 7 * DAY_WIDTH,
+                DAY_TOP + 6 * DAY_HEIGHT,
+            ],
+            x,
+            y,
+        ) {
+            let column = (x - DAY_LEFT) / DAY_WIDTH;
+            let row = (y - DAY_TOP) / DAY_HEIGHT;
+            let (year, month) = self.month_view.get();
+            let day = row * 7 + column - weekday(year, month, 1) as i32 + 1;
+            let (year, month, day) = normalize_date(year, month as i32, day);
+            self.selected_date
+                .set(year as u32 * 10000 + month * 100 + day);
+            self.month_view.set((year, month));
+            self.selected_row.set(None);
+            return Some(0);
+        }
+        if inside(DAY_AGENDA, x, y) && y >= FIRST_EVENT_Y {
+            let row = ((y - FIRST_EVENT_Y) / EVENT_HEIGHT) as usize;
+            let index = self.first_row.get() + row;
+            if row < VISIBLE_EVENTS && index < self.day_entries.borrow().len() {
+                self.selected_row.set(Some(index));
+                self.invalidate();
+            }
+            return None;
+        }
+        if let Some(provider) = PROVIDER_BUTTONS
+            .iter()
+            .position(|&bounds| inside(bounds, x, y))
+        {
+            self.select_provider(provider);
+            return Some(0);
+        }
+        for (bounds, control) in [
+            (TITLE_FIELD, self.title),
+            (TIME_FIELD, self.time),
+            (CITY_FIELD, self.city),
+        ] {
+            if inside(bounds, x, y) {
+                unsafe {
+                    let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(control));
+                }
+                return None;
+            }
+        }
+        [
+            (TODAY_BUTTON, TODAY),
+            (REMOVE_BUTTON, REMOVE),
+            (ADD_BUTTON, ADD),
+            (CONNECT_BUTTON, CONNECT),
+            (REFRESH_BUTTON, REFRESH),
+            (DISCONNECT_BUTTON, DISCONNECT),
+            (SAVE_CITY, WEATHER),
+        ]
+        .into_iter()
+        .find_map(|(bounds, command)| inside(bounds, x, y).then_some(command))
+    }
+
+    fn shift_month(&self, step: i32) {
+        let (year, month) = self.month_view.get();
+        let (year, month, _) = normalize_date(year, month as i32 + step, 1);
+        let old_day = (self.selected_date.get() % 100) as i32;
+        let day = old_day.min(days_in_month(year, month));
+        self.month_view.set((year, month));
+        self.selected_date
+            .set(year as u32 * 10000 + month * 100 + day as u32);
+        self.selected_row.set(None);
+    }
+
+    fn invalidate(&self) {
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, true);
+        }
+    }
+
+    pub fn paint(&self) {
+        crate::panel::paint_buffered(self.hwnd, &self.paint_buffer, |dc| self.paint_contents(dc));
+    }
+
+    fn paint_contents(&self, dc: HDC) {
+        unsafe {
+            let mut client = RECT::default();
+            let _ = GetClientRect(self.hwnd, &mut client);
+            let paint = CalendarPaint {
+                dc,
+                high: self.high_contrast.get(),
+            };
+            match self.glass.borrow().image() {
+                Some(glass) if !paint.high => {
+                    let _ = BitBlt(
+                        dc,
+                        0,
+                        0,
+                        client.right,
+                        client.bottom,
+                        Some(glass.dc),
+                        0,
+                        0,
+                        SRCCOPY,
+                    );
+                }
+                _ => crate::theme::backdrop(dc, client, &crate::theme::Palette::new(paint.high)),
+            }
+
+            let saved = SaveDC(dc);
+            let (width, height) = self.viewport.get();
+            let _ = SetMapMode(dc, MM_ANISOTROPIC);
+            let _ = SetWindowExtEx(dc, CALENDAR_WIDTH, CALENDAR_HEIGHT, None);
+            let _ = SetViewportExtEx(dc, width, height, None);
+
+            paint.card([28, 17, 55, 44], 27, rgb(0, 78, 153), rgb(255, 255, 255));
+            paint.calendar_glyph(41, 30);
+            paint.heading("GlassDrift Calendar", 66, 17, 14, rgb(31, 38, 50));
+            paint.button("", [976, 12, 1012, 48], false);
+            paint.button("", [1020, 12, 1056, 48], false);
+            paint.line([986, 30], [1002, 30], rgb(57, 68, 82), 1);
+            paint.line([1032, 25], [1044, 37], rgb(57, 68, 82), 1);
+            paint.line([1044, 25], [1032, 37], rgb(57, 68, 82), 1);
+            let _ = SetViewportOrgEx(dc, 0, CHROME_HEIGHT * height / CALENDAR_HEIGHT, None);
+
+            paint.card(
+                [18, 18, 428, 475],
+                24,
+                rgb(255, 255, 255),
+                rgb(222, 232, 245),
+            );
+            paint.card(
+                [440, 18, 1060, 475],
+                24,
+                rgb(255, 255, 255),
+                rgb(222, 232, 245),
+            );
+            paint.card(
+                [18, 490, 1060, 615],
+                22,
+                rgb(255, 255, 255),
+                rgb(222, 232, 245),
+            );
+            paint.card(
+                [18, 628, 1060, 736],
+                22,
+                rgb(255, 255, 255),
+                rgb(222, 232, 245),
+            );
+
+            paint.text(
+                "Calendar",
+                [42, 35, 403, 60],
+                18,
+                600,
+                rgb(31, 44, 62),
+                false,
+            );
+            paint.card(MONTH_BAR, 32, rgb(246, 249, 253), rgb(231, 238, 248));
+            let (year, month) = self.month_view.get();
+            paint.centered(
+                &format!("{} {year}", month_name(month)),
+                [MONTH_PREV[2], MONTH_BAR[1], MONTH_NEXT[0], MONTH_BAR[3]],
+                15,
+                rgb(37, 51, 69),
+                true,
+            );
+            for (bounds, right) in [(MONTH_PREV, false), (MONTH_NEXT, true)] {
+                paint.button("", bounds, false);
+                paint.chevron(
+                    (bounds[0] + bounds[2]) / 2,
+                    (bounds[1] + bounds[3]) / 2,
+                    right,
+                    rgb(57, 68, 82),
+                );
+            }
+            paint.card(DAY_GRID, 22, rgb(250, 252, 255), rgb(239, 243, 250));
+            for (col, day) in ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+                .into_iter()
+                .enumerate()
+            {
+                let x = DAY_LEFT + col as i32 * DAY_WIDTH;
+                paint.centered(
+                    day,
+                    [x, DAY_GRID[1] + 4, x + DAY_WIDTH, DAY_TOP],
+                    12,
+                    rgb(85, 101, 121),
+                    true,
+                );
+            }
+            self.paint_month(dc);
+            paint.text(
+                "Jump to today's date",
+                [136, TODAY_BUTTON[1], 390, TODAY_BUTTON[3]],
+                13,
+                400,
+                rgb(86, 102, 122),
+                false,
+            );
+
+            paint.text(
+                "Selected day",
+                [464, 35, 740, 60],
+                18,
+                600,
+                rgb(31, 44, 62),
+                false,
+            );
+            let display_date = format_date(self.date());
+            paint.card(
+                [769, 33, 1042, 61],
+                26,
+                rgb(246, 249, 253),
+                rgb(246, 249, 253),
+            );
+            paint.centered(
+                &display_date,
+                [775, 33, 1036, 61],
+                13,
+                rgb(65, 82, 105),
+                false,
+            );
+            paint.card(DAY_AGENDA, 22, rgb(247, 250, 255), rgb(233, 239, 248));
+            self.paint_entries(dc);
+            for (label, [left, top, right, _]) in [
+                ("Event title", TITLE_FIELD),
+                ("Time", TIME_FIELD),
+                ("Event type", KIND_FIELD),
+            ] {
+                paint.text(
+                    label,
+                    [left + 8, top - 18, right, top],
+                    11,
+                    550,
+                    rgb(65, 82, 105),
+                    false,
+                );
+            }
+            for (field, edit) in [(TITLE_FIELD, self.title), (TIME_FIELD, self.time)] {
+                self.paint_field(dc, field, edit);
+            }
+
+            paint.heading("Calendar feeds", 40, 500, 18, rgb(31, 44, 62));
+            paint.heading(
+                "Subscribe using a private iCalendar feed address.",
+                40,
+                525,
+                12,
+                rgb(121, 137, 157),
+            );
+            paint.text(
+                &self.account_status.borrow(),
+                [42, 587, 1036, 611],
+                12,
+                450,
+                rgb(104, 122, 145),
+                false,
+            );
+            paint.text(
+                "Dock weather",
+                [42, 653, 165, 691],
+                18,
+                600,
+                rgb(31, 44, 62),
+                false,
+            );
+            self.paint_field(dc, CITY_FIELD, self.city);
+            let status = read_text(self.notice, 400);
+            let city = self.city();
+            let status = if status.is_empty() && !city.is_empty() {
+                format!("{city} · Weather updates from Open-Meteo")
+            } else if status.is_empty() {
+                "Set a city to show local weather in the dock.".to_owned()
+            } else {
+                status
+            };
+            paint.card(
+                [743, 653, 1036, 691],
+                19,
+                rgb(250, 252, 255),
+                rgb(239, 243, 250),
+            );
+            paint.dot(765, 672, rgb(210, 112, 33));
+            paint.text(
+                &status,
+                [777, 653, 1028, 691],
+                12,
+                450,
+                rgb(65, 73, 86),
+                false,
+            );
+            let _ = RestoreDC(dc, saved);
+        }
+    }
+
+    fn paint_field(&self, dc: HDC, [left, top, right, bottom]: Bounds, edit: HWND) {
+        crate::theme::field(
+            dc,
+            RECT {
+                left,
+                top,
+                right,
+                bottom,
+            },
+            edit,
+            &crate::theme::Palette::new(self.high_contrast.get()),
+            1.0,
+        );
+    }
+
+    fn paint_month(&self, dc: HDC) {
+        let paint = CalendarPaint {
+            dc,
+            high: self.high_contrast.get(),
+        };
+        let (year, month) = self.month_view.get();
+        let first = weekday(year, month, 1) as i32;
+        let selected = self.selected_date.get();
+        for index in 0..42 {
+            let raw_day = index - first + 1;
+            let (cell_year, cell_month, day) = normalize_date(year, month as i32, raw_day);
+            let date = cell_year as u32 * 10000 + cell_month * 100 + day;
+            let col = index % 7;
+            let row = index / 7;
+            let x = DAY_LEFT + col * DAY_WIDTH;
+            let y = DAY_TOP + row * DAY_HEIGHT;
+            let is_selected = date == selected;
+            if is_selected {
+                paint.card(
+                    [x + 9, y + 2, x + 41, y + 34],
+                    32,
+                    rgb(0, 78, 153),
+                    rgb(0, 78, 153),
+                );
+            }
+            let muted = cell_month != month;
+            let ink = if is_selected {
+                rgb(255, 255, 255)
+            } else if muted {
+                rgb(116, 133, 155)
+            } else {
+                rgb(47, 61, 80)
+            };
+            paint.centered(
+                &day.to_string(),
+                [x, y, x + DAY_WIDTH, y + DAY_HEIGHT],
+                14,
+                ink,
+                is_selected,
+            );
+            let has_event = self.has_event(date);
+            if has_event && !is_selected {
+                paint.dot(x + DAY_WIDTH / 2, y + 32, rgb(36, 139, 236));
+            }
+        }
+    }
+
+    fn has_event(&self, date: u32) -> bool {
+        self.event_dates.borrow().contains(&date)
+    }
+
+    fn paint_entries(&self, dc: HDC) {
+        let paint = CalendarPaint {
+            dc,
+            high: self.high_contrast.get(),
+        };
+        let entries = self.day_entries.borrow();
+        if entries.is_empty() {
+            paint.centered(
+                "No events scheduled",
+                [480, 165, 1020, 226],
+                17,
+                rgb(122, 137, 157),
+                true,
+            );
+            return;
+        }
+        let first = self.first_row.get();
+        for (row, entry) in entries.iter().skip(first).take(VISIBLE_EVENTS).enumerate() {
+            let top = FIRST_EVENT_Y + row as i32 * EVENT_HEIGHT;
+            if self.selected_row.get() == Some(first + row) {
+                paint.card(
+                    [470, top, 1030, top + 42],
+                    12,
+                    rgb(230, 242, 255),
+                    rgb(230, 242, 255),
+                );
+            }
+            let color = kind_color(&entry.kind);
+            paint.dot(492, top + 20, color);
+            paint.text(
+                &entry.time,
+                [507, top + 4, 579, top + 34],
+                13,
+                400,
+                rgb(76, 94, 118),
+                false,
+            );
+            paint.text(
+                &entry.title,
+                [586, top + 4, 1028, top + 25],
+                15,
+                600,
+                rgb(31, 44, 62),
+                false,
+            );
+            paint.text(
+                &entry.kind,
+                [586, top + 25, 1028, top + 42],
+                12,
+                400,
+                rgb(90, 106, 126),
+                false,
+            );
+        }
+    }
+
+    pub fn scroll_entries(&self, delta: i16) {
+        if delta == 0 {
+            return;
+        }
+        let last = self
+            .day_entries
+            .borrow()
+            .len()
+            .saturating_sub(VISIBLE_EVENTS);
+        let step = usize::from(delta.unsigned_abs() / 120).max(1);
+        let first = if delta > 0 {
+            self.first_row.get().saturating_sub(step)
+        } else {
+            self.first_row.get().saturating_add(step).min(last)
+        };
+        if self.first_row.replace(first) != first {
+            self.invalidate();
+        }
+    }
+
+    pub fn local_entry(&self) -> Option<Entry> {
+        let title = read_text(self.title, 160);
+        let time = read_text(self.time, 16);
+        let kind = KINDS[self.selected_kind.get()];
+        if title.is_empty() {
+            return None;
+        }
+        let time = if time.is_empty() {
+            "All day".to_owned()
+        } else if let Some((hour, minute)) = time.split_once(':')
+            && let (Ok(hour), Ok(minute)) = (hour.parse::<u8>(), minute.parse::<u8>())
+            && hour < 24
+            && minute < 60
+        {
+            format!("{hour:02}:{minute:02}")
+        } else {
+            self.notice(
+                "Use a 24-hour time such as 09:30, or leave it blank for an all-day entry.",
+            );
+            return None;
+        };
+        set_text(self.title, "");
+        set_text(self.time, "");
+        Some(Entry {
+            date: self.date(),
+            time,
+            title,
+            kind: kind.into(),
+        })
+    }
+
+    pub fn select_provider(&self, provider: usize) {
+        self.selected_provider.set(provider);
+        set_text(
+            self.connect,
+            &format!("Connect {} feed", PROVIDERS[provider]),
+        );
+        for id in FIRST_PROVIDER..FIRST_PROVIDER + PROVIDERS.len() {
+            if let Ok(button) = unsafe { GetDlgItem(Some(self.hwnd), id as i32) } {
+                unsafe {
+                    let _ = InvalidateRect(Some(button), None, false);
+                }
+            }
+        }
+        self.invalidate();
+    }
+
+    pub fn source(&self) -> usize {
+        self.selected_provider.get()
+    }
+    pub fn account_notice(&self, text: &str) {
+        self.account_status.replace(text.to_owned());
+        self.invalidate();
+    }
+    pub fn edit_colors(&self, dc: HDC) -> HBRUSH {
+        unsafe {
+            let palette = crate::theme::Palette::new(self.high_contrast.get());
+            SetTextColor(dc, palette.ink);
+            SetBkColor(dc, palette.control);
+            if palette.high {
+                HBRUSH(GetStockObject(BLACK_BRUSH).0)
+            } else if crate::theme::is_dark() {
+                self.dark_edit_brush
+            } else {
+                self.edit_brush
+            }
+        }
+    }
+
+    pub fn choose_kind(&self, show: impl FnOnce(POINT, &[(usize, &str, bool)]) -> usize) {
+        let mut anchor = RECT::default();
+        if unsafe { GetWindowRect(self.kind, &mut anchor) }.is_err() {
+            return;
+        }
+        let entries = std::array::from_fn::<_, { KINDS.len() }, _>(|index| {
+            (index + 1, KINDS[index], self.selected_kind.get() == index)
+        });
+        let choice = show(
+            POINT {
+                x: anchor.left,
+                y: anchor.bottom,
+            },
+            &entries,
+        );
+        if let Some(index) = choice.checked_sub(1).filter(|&index| index < KINDS.len()) {
+            self.selected_kind.set(index);
+            set_text(self.kind, &format!("Event type: {}", KINDS[index]));
+            unsafe {
+                let _ = InvalidateRect(Some(self.kind), None, false);
+            }
+        }
+    }
+
+    pub fn draw_kind(&self, item: &DRAWITEMSTRUCT) -> bool {
+        let r = item.rcItem;
+        let bounds = [r.left, r.top, r.right, r.bottom];
+        let dc = item.hDC;
+        let paint = CalendarPaint {
+            dc,
+            high: self.high_contrast.get(),
+        };
+        if item.CtlID as usize == ENTRY_KIND && item.CtlType == ODT_BUTTON {
+            self.paint_behind(item);
+            let focused = item.itemState.0 & ODS_FOCUS.0 != 0;
+            paint.card(
+                bounds,
+                24,
+                FIELD_FILL,
+                if focused {
+                    rgb(0, 78, 153)
+                } else {
+                    rgb(223, 232, 244)
+                },
+            );
+            let label = KINDS[self.selected_kind.get()];
+            let y = (r.top + r.bottom) / 2;
+            paint.dot(r.left + 13, y, kind_color(label));
+            paint.text(
+                label,
+                [r.left + 24, r.top, r.right - 27, r.bottom],
+                13,
+                500,
+                rgb(31, 44, 62),
+                false,
+            );
+            paint.line(
+                [r.right - 20, y - 2],
+                [r.right - 16, y + 2],
+                rgb(68, 87, 108),
+                1,
+            );
+            paint.line(
+                [r.right - 16, y + 2],
+                [r.right - 12, y - 2],
+                rgb(68, 87, 108),
+                1,
+            );
+            return true;
+        }
+        if item.CtlType == ODT_BUTTON {
+            let id = item.CtlID as usize;
+            let provider = id
+                .checked_sub(FIRST_PROVIDER)
+                .filter(|&index| index < PROVIDERS.len());
+            let option = ACTIONS.iter().find(|(_, action, _, _)| *action == id);
+            let (label, active) = if let Some(index) = provider {
+                (
+                    PROVIDERS[index].to_owned(),
+                    index == self.selected_provider.get(),
+                )
+            } else if let Some(&(_, _, name, primary)) = option {
+                let label = if id == CONNECT {
+                    format!("Connect {} feed", PROVIDERS[self.source()])
+                } else {
+                    name.into()
+                };
+                (label, primary)
+            } else {
+                return false;
+            };
+            self.paint_behind(item);
+            paint.button(
+                &label,
+                bounds,
+                active || item.itemState.0 & ODS_SELECTED.0 != 0,
+            );
+            if item.itemState.0 & ODS_FOCUS.0 != 0 {
+                let focus = RECT {
+                    left: r.left + 4,
+                    top: r.top + 4,
+                    right: r.right - 4,
+                    bottom: r.bottom - 4,
+                };
+                unsafe {
+                    let _ = DrawFocusRect(dc, &focus);
+                }
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Copies the window's painted surface under an owner-drawn button.
+    fn paint_behind(&self, item: &DRAWITEMSTRUCT) {
+        let buffer = self.paint_buffer.borrow();
+        let Some(buffer) = buffer.as_ref() else {
+            return;
+        };
+        let r = item.rcItem;
+        let mut origin = POINT::default();
+        unsafe {
+            let _ = MapWindowPoints(
+                Some(item.hwndItem),
+                Some(self.hwnd),
+                std::slice::from_mut(&mut origin),
+            );
+            let _ = BitBlt(
+                item.hDC,
+                r.left,
+                r.top,
+                r.right - r.left,
+                r.bottom - r.top,
+                Some(buffer.dc),
+                origin.x + r.left,
+                origin.y + r.top,
+                SRCCOPY,
+            );
+        }
+    }
+
+    pub fn city(&self) -> String {
+        read_text(self.city, 80)
+    }
+    pub fn notice(&self, text: &str) {
+        set_text(self.notice, text);
+        self.invalidate();
+    }
+    pub fn selection(&self) -> Option<usize> {
+        self.selected_row
+            .get()
+            .and_then(|row| self.visible_local.borrow().get(row).copied().flatten())
+    }
+
+    pub fn redraw(&self, local: &[Entry], remote: &[Vec<Entry>]) {
+        let all_dates: HashSet<u32> = local
+            .iter()
+            .chain(remote.iter().flatten())
+            .map(|item| item.date)
+            .collect();
+        self.event_dates.replace(all_dates);
+        let date = self.date();
+        let mut entries: Vec<(Option<usize>, &Entry)> = local
+            .iter()
+            .enumerate()
+            .map(|(i, entry)| (Some(i), entry))
+            .chain(remote.iter().flatten().map(|entry| (None, entry)))
+            .filter(|(_, entry)| entry.date == date)
+            .collect();
+        entries.sort_by_key(|(_, entry)| (entry.time != "All day", &entry.time, &entry.title));
+        self.visible_local
+            .replace(entries.iter().map(|(index, _)| *index).collect());
+        self.day_entries.replace(
+            entries
+                .into_iter()
+                .map(|(_, entry)| entry.clone())
+                .collect(),
+        );
+        self.first_row.set(0);
+        self.selected_row.set(None);
+        self.invalidate();
+    }
+}
+
+impl Drop for Calendar {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DeleteObject(self.control_font.into());
+            let _ = DeleteObject(self.edit_brush.into());
+            let _ = DeleteObject(self.dark_edit_brush.into());
+        }
+    }
+}
+
+fn set_text(hwnd: HWND, value: &str) {
+    unsafe {
+        let _ = SetWindowTextW(hwnd, PCWSTR(wide(value).as_ptr()));
+    }
+}
+
+fn rgb(red: u8, green: u8, blue: u8) -> u32 {
+    u32::from(red) | (u32::from(green) << 8) | (u32::from(blue) << 16)
+}
+
+fn inside([left, top, right, bottom]: Bounds, x: i32, y: i32) -> bool {
+    (left..right).contains(&x) && (top..bottom).contains(&y)
+}
+
+fn kind_color(kind: &str) -> u32 {
+    match kind {
+        "Renewal" => rgb(139, 65, 197),
+        "Payout" => rgb(21, 132, 85),
+        "AI limit reset" => rgb(25, 109, 208),
+        "Due date" => rgb(196, 104, 15),
+        _ => rgb(47, 132, 223),
+    }
+}
+
+struct CalendarPaint {
+    dc: HDC,
+    high: bool,
+}
+
+impl CalendarPaint {
+    fn surface(&self, color: u32) -> u32 {
+        if !self.high {
+            if crate::theme::is_dark() {
+                let palette = crate::theme::Palette::new(false);
+                return if color == rgb(0, 78, 153) || color == rgb(230, 242, 255) {
+                    palette.selected.0
+                } else {
+                    palette.card.0
+                };
+            }
+            return color;
+        }
+        if color == rgb(0, 78, 153) || color == rgb(230, 242, 255) {
+            rgb(22, 51, 55)
+        } else {
+            0
+        }
+    }
+
+    fn ink(&self, color: u32) -> u32 {
+        if self.high || crate::theme::is_dark() {
+            rgb(235, 244, 255)
+        } else {
+            color
+        }
+    }
+
+    fn card(&self, [left, top, right, bottom]: [i32; 4], radius: i32, fill: u32, stroke: u32) {
+        let outline = if self.high && stroke == rgb(0, 78, 153) {
+            rgb(143, 247, 231)
+        } else if crate::theme::is_dark() && !self.high {
+            crate::theme::Palette::new(false).edge.0
+        } else {
+            self.ink(stroke)
+        };
+        crate::theme::round(
+            self.dc,
+            RECT {
+                left,
+                top,
+                right,
+                bottom,
+            },
+            radius,
+            COLORREF(self.surface(fill)),
+            COLORREF(outline),
+            1,
+        );
+    }
+
+    fn line(&self, from: [i32; 2], to: [i32; 2], color: u32, width: i32) {
+        unsafe {
+            let pen = CreatePen(PS_SOLID, width, COLORREF(self.ink(color)));
+            let old = SelectObject(self.dc, pen.into());
+            let _ = MoveToEx(self.dc, from[0], from[1], None);
+            let _ = LineTo(self.dc, to[0], to[1]);
+            SelectObject(self.dc, old);
+            let _ = DeleteObject(pen.into());
+        }
+    }
+
+    fn chevron(&self, cx: i32, cy: i32, right: bool, color: u32) {
+        let dx = if right { 3 } else { -3 };
+        self.line([cx - dx, cy - 5], [cx + dx, cy], color, 2);
+        self.line([cx + dx, cy], [cx - dx, cy + 5], color, 2);
+    }
+
+    fn calendar_glyph(&self, cx: i32, cy: i32) {
+        self.card(
+            [cx - 7, cy - 7, cx + 7, cy + 7],
+            2,
+            rgb(0, 78, 153),
+            rgb(255, 255, 255),
+        );
+        self.line([cx - 6, cy - 2], [cx + 6, cy - 2], rgb(255, 255, 255), 1);
+        for dx in [-3, 1, 4] {
+            for dy in [1, 4] {
+                self.card(
+                    [cx + dx - 1, cy + dy - 1, cx + dx, cy + dy],
+                    0,
+                    rgb(255, 255, 255),
+                    rgb(255, 255, 255),
+                );
+            }
+        }
+    }
+
+    fn text(
+        &self,
+        value: &str,
+        [left, top, right, bottom]: [i32; 4],
+        size: i32,
+        weight: i32,
+        color: u32,
+        center: bool,
+    ) {
+        let mut content = wide(value);
+        let length = content.len().saturating_sub(1);
+        let mut bounds = RECT {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        unsafe {
+            let font = crate::theme::font(-size, weight);
+            let old = SelectObject(self.dc, font.into());
+            SetBkMode(self.dc, TRANSPARENT);
+            SetTextColor(self.dc, COLORREF(self.ink(color)));
+            let mut flags = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX;
+            if center {
+                flags |= DT_CENTER;
+            }
+            DrawTextW(self.dc, &mut content[..length], &mut bounds, flags);
+            SelectObject(self.dc, old);
+            let _ = DeleteObject(font.into());
+        }
+    }
+
+    fn heading(&self, value: &str, x: i32, y: i32, size: i32, color: u32) {
+        self.text(
+            value,
+            [x, y, x + 560, y + size + 8],
+            size,
+            600,
+            color,
+            false,
+        );
+    }
+
+    fn centered(&self, value: &str, bounds: [i32; 4], size: i32, color: u32, bold: bool) {
+        self.text(
+            value,
+            bounds,
+            size,
+            if bold { 650 } else { 450 },
+            color,
+            true,
+        );
+    }
+
+    fn button(&self, label: &str, [left, top, right, bottom]: [i32; 4], primary: bool) {
+        let fill = if primary {
+            rgb(0, 78, 153)
+        } else {
+            rgb(246, 249, 253)
+        };
+        let edge = if primary {
+            rgb(0, 78, 153)
+        } else {
+            rgb(222, 232, 245)
+        };
+        let ink = if primary {
+            rgb(255, 255, 255)
+        } else {
+            rgb(58, 75, 98)
+        };
+        self.card([left, top, right, bottom], bottom - top, fill, edge);
+        self.centered(
+            label,
+            [left + 5, top + 2, right - 5, bottom - 2],
+            13,
+            ink,
+            true,
+        );
+    }
+
+    fn dot(&self, x: i32, y: i32, color: u32) {
+        unsafe {
+            let brush =
+                CreateSolidBrush(COLORREF(if self.high { rgb(143, 247, 231) } else { color }));
+            let old = SelectObject(self.dc, brush.into());
+            let _ = Ellipse(self.dc, x - 3, y - 3, x + 3, y + 3);
+            SelectObject(self.dc, old);
+            let _ = DeleteObject(brush.into());
+        }
+    }
+}
+
+fn days_in_month(year: i32, month: u32) -> i32 {
+    match month {
+        2 if year % 400 == 0 || (year % 4 == 0 && year % 100 != 0) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+fn normalize_date(mut year: i32, mut month: i32, mut day: i32) -> (i32, u32, u32) {
+    while month < 1 {
+        month += 12;
+        year -= 1;
+    }
+    while month > 12 {
+        month -= 12;
+        year += 1;
+    }
+    while day < 1 {
+        month -= 1;
+        if month < 1 {
+            month = 12;
+            year -= 1;
+        }
+        day += days_in_month(year, month as u32);
+    }
+    while day > days_in_month(year, month as u32) {
+        day -= days_in_month(year, month as u32);
+        month += 1;
+        if month > 12 {
+            month = 1;
+            year += 1;
+        }
+    }
+    (year, month as u32, day as u32)
+}
+
+fn weekday(year: i32, month: u32, day: u32) -> u32 {
+    let offsets = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
+    let month = month.clamp(1, 12);
+    let mut year = year;
+    if month < 3 {
+        year -= 1;
+    }
+    (year + year / 4 - year / 100 + year / 400 + offsets[(month - 1) as usize] + day as i32)
+        .rem_euclid(7) as u32
+}
+
+fn month_name(month: u32) -> &'static str {
+    [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ]
+    .get(month.saturating_sub(1) as usize)
+    .copied()
+    .unwrap_or("Month")
+}
+
+fn format_date(date: u32) -> String {
+    let year = (date / 10000) as i32;
+    let month = date / 100 % 100;
+    let day = date % 100;
+    let weekdays = [
+        "Sunday",
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+    ];
+    format!(
+        "{}, {} {}, {}",
+        weekdays[weekday(year, month, day) as usize],
+        month_name(month),
+        day,
+        year
+    )
+}
+
+fn read_text(hwnd: HWND, limit: usize) -> String {
+    let mut value = vec![0; limit + 1];
+    let len = unsafe { GetWindowTextW(hwnd, &mut value) }.max(0) as usize;
+    String::from_utf16_lossy(&value[..len]).trim().to_owned()
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn reads_folded_all_day_and_timed_entries() {
+        let rows = parse_calendar(
+            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nDTSTART;VALUE=DATE:20261205\r\nSUMMARY:Plan \\, testi\r\n ng\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nDTSTART:20261205T083000Z\r\nSUMMARY:Timed\r\nEND:VEVENT\r\nEND:VCALENDAR",
+            "Google",
+            Date::new(2026, 12, 5).unwrap(),
+        ).unwrap();
+        assert_eq!(
+            (rows[0].date, rows[0].title.as_str(), rows[0].time.as_str()),
+            (20261205, "Plan , testing", "All day")
+        );
+        assert_eq!(rows[1].title, "Timed");
+        assert_eq!(rows[1].time.len(), 5);
+    }
+    #[test]
+    fn expands_recurring_days_and_applies_exclusions_and_moved_instances() {
+        let text = concat!(
+            "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:standup\nDTSTART:20261207T100000\n",
+            "SUMMARY:Standup\nRRULE:FREQ=WEEKLY;COUNT=4\nEXDATE:20261214T100000\nEND:VEVENT\n",
+            "BEGIN:VEVENT\nUID:standup\nRECURRENCE-ID:20261221T100000\n",
+            "DTSTART:20261222T110000\nEND:VEVENT\nEND:VCALENDAR"
+        );
+        let mut rows = parse_calendar(text, "Other", Date::new(2026, 12, 7).unwrap()).unwrap();
+        rows.sort_by_key(|entry| entry.date);
+        let dates: Vec<_> = rows
+            .iter()
+            .map(|entry| (entry.date, entry.time.as_str(), entry.title.as_str()))
+            .collect();
+        assert_eq!(
+            dates,
+            [
+                (20261207, "10:00", "Standup"),
+                (20261222, "11:00", "Standup"),
+                (20261228, "10:00", "Standup")
+            ]
+        );
+    }
+
+    #[test]
+    fn expands_daily_rules_with_interval_count_until_and_exdate() {
+        let counted = concat!(
+            "BEGIN:VCALENDAR\nBEGIN:VEVENT\n",
+            "DTSTART:20260301T090000\n",
+            "SUMMARY:Check-in\n",
+            "RRULE:FREQ=DAILY;INTERVAL=2;COUNT=4\n",
+            "EXDATE:20260303T090000\n",
+            "END:VEVENT\nEND:VCALENDAR"
+        );
+        let rows = parse_calendar(counted, "Google", Date::new(2026, 3, 1).unwrap()).unwrap();
+        let actual: Vec<_> = rows
+            .iter()
+            .map(|entry| (entry.date, entry.time.as_str()))
+            .collect();
+        assert_eq!(
+            actual,
+            [
+                (20260301, "09:00"),
+                (20260305, "09:00"),
+                (20260307, "09:00"),
+            ]
+        );
+
+        let all_day = concat!(
+            "BEGIN:VCALENDAR\nBEGIN:VEVENT\n",
+            "DTSTART;VALUE=DATE:20260301\n",
+            "SUMMARY:Sprint\n",
+            "RRULE:FREQ=DAILY;UNTIL=20260304\n",
+            "EXDATE;VALUE=DATE:20260302\n",
+            "END:VEVENT\nEND:VCALENDAR"
+        );
+        let rows = parse_calendar(all_day, "Google", Date::new(2026, 3, 1).unwrap()).unwrap();
+        let actual: Vec<_> = rows
+            .iter()
+            .map(|entry| (entry.date, entry.time.as_str()))
+            .collect();
+        assert_eq!(
+            actual,
+            [
+                (20260301, "All day"),
+                (20260303, "All day"),
+                (20260304, "All day"),
+            ]
+        );
+    }
+
+    #[test]
+    fn expands_weekly_rules_with_interval_byday_until_and_exdate() {
+        let text = concat!(
+            "BEGIN:VCALENDAR\nBEGIN:VEVENT\n",
+            "DTSTART:20260105T083000\n",
+            "SUMMARY:Sync\n",
+            "RRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,WE,FR;COUNT=5\n",
+            "EXDATE:20260109T083000\n",
+            "END:VEVENT\nEND:VCALENDAR"
+        );
+        let rows = parse_calendar(text, "Outlook", Date::new(2026, 1, 5).unwrap()).unwrap();
+        let actual: Vec<_> = rows
+            .iter()
+            .map(|entry| (entry.date, entry.time.as_str()))
+            .collect();
+        assert_eq!(
+            actual,
+            [
+                (20260105, "08:30"),
+                (20260107, "08:30"),
+                (20260119, "08:30"),
+                (20260121, "08:30"),
+            ]
+        );
+
+        let all_day = concat!(
+            "BEGIN:VCALENDAR\nBEGIN:VEVENT\n",
+            "DTSTART;VALUE=DATE:20260105\n",
+            "SUMMARY:Office day\n",
+            "RRULE:FREQ=WEEKLY;BYDAY=MO,FR;UNTIL=20260116\n",
+            "END:VEVENT\nEND:VCALENDAR"
+        );
+        let rows = parse_calendar(all_day, "Outlook", Date::new(2026, 1, 5).unwrap()).unwrap();
+        let dates: Vec<_> = rows.iter().map(|entry| entry.date).collect();
+        assert_eq!(dates, [20260105, 20260109, 20260112, 20260116]);
+        assert!(rows.iter().all(|entry| entry.time == "All day"));
+    }
+
+    #[test]
+    fn expands_monthly_rules_for_month_ends_leap_february_and_byday() {
+        let day_31 = concat!(
+            "BEGIN:VCALENDAR\nBEGIN:VEVENT\n",
+            "DTSTART;VALUE=DATE:20260131\n",
+            "SUMMARY:Month end 31\n",
+            "RRULE:FREQ=MONTHLY;COUNT=4\n",
+            "END:VEVENT\nEND:VCALENDAR"
+        );
+        let rows = parse_calendar(day_31, "iCloud", Date::new(2026, 1, 31).unwrap()).unwrap();
+        let dates: Vec<_> = rows.iter().map(|entry| entry.date).collect();
+        assert_eq!(dates, [20260131, 20260331, 20260531, 20260731]);
+        assert!(rows.iter().all(|entry| entry.time == "All day"));
+
+        let last_day_non_leap = concat!(
+            "BEGIN:VCALENDAR\nBEGIN:VEVENT\n",
+            "DTSTART;VALUE=DATE:20260131\n",
+            "SUMMARY:Billing\n",
+            "RRULE:FREQ=MONTHLY;BYMONTHDAY=-1;COUNT=4\n",
+            "END:VEVENT\nEND:VCALENDAR"
+        );
+        let rows =
+            parse_calendar(last_day_non_leap, "iCloud", Date::new(2026, 1, 31).unwrap()).unwrap();
+        let dates: Vec<_> = rows.iter().map(|entry| entry.date).collect();
+        assert_eq!(dates, [20260131, 20260228, 20260331, 20260430]);
+
+        let last_day_leap = concat!(
+            "BEGIN:VCALENDAR\nBEGIN:VEVENT\n",
+            "DTSTART;VALUE=DATE:20240131\n",
+            "SUMMARY:Leap billing\n",
+            "RRULE:FREQ=MONTHLY;BYMONTHDAY=-1;COUNT=3\n",
+            "END:VEVENT\nEND:VCALENDAR"
+        );
+        let rows =
+            parse_calendar(last_day_leap, "iCloud", Date::new(2024, 1, 31).unwrap()).unwrap();
+        let dates: Vec<_> = rows.iter().map(|entry| entry.date).collect();
+        assert_eq!(dates, [20240131, 20240229, 20240331]);
+
+        let last_friday = concat!(
+            "BEGIN:VCALENDAR\nBEGIN:VEVENT\n",
+            "DTSTART:20260130T150000\n",
+            "SUMMARY:Retro\n",
+            "RRULE:FREQ=MONTHLY;BYDAY=-1FR;COUNT=3\n",
+            "EXDATE:20260227T150000\n",
+            "END:VEVENT\nEND:VCALENDAR"
+        );
+        let rows = parse_calendar(last_friday, "Google", Date::new(2026, 1, 30).unwrap()).unwrap();
+        let actual: Vec<_> = rows
+            .iter()
+            .map(|entry| (entry.date, entry.time.as_str()))
+            .collect();
+        assert_eq!(actual, [(20260130, "15:00"), (20260327, "15:00")]);
+    }
+
+    #[test]
+    fn expands_yearly_rules_for_leap_days_interval_until_and_byday() {
+        let leap_day = concat!(
+            "BEGIN:VCALENDAR\nBEGIN:VEVENT\n",
+            "DTSTART;VALUE=DATE:20240229\n",
+            "SUMMARY:Leap day\n",
+            "RRULE:FREQ=YEARLY;COUNT=2\n",
+            "END:VEVENT\nEND:VCALENDAR"
+        );
+        let first_window =
+            parse_calendar(leap_day, "Other", Date::new(2024, 2, 29).unwrap()).unwrap();
+        assert_eq!(
+            first_window.iter().map(|e| e.date).collect::<Vec<_>>(),
+            [20240229]
+        );
+        let next_window =
+            parse_calendar(leap_day, "Other", Date::new(2026, 12, 1).unwrap()).unwrap();
+        assert_eq!(
+            next_window.iter().map(|e| e.date).collect::<Vec<_>>(),
+            [20280229]
+        );
+        assert_eq!(next_window[0].time, "All day");
+
+        let interval_until = concat!(
+            "BEGIN:VCALENDAR\nBEGIN:VEVENT\n",
+            "DTSTART;VALUE=DATE:20250615\n",
+            "SUMMARY:Biennial\n",
+            "RRULE:FREQ=YEARLY;INTERVAL=2;UNTIL=20270615\n",
+            "END:VEVENT\nEND:VCALENDAR"
+        );
+        let rows =
+            parse_calendar(interval_until, "Other", Date::new(2026, 6, 15).unwrap()).unwrap();
+        assert_eq!(
+            rows.iter().map(|e| e.date).collect::<Vec<_>>(),
+            [20250615, 20270615]
+        );
+
+        let until_cutoff = concat!(
+            "BEGIN:VCALENDAR\nBEGIN:VEVENT\n",
+            "DTSTART;VALUE=DATE:20250615\n",
+            "SUMMARY:Biennial\n",
+            "RRULE:FREQ=YEARLY;INTERVAL=2;UNTIL=20270614\n",
+            "END:VEVENT\nEND:VCALENDAR"
+        );
+        let rows = parse_calendar(until_cutoff, "Other", Date::new(2026, 6, 15).unwrap()).unwrap();
+        assert_eq!(rows.iter().map(|e| e.date).collect::<Vec<_>>(), [20250615]);
+
+        let byday = concat!(
+            "BEGIN:VCALENDAR\nBEGIN:VEVENT\n",
+            "DTSTART;VALUE=DATE:20261126\n",
+            "SUMMARY:Holiday\n",
+            "RRULE:FREQ=YEARLY;BYMONTH=11;BYDAY=4TH;COUNT=2\n",
+            "END:VEVENT\nEND:VCALENDAR"
+        );
+        let rows = parse_calendar(byday, "Other", Date::new(2026, 11, 26).unwrap()).unwrap();
+        assert_eq!(
+            rows.iter().map(|e| e.date).collect::<Vec<_>>(),
+            [20261126, 20271125]
+        );
+        assert!(rows.iter().all(|entry| entry.time == "All day"));
+    }
+
+    #[test]
+    fn days_in_month_and_normalize_date_handle_rollover_underflow_and_leap_years() {
+        assert_eq!(days_in_month(2026, 2), 28);
+        assert_eq!(days_in_month(2024, 2), 29);
+        assert_eq!(days_in_month(1900, 2), 28);
+        assert_eq!(days_in_month(2000, 2), 29);
+        assert_eq!(days_in_month(2026, 4), 30);
+        assert_eq!(days_in_month(2026, 12), 31);
+
+        // December to January rollover (by month and by day).
+        assert_eq!(normalize_date(2026, 13, 15), (2027, 1, 15));
+        assert_eq!(normalize_date(2026, 12, 32), (2027, 1, 1));
+        assert_eq!(normalize_date(2026, 12, 65), (2027, 2, 3));
+
+        // Month and day underflow across year and leap/non-leap February boundaries.
+        assert_eq!(normalize_date(2026, 0, 15), (2025, 12, 15));
+        assert_eq!(normalize_date(2026, -11, 5), (2025, 1, 5));
+        assert_eq!(normalize_date(2026, 1, 0), (2025, 12, 31));
+        assert_eq!(normalize_date(2024, 3, 0), (2024, 2, 29));
+        assert_eq!(normalize_date(2026, 3, 0), (2026, 2, 28));
+
+        assert_eq!(weekday(2026, 12, 18), 5);
+        assert_eq!(format_date(20261218), "Friday, December 18, 2026");
+        assert_eq!(format_date(20240229), "Thursday, February 29, 2024");
+        // Malformed saved dates with out-of-range months must not panic.
+        assert!(format_date(20260015).contains("January"));
+        assert!(format_date(20261315).contains("Month"));
+    }
+
+    #[test]
+    fn adding_removing_and_sorting_events_on_a_day() {
+        let feed = concat!(
+            "BEGIN:VCALENDAR\n",
+            "BEGIN:VEVENT\nDTSTART:20261218T143000\nSUMMARY:Design review\nEND:VEVENT\n",
+            "BEGIN:VEVENT\nDTSTART;VALUE=DATE:20261218\nSUMMARY:Release freeze\nEND:VEVENT\n",
+            "BEGIN:VEVENT\nDTSTART:20261218T090000\nSUMMARY:Standup\nEND:VEVENT\n",
+            "BEGIN:VEVENT\nDTSTART:20261218T090000\nSUMMARY:Cancelled sync\nSTATUS:CANCELLED\nEND:VEVENT\n",
+            "BEGIN:VEVENT\nDTSTART:20261219T100000\nSUMMARY:Next day\nEND:VEVENT\n",
+            "END:VCALENDAR"
+        );
+        let mut entries = parse_calendar(feed, "Google", Date::new(2026, 12, 18).unwrap()).unwrap();
+        // Add a local entry on the same day at 09:00 that sorts alphabetically before "Standup".
+        entries.push(Entry {
+            date: 20261218,
+            time: "09:00".into(),
+            title: "Breakfast".into(),
+            kind: "Event".into(),
+        });
+
+        let mut day: Vec<_> = entries
+            .iter()
+            .filter(|entry| entry.date == 20261218)
+            .cloned()
+            .collect();
+        day.sort_by(|a, b| {
+            (a.time != "All day", &a.time, &a.title).cmp(&(b.time != "All day", &b.time, &b.title))
+        });
+        let ordered: Vec<_> = day
+            .iter()
+            .map(|entry| (entry.time.as_str(), entry.title.as_str()))
+            .collect();
+        assert_eq!(
+            ordered,
+            [
+                ("All day", "Release freeze"),
+                ("09:00", "Breakfast"),
+                ("09:00", "Standup"),
+                ("14:30", "Design review"),
+            ]
+        );
+
+        // Removing an event drops only that entry.
+        day.retain(|entry| entry.title != "Breakfast");
+        assert_eq!(day.len(), 3);
+        assert!(day.iter().all(|entry| entry.title != "Breakfast"));
+    }
+
+    #[test]
+    fn malformed_event_times_are_rejected_without_dropping_valid_events() {
+        let only_bad = concat!(
+            "BEGIN:VCALENDAR\n",
+            "BEGIN:VEVENT\nDTSTART:20261218T259900\nSUMMARY:Invalid hour\nEND:VEVENT\n",
+            "BEGIN:VEVENT\nDTSTART:not-a-timestamp\nSUMMARY:Garbage\nEND:VEVENT\n",
+            "END:VCALENDAR"
+        );
+        let err = parse_calendar(only_bad, "Other", Date::new(2026, 12, 18).unwrap())
+            .err()
+            .unwrap();
+        assert_eq!(
+            err,
+            "The feed contains calendar events GlassDrift could not read."
+        );
+
+        let mixed = concat!(
+            "BEGIN:VCALENDAR\n",
+            "BEGIN:VEVENT\nDTSTART:20261218T126000\nSUMMARY:Bad minute\nEND:VEVENT\n",
+            "BEGIN:VEVENT\nDTSTART:20261218T093000\nSUMMARY:Valid\nEND:VEVENT\n",
+            "END:VCALENDAR"
+        );
+        let rows = parse_calendar(mixed, "Other", Date::new(2026, 12, 18).unwrap()).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].title, "Valid");
+        assert_eq!(rows[0].time, "09:30");
+    }
+
+    #[test]
+    fn feed_entries_from_past_dates_preserve_single_events_and_window_recurrences() {
+        let feed = concat!(
+            "BEGIN:VCALENDAR\n",
+            "BEGIN:VEVENT\nDTSTART:20200510T081500\nSUMMARY:Past one-off\nEND:VEVENT\n",
+            "BEGIN:VEVENT\nDTSTART;VALUE=DATE:20200615\nSUMMARY:Annual past\n",
+            "RRULE:FREQ=YEARLY\nEND:VEVENT\n",
+            "END:VCALENDAR"
+        );
+        let rows = parse_calendar(feed, "iCloud", Date::new(2026, 12, 18).unwrap()).unwrap();
+
+        let one_off: Vec<_> = rows
+            .iter()
+            .filter(|entry| entry.title == "Past one-off")
+            .collect();
+        assert_eq!(one_off.len(), 1);
+        assert_eq!(one_off[0].date, 20200510);
+        assert_eq!(one_off[0].time, "08:15");
+
+        let annual: Vec<_> = rows
+            .iter()
+            .filter(|entry| entry.title == "Annual past")
+            .map(|entry| entry.date)
+            .collect();
+        // Recurrence window for 2026-12-18 is [2025-12-17, 2028-12-18).
+        assert_eq!(annual, [20260615, 20270615, 20280615]);
+    }
+}
