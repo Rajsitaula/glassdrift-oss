@@ -2415,7 +2415,7 @@ mod tests {
         crate::theme::set_accent("#f472b6");
         crate::theme::configure(
             crate::settings::Appearance::Dark,
-            crate::settings::GlassFinish::Frosted,
+            crate::settings::GlassFinish::Liquid,
         );
         unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
@@ -2450,7 +2450,12 @@ mod tests {
                 ("Ship the glass".into(), true),
             ],
         );
-        let mut buffer = crate::dock::Dib::new(CALENDAR_WIDTH, CALENDAR_HEIGHT).unwrap();
+        let size = [CALENDAR_WIDTH, CALENDAR_HEIGHT];
+        let canvas = [size[0] + 80, size[1] + 60];
+        let mut behind = crate::dock::Dib::new(size[0], size[1]).unwrap();
+        crate::glass::stage::glass(&mut behind, [40, 30], canvas, 24.0);
+        calendar.glass.borrow_mut().show_image(behind);
+        let mut buffer = crate::dock::Dib::new(size[0], size[1]).unwrap();
         calendar.paint_contents(buffer.dc);
         let paint = CalendarPaint {
             dc: buffer.dc,
@@ -2473,13 +2478,12 @@ mod tests {
             crate::theme::Palette::new(false).muted,
             DT_LEFT,
         );
-        let size = [CALENDAR_WIDTH, CALENDAR_HEIGHT];
         crate::glass::stage::save(
             &folder.join("readme-calendar.png"),
             buffer.pixels(),
             size,
             [40, 30],
-            [size[0] + 80, size[1] + 60],
+            canvas,
             24.0,
         );
     }

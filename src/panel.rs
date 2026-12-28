@@ -1411,7 +1411,7 @@ mod tests {
         theme::set_accent("#f472b6");
         theme::configure(
             crate::settings::Appearance::Dark,
-            crate::settings::GlassFinish::Frosted,
+            crate::settings::GlassFinish::Liquid,
         );
         let instance = unsafe { windows::Win32::System::LibraryLoader::GetModuleHandleW(None) };
         let instance: HINSTANCE = instance.unwrap().into();

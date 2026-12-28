@@ -1620,7 +1620,7 @@ mod tests {
         crate::theme::set_accent("#f472b6");
         crate::theme::configure(
             crate::settings::Appearance::Dark,
-            crate::settings::GlassFinish::Frosted,
+            crate::settings::GlassFinish::Liquid,
         );
         let output = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/previews/dock");
         std::fs::create_dir_all(&output).unwrap();
@@ -1717,13 +1717,18 @@ mod tests {
             let material = Material {
                 scale: 1.0,
                 contrast: false,
-                opacity: 88,
-                tint: 72,
+                opacity: 70,
+                tint: 65,
             };
+            let behind = glass::stage::snapshot(
+                [(1600 - layout.width) / 2, 260],
+                [layout.width, layout.height],
+                [1600, 460],
+            );
             let frame = Frame {
                 layout,
                 material,
-                backdrop: None,
+                backdrop: Some(&behind),
                 covered: false,
                 visual: &visual,
                 items: &entries,
@@ -1737,26 +1742,9 @@ mod tests {
             let canvas_width = 1600usize;
             let canvas_height = 460usize;
             let mut background = vec![0u32; canvas_width * canvas_height];
-            for y in 0..canvas_height {
-                for x in 0..canvas_width {
-                    let hx = x as f32 / canvas_width as f32;
-                    let hy = y as f32 / canvas_height as f32;
-                    let glow = |cx: f32, cy: f32, radius: f32, amount: f32| {
-                        (1.0 - (((hx - cx).powi(2) + (hy - cy).powi(2)).sqrt() / radius).min(1.0))
-                            * amount
-                    };
-                    let purple = glow(0.26, 0.25, 0.58, 0.58);
-                    let cyan = glow(0.69, 0.06, 0.44, 0.52);
-                    let orange = glow(1.05, 0.82, 0.48, 0.72);
-                    let channel = |base: f32, p: f32, c: f32, o: f32, pc: f32, cc: f32, oc: f32| {
-                        (base + p * pc + c * cc + o * oc).clamp(0.0, 255.0) as u32
-                    };
-                    let red = channel(15.0, purple, cyan, orange, 70.0, 12.0, 110.0);
-                    let green = channel(20.0, purple, cyan, orange, 38.0, 92.0, 38.0);
-                    let blue = channel(43.0, purple, cyan, orange, 100.0, 82.0, 8.0);
-                    background[y * canvas_width + x] =
-                        0xff000000 | (red << 16) | (green << 8) | blue;
-                }
+            for (i, pixel) in background.iter_mut().enumerate() {
+                let at = [(i % canvas_width) as i32, (i / canvas_width) as i32];
+                *pixel = 0xff00_0000 | glass::packed(glass::stage::wallpaper(at, [1600, 460]));
             }
             let dock_width = dock.width;
             let dock_height = dock.height;
@@ -1961,10 +1949,10 @@ mod tests {
     fn render_readme_widget_sheets() {
         use crate::widgets::{Visualizer, Widgets};
         crate::theme::register_fonts();
-        crate::theme::set_accent("#7aa2f7");
+        crate::theme::set_accent("#f472b6");
         crate::theme::configure(
-            crate::settings::Appearance::Light,
-            crate::settings::GlassFinish::Solid,
+            crate::settings::Appearance::Dark,
+            crate::settings::GlassFinish::Liquid,
         );
         let widgets = Widgets::default();
         let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/previews/widgets");
@@ -1992,7 +1980,20 @@ mod tests {
             layout.scale = 2.0;
             layout.width = (CELL[0] * columns as f32 * 2.0) as i32;
             layout.height = (CELL[1] * kinds.len().div_ceil(columns) as f32 * 2.0) as i32;
-            let mut pixels = vec![0xfff4_f5f8u32; (layout.width * layout.height) as usize];
+            let sheet = [layout.width, layout.height];
+            let behind = glass::stage::snapshot([0, 0], sheet, sheet);
+            let mut pixels: Vec<u32> = (0..layout.width * layout.height)
+                .map(|i| {
+                    let at = [i % layout.width, i / layout.width];
+                    0xff00_0000 | glass::packed(glass::stage::wallpaper(at, sheet))
+                })
+                .collect();
+            let material = Material {
+                scale: 2.0,
+                contrast: false,
+                opacity: 70,
+                tint: 65,
+            };
             let mut text = None;
             let mut canvas = Canvas {
                 pixels: &mut pixels,
@@ -2014,12 +2015,8 @@ mod tests {
                 let [w, h] = size.map(|v| v as f32);
                 let left = x + (CELL[0] - w) / 2.0;
                 let top = y + 12.0;
-                canvas.round(
-                    [left - 2.0, top, left + w + 2.0, top + h],
-                    18.0,
-                    [255, 255, 255],
-                    255,
-                );
+                let bounds = [left - 2.0, top, left + w + 2.0, top + h];
+                canvas.shape(bounds, |p| material.shade(Some(&behind), p, bounds, 18.0));
                 let mut tile = DockTile {
                     canvas: &mut canvas,
                     origin: [left, top],
@@ -2036,7 +2033,7 @@ mod tests {
                     top + h + 6.0,
                     kind.name(),
                     12.0,
-                    [70, 76, 90],
+                    [236, 238, 246],
                     CELL[0],
                     20.0,
                     DT_CENTER,

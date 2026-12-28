@@ -138,6 +138,34 @@ def lzw(indices):
     return out
 
 
+# A fixed 4x4 pattern, so dark gradients do not band and still parts of a
+# picture do not shimmer between frames.
+BAYER = [(v - 7.5) * 0.6 for v in (0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5)]
+
+
+def dithered(width, pixels, colours, exact, near):
+    indices = bytearray(len(pixels) // 3)
+    for n, colour in enumerate(zip(pixels[0::3], pixels[1::3], pixels[2::3])):
+        # Flat fills and text that the palette already holds stay untouched.
+        index = exact.get(colour)
+        if index is not None and colours[index] == colour:
+            indices[n] = index
+            continue
+        shift = BAYER[(n // width % 4) * 4 + n % width % 4]
+        key = tuple(min(255, max(0, int(c + shift + 0.5))) for c in colour)
+        index = near.get(key)
+        if index is None:
+            r, g, b = key
+            index = near[key] = min(
+                range(len(colours)),
+                key=lambda i: 3 * (colours[i][0] - r) ** 2
+                + 4 * (colours[i][1] - g) ** 2
+                + 2 * (colours[i][2] - b) ** 2,
+            )
+        indices[n] = index
+    return indices
+
+
 def write_gif(path, frames, delay):
     width, height, _ = frames[0]
     colours, lookup = palette_for(frames)
@@ -145,9 +173,10 @@ def write_gif(path, frames, delay):
     for i in range(256):
         data += bytes(colours[i] if i < len(colours) else (0, 0, 0))
     data += b"!\xff\x0bNETSCAPE2.0\x03\x01\x00\x00\x00"
+    near = {}
     for w, h, p in frames:
         assert (w, h) == (width, height)
-        indices = [lookup[c] for c in zip(p[0::3], p[1::3], p[2::3])]
+        indices = dithered(width, p, colours, lookup, near)
         data += b"!\xf9\x04\x04" + struct.pack("<H", delay) + b"\x00\x00"
         data += b"," + struct.pack("<HHHHB", 0, 0, width, height, 0) + b"\x08"
         stream = lzw(indices)
@@ -161,7 +190,17 @@ def write_gif(path, frames, delay):
     print(f"{path.relative_to(ROOT)}: {len(frames)} frames, {len(data) // 1024} KB")
 
 
+# Single pictures, taken into the README as they are.
+STILLS = {
+    "readme-calendar.png": "calendar.png",
+    "readme-connect.png": "calendar-connect.png",
+    "readme-player.png": "now-playing.png",
+}
+
+
 def main():
+    for drawn, shown in STILLS.items():
+        (OUT / shown).write_bytes((FRAMES / drawn).read_bytes())
     # These arrive already standing on their glass and wallpaper.
     quick = [read_png(FRAMES / f"readme-quick-{i}.png") for i in range(5)]
     write_gif(OUT / "quick-settings.gif", quick, 180)

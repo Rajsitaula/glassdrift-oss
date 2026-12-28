@@ -1637,26 +1637,94 @@ fn blur_vertical_rows(
 pub(crate) mod stage {
     use super::*;
 
-    /// The wallpaper at a point of a picture `canvas` pixels big.
+    /// The wallpaper at a point of a picture `canvas` pixels big: nearly black,
+    /// with ribbons of light for the glass to bend.
     pub fn wallpaper([x, y]: [i32; 2], [w, h]: [i32; 2]) -> [u8; 3] {
         let [u, v] = [x as f32 / w as f32, y as f32 / h as f32];
-        let mut color = [
-            38.0 + 46.0 * u,
-            30.0 + 26.0 * (1.0 - v),
-            72.0 + 58.0 * (1.0 - u * v),
-        ];
-        // Soft lights, so there is something for the glass to show.
+        let mut color = [11.0 + 5.0 * v, 12.0 + 4.0 * v, 20.0 + 10.0 * (1.0 - v)];
+        let toward = |color: &mut [f32; 3], light: [f32; 3], part: f32| {
+            for (channel, light) in color.iter_mut().zip(light) {
+                *channel += (light - *channel) * part;
+            }
+        };
         for ([cx, cy], radius, light) in [
-            ([0.18, 0.22], 0.42, [236.0, 90.0, 160.0]),
-            ([0.86, 0.34], 0.38, [70.0, 190.0, 235.0]),
-            ([0.62, 0.92], 0.46, [250.0, 160.0, 80.0]),
+            ([0.12, 0.18], 0.50, [104.0, 30.0, 112.0]),
+            ([0.90, 0.30], 0.46, [16.0, 92.0, 134.0]),
+            ([0.58, 1.02], 0.50, [128.0, 62.0, 34.0]),
         ] {
             let near = 1.0 - (((u - cx).powi(2) + (v - cy).powi(2)).sqrt() / radius).min(1.0);
-            for (channel, light) in color.iter_mut().zip(light) {
-                *channel += (light - *channel) * near * near * (3.0 - 2.0 * near);
-            }
+            toward(&mut color, light, near * near * (3.0 - 2.0 * near));
+        }
+        for (rest, swing, turns, phase, width, left, right) in [
+            (
+                0.20,
+                0.10,
+                5.0,
+                0.4,
+                16.0,
+                [255.0, 70.0, 170.0],
+                [120.0, 90.0, 255.0],
+            ),
+            (
+                0.47,
+                0.13,
+                4.0,
+                2.6,
+                7.0,
+                [130.0, 100.0, 255.0],
+                [40.0, 210.0, 240.0],
+            ),
+            (
+                0.66,
+                0.08,
+                7.0,
+                1.1,
+                22.0,
+                [40.0, 200.0, 235.0],
+                [255.0, 80.0, 160.0],
+            ),
+            (
+                0.86,
+                0.11,
+                4.5,
+                4.2,
+                12.0,
+                [255.0, 150.0, 60.0],
+                [255.0, 60.0, 130.0],
+            ),
+        ] {
+            let line = h as f32 * (rest + swing * (u * turns + phase).sin());
+            let off = (y as f32 - line).abs();
+            let light = std::array::from_fn(|i| left[i] + (right[i] - left[i]) * u);
+            toward(&mut color, light, 0.28 * (-off / 20.0).exp());
+            toward(
+                &mut color,
+                light,
+                0.92 * (width * 0.5 - off + 0.5).clamp(0.0, 1.0),
+            );
         }
         color.map(|c| c.round() as u8)
+    }
+
+    /// The wallpaper behind a surface standing at `origin` of the picture, for
+    /// drawing that shades itself.
+    pub fn snapshot(origin: [i32; 2], size: [i32; 2], canvas: [i32; 2]) -> Snapshot {
+        let pixels: Vec<u32> = (0..size[0] * size[1])
+            .map(|i| {
+                packed(wallpaper(
+                    [origin[0] + i % size[0], origin[1] + i / size[0]],
+                    canvas,
+                ))
+            })
+            .collect();
+        Snapshot {
+            width: size[0],
+            height: size[1],
+            surface_height: size[1],
+            pad: 0,
+            blurred: blur(&pixels, size[0] as usize, size[1] as usize, 4),
+            pixels,
+        }
     }
 
     /// Fills a panel standing at `origin` of the picture with its glass.

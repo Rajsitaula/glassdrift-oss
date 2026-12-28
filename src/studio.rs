@@ -2318,6 +2318,11 @@ mod widget_render_tests {
         unsafe { GetWindowRect(studio.hwnd, &mut window) }.unwrap();
         let (width, height) = (CONTENT_WIDTH + SIDEBAR, CONTENT_HEIGHT);
         let mut page = Dib::new(width, height).unwrap();
+        // The glass the live window would have captured, over the README's wallpaper.
+        let canvas = [width + 80, height + 60];
+        let mut behind = Dib::new(width, height).unwrap();
+        crate::glass::stage::glass(&mut behind, [40, 30], canvas, 24.0);
+        studio.glass.borrow_mut().show_image(behind);
         studio.paint(page.dc);
         let mut chrome = Dib::new(width, height).unwrap();
         unsafe {
@@ -2351,19 +2356,7 @@ mod widget_render_tests {
             let _ = SetViewportOrgEx(page.dc, 0, 0, None);
             let _ = GdiFlush();
         }
-        let rgb: Vec<u8> = page
-            .pixels()
-            .iter()
-            .flat_map(|p| crate::glass::rgb(*p))
-            .collect();
-        let file = std::fs::File::create(path).unwrap();
-        let mut encoder = png::Encoder::new(BufWriter::new(file), width as u32, height as u32);
-        encoder.set_color(png::ColorType::Rgb);
-        encoder
-            .write_header()
-            .unwrap()
-            .write_image_data(&rgb)
-            .unwrap();
+        crate::glass::stage::save(path, page.pixels(), [width, height], [40, 30], canvas, 24.0);
     }
 
     #[test]
@@ -2418,6 +2411,63 @@ mod widget_render_tests {
         unsafe {
             let _ = DestroyWindow(studio.hwnd);
         }
+    }
+
+    #[test]
+    #[ignore = "shows the calendar dialog for a moment to picture it; run with --test-threads=1"]
+    fn render_readme_connect_dialog() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            FindWindowW, PRF_CHILDREN, PRF_CLIENT, PRF_ERASEBKGND, WM_PRINT,
+        };
+        theme::register_fonts();
+        theme::set_accent("#f472b6");
+        theme::configure(
+            crate::settings::Appearance::Dark,
+            crate::settings::GlassFinish::Liquid,
+        );
+        let shown = std::thread::spawn(|| {
+            let (_, steps) = crate::agenda::FEED_PAGES[0].unwrap();
+            prompt_on_top(HWND::default(), "Connect Google calendar", steps)
+        });
+        let dialog = (0..100)
+            .find_map(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                unsafe { FindWindowW(w!("#32770"), w!("Connect Google calendar")) }.ok()
+            })
+            .expect("the dialog");
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let mut client = RECT::default();
+        unsafe { GetClientRect(dialog, &mut client) }.unwrap();
+        let size = [client.right, client.bottom];
+        let mut page = Dib::new(size[0], size[1]).unwrap();
+        unsafe {
+            SendMessageW(
+                dialog,
+                WM_PRINT,
+                Some(WPARAM(page.dc.0 as usize)),
+                Some(LPARAM(
+                    (PRF_CLIENT | PRF_CHILDREN | PRF_ERASEBKGND) as isize,
+                )),
+            );
+            let _ = GdiFlush();
+            PostMessageW(
+                Some(dialog),
+                WM_COMMAND,
+                WPARAM(IDCANCEL.0 as usize),
+                LPARAM(0),
+            )
+            .unwrap();
+        }
+        shown.join().unwrap();
+        let folder = std::path::PathBuf::from(std::env::var_os("GLASSDRIFT_PREVIEWS").unwrap());
+        crate::glass::stage::save(
+            &folder.join("readme-connect.png"),
+            page.pixels(),
+            size,
+            [40, 30],
+            [size[0] + 80, size[1] + 60],
+            12.0,
+        );
     }
 
     #[test]

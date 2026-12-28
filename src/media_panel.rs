@@ -1281,7 +1281,7 @@ mod tests {
         theme::set_accent("#f472b6");
         theme::configure(
             crate::settings::Appearance::Dark,
-            crate::settings::GlassFinish::Frosted,
+            crate::settings::GlassFinish::Liquid,
         );
         // A sunset over water, drawn here so no one's artwork is shipped.
         let side = crate::media::COVER as i32;

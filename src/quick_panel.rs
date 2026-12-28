@@ -2253,7 +2253,7 @@ mod tests {
         theme::set_accent("#f472b6");
         theme::configure(
             crate::settings::Appearance::Dark,
-            crate::settings::GlassFinish::Frosted,
+            crate::settings::GlassFinish::Liquid,
         );
         let pages = [
             Page::Main,
