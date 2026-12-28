@@ -15,7 +15,14 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Result, w};
 
 const WIDTH: i32 = 360;
-const HEIGHT: i32 = 436;
+const HEIGHT: i32 = 580;
+/// Over the names, where the cover begins to melt into its shade.
+const MELT: i32 = 170;
+const SEEK: [i32; 4] = [24, 386, 336, 402];
+const LOUD: [i32; 4] = [56, 496, 304, 512];
+pub const PROGRESS_TIMER: usize = 2;
+/// Under a track with no picture.
+const CALM: [u8; 3] = [58, 62, 74];
 const OPTIONS_HEIGHT: i32 = 654;
 const RADIUS: i32 = 30;
 pub const GLASS_TIMER: usize = 1;
@@ -33,6 +40,13 @@ pub enum Action {
     Color(VisualizerColor),
     Finish(bool),
     Pet(usize),
+    /// Seconds into the track.
+    Seek(u32),
+    /// Percent.
+    Volume(u32),
+    Shuffle(bool),
+    Repeat(crate::media::Repeat),
+    Output,
     Size(WidgetSize),
     Remove,
 }
@@ -180,6 +194,24 @@ impl MediaPanel {
             let _ = SetForegroundWindow(self.hwnd);
             SetTimer(Some(self.hwnd), GLASS_TIMER, glass::STILL_INTERVAL_MS, None);
         }
+        unsafe {
+            SetTimer(Some(self.hwnd), PROGRESS_TIMER, 500, None);
+        }
+        self.invalidate();
+    }
+
+    /// The line of the track moves on while it plays.
+    pub fn tick(&self) {
+        if self.visible() && !self.expanded.get() && self.pressed.get().is_none() {
+            self.refresh();
+        }
+    }
+
+    /// Something the panel shows changed that is not part of the selection.
+    pub fn refresh(&self) {
+        if let Some(selection) = self.selection.take() {
+            self.update(selection);
+        }
         self.invalidate();
     }
 
@@ -279,6 +311,7 @@ impl MediaPanel {
         }
         unsafe {
             let _ = KillTimer(Some(self.hwnd), GLASS_TIMER);
+            let _ = KillTimer(Some(self.hwnd), PROGRESS_TIMER);
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
     }
@@ -325,8 +358,47 @@ impl MediaPanel {
                 selected,
             });
         };
-        push(Close, "×", [312, 24, 336, 48], false);
         let playing = selected.playing == Some(true);
+        let media = crate::media::snapshot();
+        let expanded = self.expanded.get();
+        push(Close, "\u{E8BB}", [316, 12, 348, 44], false);
+        if !expanded {
+            push(Previous, "\u{E892}", [86, 428, 126, 468], false);
+            push(
+                Playback,
+                if playing { "Pause" } else { "Play" },
+                [153, 421, 207, 475],
+                true,
+            );
+            push(Next, "\u{E893}", [234, 428, 274, 468], false);
+            if let Some(media) = &media {
+                if media.duration > 0.0 {
+                    push(Seek(0), "Position", SEEK, false);
+                }
+                if let Some((_, muted)) = media.volume {
+                    push(Volume(0), "Volume", LOUD, muted);
+                }
+            }
+            let shuffle = media.as_ref().and_then(|media| media.shuffle);
+            let repeat = media.as_ref().and_then(|media| media.repeat);
+            if let Some(on) = shuffle {
+                push(Shuffle(!on), "\u{E8B1}", [30, 528, 70, 568], on);
+            }
+            push(More, "\u{E9E9}", [116, 528, 156, 568], false);
+            push(Output, "\u{E7F5}", [204, 528, 244, 568], false);
+            if let Some(mode) = repeat {
+                use crate::media::Repeat as Loop;
+                let (next, sign) = match mode {
+                    Loop::Off => (Loop::All, "\u{E8EE}"),
+                    Loop::All => (Loop::One, "\u{E8EE}"),
+                    Loop::One => (Loop::Off, "\u{E8ED}"),
+                };
+                push(Repeat(next), sign, [290, 528, 330, 568], mode != Loop::Off);
+            }
+            self.controls.replace(buttons);
+            self.invalidate();
+            return;
+        }
         push(Previous, "Previous track", [96, 86, 136, 126], false);
         push(
             Playback,
@@ -372,9 +444,8 @@ impl MediaPanel {
                 selected.appearance.pets[i],
             );
         }
-        let expanded = self.expanded.get();
-        push(More, "Options", [14, 384, 346, 422], expanded);
-        if expanded {
+        push(More, "Back to the player", [14, 384, 346, 422], true);
+        {
             for (i, value) in [
                 VisualizerSize::Small,
                 VisualizerSize::Medium,
@@ -445,7 +516,12 @@ impl MediaPanel {
 
     pub fn hover(&self, point: Option<POINT>) {
         let next = point.and_then(|p| self.hit(p));
-        if self.hover.replace(next) != next {
+        // A held slider follows the pointer.
+        let sliding = matches!(
+            self.pressed.get(),
+            Some(Action::Seek(_) | Action::Volume(_))
+        );
+        if self.hover.replace(next) != next || sliding {
             self.invalidate();
         }
     }
@@ -464,8 +540,22 @@ impl MediaPanel {
     }
 
     pub fn release(&self, point: POINT) -> Option<Action> {
-        let pressed = self.pressed.take();
-        pressed.filter(|action| self.action_at(self.hit(point)) == Some(*action))
+        let pressed = self.pressed.take()?;
+        // A slider goes where the button is let go, even off its line.
+        match pressed {
+            Action::Seek(_) => {
+                let duration = crate::media::snapshot()?.duration;
+                Some(Action::Seek((self.along(SEEK, point.x) * duration) as u32))
+            }
+            Action::Volume(_) => Some(Action::Volume(
+                (self.along(LOUD, point.x) * 100.0).round() as u32
+            )),
+            action => (self.action_at(self.hit(point)) == Some(action)).then_some(action),
+        }
+    }
+
+    fn along(&self, [left, _, right, _]: [i32; 4], x: i32) -> f32 {
+        ((x - self.px(left)) as f32 / self.px(right - left).max(1) as f32).clamp(0.0, 1.0)
     }
 
     pub fn keyboard(&self, step: i32) {
@@ -485,6 +575,7 @@ impl MediaPanel {
 
     pub fn activate_focused(&self) -> Option<Action> {
         self.action_at(self.focus.get())
+            .filter(|action| !matches!(action, Action::Seek(_) | Action::Volume(_)))
     }
 
     pub fn paint(&self) {
@@ -508,6 +599,13 @@ impl MediaPanel {
         let Some(buffer) = buffer.as_mut() else {
             return;
         };
+        if !self.expanded.get() {
+            self.paint_player(buffer);
+            unsafe {
+                let _ = BitBlt(dc, 0, 0, width, height, Some(buffer.dc), 0, 0, SRCCOPY);
+            }
+            return;
+        }
         let target = buffer.dc;
         let palette = Palette::current();
         let [ink, muted] = [palette.ink, palette.muted].map(theme::channels);
@@ -610,6 +708,216 @@ impl MediaPanel {
                 let _ = DeleteObject(font.into());
             }
             let _ = BitBlt(dc, 0, 0, width, height, Some(target), 0, 0, SRCCOPY);
+        }
+    }
+
+    /// The cover from side to side, melting into a dark shade of its own
+    /// colour, and on that all there is to press.
+    fn paint_player(&self, buffer: &mut Dib) {
+        let (width, height) = (buffer.width, buffer.height);
+        let dc = buffer.dc;
+        let media = crate::media::snapshot();
+        let cover = media.as_ref().and_then(|media| media.cover.clone());
+        let shade = cover.as_ref().map_or(CALM, |cover| cover.shade);
+        let soft = |part: f32| {
+            std::array::from_fn::<u8, 3, _>(|i| {
+                (f32::from(shade[i]) + (255.0 - f32::from(shade[i])) * part).round() as u8
+            })
+        };
+        let flat = glass::packed(shade);
+        let (melt, end) = (self.px(HEIGHT - 250 - MELT), width.min(height));
+        let pixels = buffer.pixels();
+        pixels.fill(flat);
+        if let Some(cover) = &cover {
+            let side = crate::media::COVER as usize;
+            for y in 0..end {
+                let down = (y - melt) as f32 / (end - melt).max(1) as f32;
+                let gone = melted(down);
+                let row = &mut pixels[(y * width) as usize..((y + 1) * width) as usize];
+                let from = y as usize * side / width.max(1) as usize;
+                for (x, pixel) in row.iter_mut().enumerate() {
+                    let art = cover.pixels[from.min(side - 1) * side
+                        + (x * side / width.max(1) as usize).min(side - 1)];
+                    let [_, r, g, b] = art.to_be_bytes();
+                    let mixed = std::array::from_fn(|i| {
+                        let art = f32::from([r, g, b][i]);
+                        (art + (f32::from(shade[i]) - art) * gone).round() as u8
+                    });
+                    *pixel = glass::packed(mixed);
+                }
+            }
+        }
+        let text = |value: &str, bounds: [i32; 4], size, weight, color, align| {
+            let font = self.font(size, weight);
+            unsafe {
+                let old = SelectObject(dc, font.into());
+                caption(dc, value, self.rect(bounds), color, align);
+                SelectObject(dc, old);
+                let _ = DeleteObject(font.into());
+            }
+        };
+        let sign = |value: &str, bounds: [i32; 4], size: i32, color: [u8; 3]| unsafe {
+            let font = CreateFontW(
+                -self.px(size),
+                0,
+                0,
+                0,
+                400,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS,
+                CLIP_DEFAULT_PRECIS,
+                ANTIALIASED_QUALITY,
+                0,
+                w!("Segoe Fluent Icons"),
+            );
+            let old = SelectObject(dc, font.into());
+            caption(dc, value, self.rect(bounds), color, DT_CENTER);
+            SelectObject(dc, old);
+            let _ = DeleteObject(font.into());
+        };
+        unsafe {
+            SetBkMode(dc, TRANSPARENT);
+        }
+        if cover.is_none() {
+            sign("\u{E8D6}", [0, 90, WIDTH, 230], 84, soft(0.35));
+        }
+        let (track, artist) = media.as_ref().map_or_else(
+            || ("Nothing playing", "Play something on this PC"),
+            |media| (media.title.as_str(), media.artist.as_str()),
+        );
+        text(
+            track,
+            [24, 326, 336, 352],
+            19,
+            600,
+            [255; 3],
+            DT_LEFT | DT_END_ELLIPSIS,
+        );
+        text(
+            artist,
+            [24, 352, 336, 372],
+            13,
+            400,
+            soft(0.72),
+            DT_LEFT | DT_END_ELLIPSIS,
+        );
+
+        let pointer = {
+            let mut point = POINT::default();
+            unsafe {
+                let _ = GetCursorPos(&mut point);
+                let _ = ScreenToClient(self.hwnd, &mut point);
+            }
+            point
+        };
+        let line = |[left, top, right, bottom]: [i32; 4], part: f32| {
+            let middle = (top + bottom) / 2;
+            let at = left + ((right - left) as f32 * part).round() as i32;
+            let bar = |from: i32, to: i32, color: [u8; 3]| {
+                if to > from {
+                    let r = self.rect([from, middle - 2, to, middle + 2]);
+                    theme::round(dc, r, r.bottom - r.top, rgb(color), rgb(color), 1);
+                }
+            };
+            bar(left, right, soft(0.22));
+            bar(left, at, [255; 3]);
+            let knob = self.rect([at - 6, middle - 6, at + 6, middle + 6]);
+            theme::round(
+                dc,
+                knob,
+                knob.bottom - knob.top,
+                rgb([255; 3]),
+                rgb([255; 3]),
+                1,
+            );
+        };
+        let held = self.pressed.get();
+        if let Some(media) = &media {
+            if media.duration > 0.0 {
+                let elapsed = match held {
+                    Some(Action::Seek(_)) => self.along(SEEK, pointer.x) * media.duration,
+                    _ => media.elapsed(),
+                };
+                line(SEEK, elapsed / media.duration);
+                text(
+                    &clock(elapsed),
+                    [24, 404, 100, 420],
+                    12,
+                    400,
+                    soft(0.72),
+                    DT_LEFT,
+                );
+                let left = format!("-{}", clock(media.duration - elapsed));
+                text(&left, [260, 404, 336, 420], 12, 400, soft(0.72), DT_RIGHT);
+            }
+            if let Some((volume, muted)) = media.volume {
+                let volume = match held {
+                    Some(Action::Volume(_)) => self.along(LOUD, pointer.x),
+                    _ if muted => 0.0,
+                    _ => volume,
+                };
+                sign(
+                    if volume == 0.0 {
+                        "\u{E74F}"
+                    } else {
+                        "\u{E992}"
+                    },
+                    [22, 494, 44, 514],
+                    15,
+                    soft(0.6),
+                );
+                sign("\u{E995}", [316, 494, 340, 514], 15, soft(0.6));
+                line(LOUD, volume);
+            }
+        }
+        for (i, button) in self.controls.borrow().iter().enumerate() {
+            let focused = self.focus.get() == Some(i) || self.hover.get() == Some(i);
+            let r = button.rect;
+            let disc = |fill: [u8; 3]| {
+                theme::round(dc, r, r.bottom - r.top, rgb(fill), rgb(fill), 1);
+            };
+            let logical = |v: i32| (v as f32 / self.scale.get()).round() as i32;
+            let bounds = [r.left, r.top, r.right, r.bottom].map(logical);
+            match button.action {
+                Action::Seek(_) | Action::Volume(_) => {}
+                Action::Playback => {
+                    let palette = Palette::current();
+                    let accent = theme::channels(palette.accent);
+                    disc(if focused {
+                        accent.map(|c| c.saturating_add(24))
+                    } else {
+                        accent
+                    });
+                    let inset = self.px(15);
+                    let art = RECT {
+                        left: r.left + inset,
+                        top: r.top + inset,
+                        right: r.right - inset,
+                        bottom: r.bottom - inset,
+                    };
+                    let icon = if button.label == "Pause" {
+                        Icon::PauseSolid
+                    } else {
+                        Icon::PlaySolid
+                    };
+                    studio::draw_sprite(dc, art, |size| widget_icons::pixels(icon, size, [255; 3]));
+                }
+                action => {
+                    let quiet = matches!(action, Action::Close);
+                    if focused || button.selected || quiet {
+                        disc(soft(if focused { 0.26 } else { 0.15 }));
+                    }
+                    let size = match action {
+                        Action::Previous | Action::Next => 20,
+                        Action::Close => 11,
+                        _ => 16,
+                    };
+                    sign(button.label, bounds, size, [255; 3]);
+                }
+            }
         }
     }
 
@@ -725,12 +1033,7 @@ impl MediaPanel {
             }
             Action::More => {
                 pill(r, palette.card, ring, 1);
-                let label = if button.selected {
-                    "Fewer options"
-                } else {
-                    "Options"
-                };
-                caption(dc, label, r, ink, DT_CENTER);
+                caption(dc, button.label, r, ink, DT_CENTER);
             }
             Action::Remove => {
                 pill(r, palette.control, ring, 1);
@@ -903,6 +1206,37 @@ fn color_name(color: VisualizerColor) -> &'static str {
     }
 }
 
+/// How much of the shade is over the cover, `down` the way through the melt.
+fn melted(down: f32) -> f32 {
+    const STOPS: [(f32, f32); 6] = [
+        (0.0, 0.0),
+        (0.3, 0.16),
+        (0.62, 0.66),
+        (0.86, 0.96),
+        (0.94, 1.0),
+        (1.0, 1.0),
+    ];
+    let mut last = STOPS[0];
+    for next in STOPS {
+        if down <= next.0 {
+            let span = (next.0 - last.0).max(0.001);
+            return last.1 + (next.1 - last.1) * ((down - last.0) / span).clamp(0.0, 1.0);
+        }
+        last = next;
+    }
+    1.0
+}
+
+fn clock(seconds: f32) -> String {
+    let all = seconds.max(0.0) as u32;
+    let (hours, minutes, seconds) = (all / 3600, all / 60 % 60, all % 60);
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes}:{seconds:02}")
+    }
+}
+
 fn rgb([r, g, b]: [u8; 3]) -> COLORREF {
     COLORREF(u32::from(r) | u32::from(g) << 8 | u32::from(b) << 16)
 }
@@ -917,6 +1251,97 @@ fn caption(dc: HDC, label: &str, mut rect: RECT, color: [u8; 3], alignment: DRAW
             &mut text,
             &mut rect,
             alignment | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_times_of_a_track_and_the_melt_of_its_cover() {
+        assert_eq!(
+            (clock(21.9), clock(3725.0), clock(-4.0)),
+            ("0:21".into(), "1:02:05".into(), "0:00".into())
+        );
+        assert_eq!(
+            (melted(-1.0), melted(0.0), melted(1.0), melted(2.0)),
+            (0.0, 0.0, 1.0, 1.0)
+        );
+        assert!(melted(0.3) < melted(0.62));
+    }
+
+    #[test]
+    #[ignore = "renders the README player from synthetic data; run with --test-threads=1"]
+    fn render_readme_player() {
+        use crate::glass::stage;
+        theme::register_fonts();
+        let folder = std::path::PathBuf::from(std::env::var_os("GLASSDRIFT_PREVIEWS").unwrap());
+        theme::set_accent("#f472b6");
+        theme::configure(
+            crate::settings::Appearance::Dark,
+            crate::settings::GlassFinish::Frosted,
+        );
+        // A sunset over water, drawn here so no one's artwork is shipped.
+        let side = crate::media::COVER as i32;
+        let pixels: Vec<u32> = (0..side * side)
+            .map(|i| {
+                let (x, y) = (i % side, i / side);
+                let sun = (x - 256).pow(2) + (y - 210).pow(2) < 130 * 130 && y < 290;
+                let ripple = y >= 300 && y % 34 < 9 && (x - 256).abs() < 150 - (y - 300) / 2;
+                glass::packed(if sun || ripple {
+                    [255, 196, 62]
+                } else if y < 290 {
+                    [255, 88, 48]
+                } else {
+                    [172, 38, 34]
+                })
+            })
+            .collect();
+        let shade = crate::media::shade(&pixels);
+        crate::media::preview(crate::media::Snapshot {
+            title: "Liquid Light".into(),
+            artist: "glassdrift".into(),
+            playing: true,
+            cover: Some(std::sync::Arc::new(crate::media::Cover { pixels, shade })),
+            position: 21.0,
+            duration: 200.0,
+            shuffle: Some(true),
+            repeat: Some(crate::media::Repeat::Off),
+            volume: Some((0.6, false)),
+            read: None,
+        });
+        unsafe extern "system" fn proc(
+            hwnd: HWND,
+            msg: u32,
+            wp: windows::Win32::Foundation::WPARAM,
+            lp: windows::Win32::Foundation::LPARAM,
+        ) -> windows::Win32::Foundation::LRESULT {
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
+        let instance = unsafe {
+            windows::Win32::System::LibraryLoader::GetModuleHandleW(None)
+                .unwrap()
+                .into()
+        };
+        let panel = MediaPanel::new(instance, HWND::default(), Some(proc)).unwrap();
+        panel.update(Selection {
+            style: Visualizer::Bars,
+            appearance: Default::default(),
+            size: WidgetSize::Medium,
+            playing: Some(true),
+        });
+        let mut buffer = Dib::new(WIDTH, HEIGHT).unwrap();
+        panel.paint_player(&mut buffer);
+        let canvas = [WIDTH + 100, HEIGHT + 60];
+        stage::save(
+            &folder.join("readme-player.png"),
+            buffer.pixels(),
+            [WIDTH, HEIGHT],
+            [50, 30],
+            canvas,
+            RADIUS as f32,
         );
     }
 }

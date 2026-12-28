@@ -56,51 +56,72 @@ pub const WEATHER: usize = 57;
 pub const TODAY: usize = 58;
 pub const MINIMIZE: usize = 59;
 pub const CLOSE: usize = 60;
-pub const ENTRY_KIND: usize = 1;
+pub const SETTINGS: usize = 61;
+pub const DONE: usize = 62;
+pub const TODO_ADD: usize = 63;
+pub const ENTRY_KIND: usize = 51;
+/// Enter and Escape, as the dialog keys arrive.
+pub const ENTER: usize = 1;
+pub const ESCAPE: usize = 2;
+/// The to-do at this place is ticked, or taken away.
+pub const TODO_TOGGLE: usize = 200;
+pub const TODO_REMOVE: usize = 400;
 pub const GLASS_TIMER: usize = 1;
 const CHROME_HEIGHT: i32 = 66;
 const CALENDAR_WIDTH: i32 = 1080;
-const CALENDAR_HEIGHT: i32 = 820;
+const CALENDAR_HEIGHT: i32 = 660;
 type Bounds = [i32; 4];
-const MONTH_BAR: Bounds = [42, 70, 404, 108];
-const MONTH_PREV: Bounds = [46, 74, 76, 104];
-const MONTH_NEXT: Bounds = [370, 74, 400, 104];
-const DAY_GRID: Bounds = [35, 117, 411, 371];
-const DAY_LEFT: i32 = 48;
-const DAY_TOP: i32 = 144;
-const DAY_WIDTH: i32 = 50;
-const DAY_HEIGHT: i32 = 36;
-const DAY_AGENDA: Bounds = [458, 70, 1042, 410];
-const FIRST_EVENT_Y: i32 = 83;
-const EVENT_HEIGHT: i32 = 48;
-const TODAY_BUTTON: Bounds = [42, 386, 125, 422];
-const REMOVE_BUTTON: Bounds = [42, 429, 132, 465];
-const TITLE_FIELD: Bounds = [458, 429, 679, 467];
-const TIME_FIELD: Bounds = [687, 429, 779, 467];
-const KIND_FIELD: Bounds = [787, 429, 932, 467];
-const ADD_BUTTON: Bounds = [940, 429, 1042, 467];
+// The month, with the quick add under it.
+const MONTH_CARD: Bounds = [18, 12, 560, 576];
+const MONTH_PREV: Bounds = [470, 28, 506, 64];
+const MONTH_NEXT: Bounds = [512, 28, 548, 64];
+const DAY_LEFT: i32 = 37;
+const NAMES_TOP: i32 = 78;
+const DAY_TOP: i32 = 106;
+const DAY_WIDTH: i32 = 72;
+const DAY_HEIGHT: i32 = 64;
+const TITLE_FIELD: Bounds = [34, 514, 366, 560];
+const KIND_FIELD: Bounds = [374, 514, 492, 560];
+const ADD_BUTTON: Bounds = [500, 514, 544, 560];
+// The chosen day, and the to-dos.
+const TODAY_BUTTON: Bounds = [878, 20, 958, 56];
+const SETTINGS_BUTTON: Bounds = [968, 20, 1060, 56];
+const DAY_AGENDA: Bounds = [576, 92, 1060, 336];
+const FIRST_EVENT_Y: i32 = 102;
+const EVENT_HEIGHT: i32 = 46;
+const VISIBLE_EVENTS: usize = 5;
+const TODO_CARD: Bounds = [576, 348, 1060, 576];
+const TODO_BUTTON: Bounds = [1008, 358, 1048, 390];
+const FIRST_TODO_Y: i32 = 398;
+const TODO_HEIGHT: i32 = 42;
+const VISIBLE_TODOS: usize = 4;
+// Feeds and weather, behind "Setup".
 const PROVIDER_BUTTONS: [Bounds; 4] = [
-    [42, 550, 139, 588],
-    [147, 550, 252, 588],
-    [260, 550, 350, 588],
-    [358, 550, 430, 588],
+    [42, 90, 139, 128],
+    [147, 90, 252, 128],
+    [260, 90, 350, 128],
+    [358, 90, 430, 128],
 ];
-const CONNECT_BUTTON: Bounds = [818, 550, 1036, 588];
-const REFRESH_BUTTON: Bounds = [546, 550, 665, 588];
-const DISCONNECT_BUTTON: Bounds = [675, 550, 808, 588];
-const VISIBLE_EVENTS: usize = 6;
+const CONNECT_BUTTON: Bounds = [818, 90, 1036, 128];
+const REFRESH_BUTTON: Bounds = [546, 90, 665, 128];
+const DISCONNECT_BUTTON: Bounds = [675, 90, 808, 128];
+const CITY_FIELD: Bounds = [175, 196, 437, 234];
+const SAVE_CITY: Bounds = [445, 196, 550, 234];
+const DONE_BUTTON: Bounds = [940, 276, 1036, 314];
 pub const FIRST_PROVIDER: usize = 70;
-const ACTIONS: [(Bounds, usize, &str, bool); 7] = [
-    (TODAY_BUTTON, TODAY, "Today", false),
-    (REMOVE_BUTTON, REMOVE, "Remove", false),
-    (ADD_BUTTON, ADD, "Add event", true),
-    (CONNECT_BUTTON, CONNECT, "Connect Google feed", true),
-    (REFRESH_BUTTON, REFRESH, "Refresh feeds", false),
-    (DISCONNECT_BUTTON, DISCONNECT, "Disconnect", false),
-    (SAVE_CITY, WEATHER, "Save city", true),
+/// Each button: where, what it asks, its words, whether it is the accent's,
+/// and whether it belongs to the setup view.
+const ACTIONS: [(Bounds, usize, &str, bool, bool); 9] = [
+    (TODAY_BUTTON, TODAY, "Today", false, false),
+    (SETTINGS_BUTTON, SETTINGS, "Setup", false, false),
+    (ADD_BUTTON, ADD, "+", true, false),
+    (TODO_BUTTON, TODO_ADD, "+", false, false),
+    (CONNECT_BUTTON, CONNECT, "Connect Google feed", true, true),
+    (REFRESH_BUTTON, REFRESH, "Refresh feeds", false, true),
+    (DISCONNECT_BUTTON, DISCONNECT, "Disconnect", false, true),
+    (SAVE_CITY, WEATHER, "Save city", true, true),
+    (DONE_BUTTON, DONE, "Done", true, true),
 ];
-const CITY_FIELD: Bounds = [175, 653, 437, 691];
-const SAVE_CITY: Bounds = [445, 653, 550, 691];
 const FIELD_FILL: u32 = 0x00ff_ffff;
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -409,7 +430,8 @@ pub struct Calendar {
     paint_buffer: std::cell::RefCell<Option<crate::dock::Dib>>,
     glass: std::cell::RefCell<crate::glass::LiveGlass>,
     title: HWND,
-    time: HWND,
+    setup: std::cell::Cell<bool>,
+    todos: std::cell::RefCell<Vec<(String, bool)>>,
     kind: HWND,
     selected_kind: std::cell::Cell<usize>,
     selected_provider: std::cell::Cell<usize>,
@@ -521,8 +543,7 @@ impl Calendar {
                 crate::theme::style_edit(child, hint);
                 Ok(child)
             };
-            let title = edit(TITLE_FIELD, w!("Event title"))?;
-            let time = edit(TIME_FIELD, w!("HH:MM"))?;
+            let title = edit(TITLE_FIELD, w!("Dentist tomorrow 15:00"))?;
             let [left, top, right, bottom] = KIND_FIELD;
             let kind = control(
                 w!("BUTTON"),
@@ -546,7 +567,7 @@ impl Calendar {
                 action(FIRST_PROVIDER + index, name, bounds)?;
             }
             let mut connect = HWND::default();
-            for (bounds, id, name, _) in ACTIONS {
+            for (bounds, id, name, ..) in ACTIONS {
                 let child = action(id, name, bounds)?;
                 if id == CONNECT {
                     connect = child;
@@ -579,7 +600,8 @@ impl Calendar {
                 paint_buffer: Default::default(),
                 glass: std::cell::RefCell::new(crate::glass::LiveGlass::new()),
                 title,
-                time,
+                setup: Default::default(),
+                todos: Default::default(),
                 kind,
                 selected_kind: Default::default(),
                 selected_provider: std::cell::Cell::new(0),
@@ -610,6 +632,7 @@ impl Calendar {
         }
         self.set_high_contrast(high_contrast);
         set_text(self.city, city);
+        self.set_setup(weather);
         unsafe {
             self.fit_to_display();
             let _ = self.capture_glass(false);
@@ -742,7 +765,7 @@ impl Calendar {
             unsafe {
                 let _ = InvalidateRect(Some(self.hwnd), None, false);
                 for &(child, _) in &self.controls {
-                    if child != self.title && child != self.time && child != self.city {
+                    if child != self.title && child != self.city {
                         let _ = InvalidateRect(Some(child), None, false);
                     }
                 }
@@ -825,6 +848,24 @@ impl Calendar {
         self.selected_date.get()
     }
 
+    /// Shows the month, or the feeds and the city behind it.
+    pub fn set_setup(&self, setup: bool) {
+        self.setup.set(setup);
+        let shown = |wanted: bool| if wanted == setup { SW_SHOW } else { SW_HIDE };
+        unsafe {
+            for &(child, _) in &self.controls {
+                let id = GetDlgCtrlID(child) as usize;
+                let of_setup = child == self.city
+                    || (FIRST_PROVIDER..FIRST_PROVIDER + PROVIDERS.len()).contains(&id)
+                    || ACTIONS
+                        .iter()
+                        .any(|&(_, action, _, _, of_setup)| of_setup && action == id);
+                let _ = ShowWindow(child, shown(of_setup));
+            }
+        }
+        self.invalidate();
+    }
+
     pub fn click(&self, point: POINT) -> Option<usize> {
         let point = self.logical_point(point);
         let (x, mut y) = (point.x, point.y);
@@ -838,6 +879,9 @@ impl Calendar {
             return None;
         }
         y -= CHROME_HEIGHT;
+        if self.setup.get() {
+            return None;
+        }
         for (bounds, step) in [(MONTH_PREV, -1), (MONTH_NEXT, 1)] {
             if inside(bounds, x, y) {
                 self.shift_month(step);
@@ -857,7 +901,7 @@ impl Calendar {
             let column = (x - DAY_LEFT) / DAY_WIDTH;
             let row = (y - DAY_TOP) / DAY_HEIGHT;
             let (year, month) = self.month_view.get();
-            let day = row * 7 + column - weekday(year, month, 1) as i32 + 1;
+            let day = row * 7 + column - first_column(year, month) + 1;
             let (year, month, day) = normalize_date(year, month as i32, day);
             self.selected_date
                 .set(year as u32 * 10000 + month * 100 + day);
@@ -865,45 +909,36 @@ impl Calendar {
             self.selected_row.set(None);
             return Some(0);
         }
+        let right = x >= DAY_AGENDA[2] - 40;
         if inside(DAY_AGENDA, x, y) && y >= FIRST_EVENT_Y {
             let row = ((y - FIRST_EVENT_Y) / EVENT_HEIGHT) as usize;
             let index = self.first_row.get() + row;
             if row < VISIBLE_EVENTS && index < self.day_entries.borrow().len() {
                 self.selected_row.set(Some(index));
                 self.invalidate();
+                // Only an entry made here can be taken away here.
+                return (right && self.selection().is_some()).then_some(REMOVE);
             }
             return None;
         }
-        if let Some(provider) = PROVIDER_BUTTONS
-            .iter()
-            .position(|&bounds| inside(bounds, x, y))
-        {
-            self.select_provider(provider);
-            return Some(0);
-        }
-        for (bounds, control) in [
-            (TITLE_FIELD, self.title),
-            (TIME_FIELD, self.time),
-            (CITY_FIELD, self.city),
-        ] {
-            if inside(bounds, x, y) {
-                unsafe {
-                    let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(control));
+        if inside(TODO_CARD, x, y) && y >= FIRST_TODO_Y {
+            let row = ((y - FIRST_TODO_Y) / TODO_HEIGHT) as usize;
+            if row < VISIBLE_TODOS && row < self.todos.borrow().len() {
+                if right {
+                    return Some(TODO_REMOVE + row);
                 }
-                return None;
+                if x < TODO_CARD[0] + 52 {
+                    return Some(TODO_TOGGLE + row);
+                }
+            }
+            return None;
+        }
+        if inside(TITLE_FIELD, x, y) {
+            unsafe {
+                let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(self.title));
             }
         }
-        [
-            (TODAY_BUTTON, TODAY),
-            (REMOVE_BUTTON, REMOVE),
-            (ADD_BUTTON, ADD),
-            (CONNECT_BUTTON, CONNECT),
-            (REFRESH_BUTTON, REFRESH),
-            (DISCONNECT_BUTTON, DISCONNECT),
-            (SAVE_CITY, WEATHER),
-        ]
-        .into_iter()
-        .find_map(|(bounds, command)| inside(bounds, x, y).then_some(command))
+        None
     }
 
     fn shift_month(&self, step: i32) {
@@ -960,7 +995,7 @@ impl Calendar {
 
             paint.card([28, 17, 55, 44], 27, rgb(0, 78, 153), rgb(255, 255, 255));
             paint.calendar_glyph(41, 30);
-            paint.heading("GlassDrift Calendar", 66, 17, 14, rgb(31, 38, 50));
+            paint.heading("Calendar", 66, 17, 16, rgb(31, 38, 50));
             paint.button("", [976, 12, 1012, 48], false);
             paint.button("", [1020, 12, 1056, 48], false);
             paint.line([986, 30], [1002, 30], rgb(57, 68, 82), 1);
@@ -968,174 +1003,72 @@ impl Calendar {
             paint.line([1044, 25], [1032, 37], rgb(57, 68, 82), 1);
             let _ = SetViewportOrgEx(dc, 0, CHROME_HEIGHT * height / CALENDAR_HEIGHT, None);
 
-            paint.card(
-                [18, 18, 428, 475],
-                24,
-                rgb(255, 255, 255),
-                rgb(222, 232, 245),
-            );
-            paint.card(
-                [440, 18, 1060, 475],
-                24,
-                rgb(255, 255, 255),
-                rgb(222, 232, 245),
-            );
-            paint.card(
-                [18, 490, 1060, 615],
-                22,
-                rgb(255, 255, 255),
-                rgb(222, 232, 245),
-            );
-            paint.card(
-                [18, 628, 1060, 736],
-                22,
-                rgb(255, 255, 255),
-                rgb(222, 232, 245),
-            );
-
-            paint.text(
-                "Calendar",
-                [42, 35, 403, 60],
-                18,
-                600,
-                rgb(31, 44, 62),
-                false,
-            );
-            paint.card(MONTH_BAR, 32, rgb(246, 249, 253), rgb(231, 238, 248));
-            let (year, month) = self.month_view.get();
-            paint.centered(
-                &format!("{} {year}", month_name(month)),
-                [MONTH_PREV[2], MONTH_BAR[1], MONTH_NEXT[0], MONTH_BAR[3]],
-                15,
-                rgb(37, 51, 69),
-                true,
-            );
-            for (bounds, right) in [(MONTH_PREV, false), (MONTH_NEXT, true)] {
-                paint.button("", bounds, false);
-                paint.chevron(
-                    (bounds[0] + bounds[2]) / 2,
-                    (bounds[1] + bounds[3]) / 2,
-                    right,
-                    rgb(57, 68, 82),
-                );
-            }
-            paint.card(DAY_GRID, 22, rgb(250, 252, 255), rgb(239, 243, 250));
-            for (col, day) in ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
-                .into_iter()
-                .enumerate()
-            {
-                let x = DAY_LEFT + col as i32 * DAY_WIDTH;
-                paint.centered(
-                    day,
-                    [x, DAY_GRID[1] + 4, x + DAY_WIDTH, DAY_TOP],
-                    12,
-                    rgb(85, 101, 121),
-                    true,
-                );
-            }
-            self.paint_month(dc);
-            paint.text(
-                "Jump to today's date",
-                [136, TODAY_BUTTON[1], 390, TODAY_BUTTON[3]],
-                13,
-                400,
-                rgb(86, 102, 122),
-                false,
-            );
-
-            paint.text(
-                "Selected day",
-                [464, 35, 740, 60],
-                18,
-                600,
-                rgb(31, 44, 62),
-                false,
-            );
-            let display_date = format_date(self.date());
-            paint.card(
-                [769, 33, 1042, 61],
-                26,
-                rgb(246, 249, 253),
-                rgb(246, 249, 253),
-            );
-            paint.centered(
-                &display_date,
-                [775, 33, 1036, 61],
-                13,
-                rgb(65, 82, 105),
-                false,
-            );
-            paint.card(DAY_AGENDA, 22, rgb(247, 250, 255), rgb(233, 239, 248));
-            self.paint_entries(dc);
-            for (label, [left, top, right, _]) in [
-                ("Event title", TITLE_FIELD),
-                ("Time", TIME_FIELD),
-                ("Event type", KIND_FIELD),
-            ] {
-                paint.text(
-                    label,
-                    [left + 8, top - 18, right, top],
-                    11,
-                    550,
-                    rgb(65, 82, 105),
-                    false,
-                );
-            }
-            for (field, edit) in [(TITLE_FIELD, self.title), (TIME_FIELD, self.time)] {
-                self.paint_field(dc, field, edit);
-            }
-
-            paint.heading("Calendar feeds", 40, 500, 18, rgb(31, 44, 62));
-            paint.heading(
-                "Connect opens your provider's page and shows the steps for copying your calendar link.",
-                40,
-                525,
-                12,
-                rgb(121, 137, 157),
-            );
-            paint.text(
-                &self.account_status.borrow(),
-                [42, 587, 1036, 611],
-                12,
-                450,
-                rgb(104, 122, 145),
-                false,
-            );
-            paint.text(
-                "Weather",
-                [42, 653, 165, 691],
-                18,
-                600,
-                rgb(31, 44, 62),
-                false,
-            );
-            self.paint_field(dc, CITY_FIELD, self.city);
-            let status = read_text(self.notice, 400);
-            let city = self.city();
-            let status = if status.is_empty() && !city.is_empty() {
-                format!("{city} · Weather updates from Open-Meteo")
-            } else if status.is_empty() {
-                "Set a city to show local weather in the dock.".to_owned()
+            if self.setup.get() {
+                self.paint_setup(dc, &paint);
             } else {
-                status
-            };
-            paint.card(
-                [743, 653, 1036, 691],
-                19,
-                rgb(250, 252, 255),
-                rgb(239, 243, 250),
-            );
-            paint.dot(765, 672, rgb(210, 112, 33));
-            paint.text(
-                &status,
-                [777, 653, 1028, 691],
-                12,
-                450,
-                rgb(65, 73, 86),
-                false,
-            );
+                self.paint_month(&paint);
+                self.paint_entries(&paint);
+                self.paint_todos(&paint);
+                self.paint_field(dc, TITLE_FIELD, self.title);
+            }
             let _ = RestoreDC(dc, saved);
         }
+    }
+
+    fn paint_setup(&self, dc: HDC, paint: &CalendarPaint) {
+        let palette = crate::theme::Palette::new(paint.high);
+        paint.panel([18, 12, 1060, 162], 36);
+        paint.panel([18, 174, 1060, 262], 36);
+        paint.label(
+            "Calendar feeds",
+            [42, 22, 600, 52],
+            18,
+            600,
+            palette.ink,
+            DT_LEFT,
+        );
+        paint.label(
+            "Connect opens your provider's page and shows the steps for copying your calendar link.",
+            [42, 50, 1036, 78],
+            12,
+            400,
+            palette.muted,
+            DT_LEFT,
+        );
+        paint.label(
+            &self.account_status.borrow(),
+            [42, 132, 1036, 158],
+            12,
+            400,
+            palette.muted,
+            DT_LEFT,
+        );
+        paint.label(
+            "Weather",
+            [42, 196, 165, 234],
+            18,
+            600,
+            palette.ink,
+            DT_LEFT,
+        );
+        self.paint_field(dc, CITY_FIELD, self.city);
+        let status = read_text(self.notice, 400);
+        let city = self.city();
+        let status = if status.is_empty() && !city.is_empty() {
+            format!("{city} · Weather updates from Open-Meteo")
+        } else if status.is_empty() {
+            "Set a city to show local weather in the dock.".to_owned()
+        } else {
+            status
+        };
+        paint.label(
+            &status,
+            [570, 196, 1036, 234],
+            12,
+            400,
+            palette.muted,
+            DT_LEFT,
+        );
     }
 
     fn paint_field(&self, dc: HDC, [left, top, right, bottom]: Bounds, edit: HWND) {
@@ -1153,49 +1086,74 @@ impl Calendar {
         );
     }
 
-    fn paint_month(&self, dc: HDC) {
-        let paint = CalendarPaint {
-            dc,
-            high: self.high_contrast.get(),
-        };
+    fn paint_month(&self, paint: &CalendarPaint) {
+        let palette = crate::theme::Palette::new(paint.high);
         let (year, month) = self.month_view.get();
-        let first = weekday(year, month, 1) as i32;
-        let selected = self.selected_date.get();
-        for index in 0..42 {
-            let raw_day = index - first + 1;
-            let (cell_year, cell_month, day) = normalize_date(year, month as i32, raw_day);
-            let date = cell_year as u32 * 10000 + cell_month * 100 + day;
-            let col = index % 7;
-            let row = index / 7;
-            let x = DAY_LEFT + col * DAY_WIDTH;
-            let y = DAY_TOP + row * DAY_HEIGHT;
-            let is_selected = date == selected;
-            if is_selected {
-                paint.card(
-                    [x + 9, y + 2, x + 41, y + 34],
-                    32,
-                    rgb(0, 78, 153),
-                    rgb(0, 78, 153),
-                );
-            }
-            let muted = cell_month != month;
-            let ink = if is_selected {
-                rgb(255, 255, 255)
-            } else if muted {
-                rgb(116, 133, 155)
-            } else {
-                rgb(47, 61, 80)
-            };
-            paint.centered(
-                &day.to_string(),
-                [x, y, x + DAY_WIDTH, y + DAY_HEIGHT],
-                14,
-                ink,
-                is_selected,
+        paint.panel(MONTH_CARD, 40);
+        paint.label(
+            &format!("{} {year}", month_name(month)),
+            [44, 28, 400, 64],
+            22,
+            600,
+            palette.ink,
+            DT_LEFT,
+        );
+        for (bounds, right) in [(MONTH_PREV, false), (MONTH_NEXT, true)] {
+            let color = palette.ink.0;
+            paint.chevron(
+                (bounds[0] + bounds[2]) / 2,
+                (bounds[1] + bounds[3]) / 2,
+                right,
+                color,
             );
-            let has_event = self.has_event(date);
-            if has_event && !is_selected {
-                paint.dot(x + DAY_WIDTH / 2, y + 32, rgb(36, 139, 236));
+        }
+        for (column, name) in ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+            .into_iter()
+            .enumerate()
+        {
+            let x = DAY_LEFT + column as i32 * DAY_WIDTH;
+            paint.label(
+                name,
+                [x, NAMES_TOP, x + DAY_WIDTH, DAY_TOP],
+                13,
+                400,
+                palette.muted,
+                DT_CENTER,
+            );
+        }
+        let first = first_column(year, month);
+        let selected = self.selected_date.get();
+        let today = today();
+        for index in 0..42 {
+            let (cell_year, cell_month, day) =
+                normalize_date(year, month as i32, index - first + 1);
+            let date = cell_year as u32 * 10000 + cell_month * 100 + day;
+            let x = DAY_LEFT + index % 7 * DAY_WIDTH;
+            let y = DAY_TOP + index / 7 * DAY_HEIGHT;
+            let tile = [x + 8, y + 4, x + DAY_WIDTH - 8, y + DAY_HEIGHT - 4];
+            if date == today {
+                paint.tile(tile, 24, palette.selected);
+            } else if date == selected {
+                paint.tile(tile, 24, palette.control);
+            }
+            let ink = if date == today {
+                COLORREF(rgb(255, 255, 255))
+            } else if cell_month != month {
+                palette.muted
+            } else {
+                palette.ink
+            };
+            paint.label(
+                &day.to_string(),
+                [x, y + 6, x + DAY_WIDTH, y + DAY_HEIGHT - 16],
+                15,
+                600,
+                ink,
+                DT_CENTER,
+            );
+            if self.has_event(date) {
+                let mark = if date == today { ink } else { palette.accent };
+                paint.dot(x + DAY_WIDTH / 2, y + DAY_HEIGHT - 14, mark.0);
             }
         }
     }
@@ -1204,59 +1162,145 @@ impl Calendar {
         self.event_dates.borrow().contains(&date)
     }
 
-    fn paint_entries(&self, dc: HDC) {
-        let paint = CalendarPaint {
-            dc,
-            high: self.high_contrast.get(),
-        };
+    fn paint_entries(&self, paint: &CalendarPaint) {
+        let palette = crate::theme::Palette::new(paint.high);
         let entries = self.day_entries.borrow();
+        let date = self.date();
+        let (year, month, day) = (date / 10000, date / 100 % 100, date % 100);
+        let name = DAY_NAMES[weekday(year as i32, month, day) as usize];
+        paint.label(
+            &format!("{name} {day}"),
+            [584, 18, 870, 54],
+            22,
+            600,
+            palette.ink,
+            DT_LEFT,
+        );
+        let when = if date == today() {
+            "Today".to_owned()
+        } else if date == next_day(today()) {
+            "Tomorrow".to_owned()
+        } else {
+            format!("{} {year}", month_name(month))
+        };
+        let count = match entries.len() {
+            0 => "nothing planned".to_owned(),
+            1 => "1 thing".to_owned(),
+            many => format!("{many} things"),
+        };
+        paint.label(
+            &format!("{when} · {count}"),
+            [584, 56, 1040, 80],
+            13,
+            400,
+            palette.muted,
+            DT_LEFT,
+        );
+        paint.panel(DAY_AGENDA, 36);
         if entries.is_empty() {
-            paint.centered(
-                "No events scheduled",
-                [480, 165, 1020, 226],
-                17,
-                rgb(122, 137, 157),
-                true,
+            paint.label(
+                "Nothing planned",
+                [DAY_AGENDA[0], 190, DAY_AGENDA[2], 230],
+                15,
+                400,
+                palette.muted,
+                DT_CENTER,
             );
             return;
         }
         let first = self.first_row.get();
+        let local = self.visible_local.borrow();
         for (row, entry) in entries.iter().skip(first).take(VISIBLE_EVENTS).enumerate() {
             let top = FIRST_EVENT_Y + row as i32 * EVENT_HEIGHT;
-            if self.selected_row.get() == Some(first + row) {
-                paint.card(
-                    [470, top, 1030, top + 42],
-                    12,
-                    rgb(230, 242, 255),
-                    rgb(230, 242, 255),
-                );
-            }
-            let color = kind_color(&entry.kind);
-            paint.dot(492, top + 20, color);
-            paint.text(
-                &entry.time,
-                [507, top + 4, 579, top + 34],
-                13,
-                400,
-                rgb(76, 94, 118),
-                false,
-            );
-            paint.text(
+            paint.dot(600, top + 21, kind_color(&entry.kind));
+            paint.label(
                 &entry.title,
-                [586, top + 4, 1028, top + 25],
+                [618, top, 930, top + 42],
                 15,
                 600,
-                rgb(31, 44, 62),
-                false,
+                palette.ink,
+                DT_LEFT,
             );
-            paint.text(
-                &entry.kind,
-                [586, top + 25, 1028, top + 42],
-                12,
+            paint.label(
+                &entry.time,
+                [934, top, 1016, top + 42],
+                13,
                 400,
-                rgb(90, 106, 126),
-                false,
+                palette.muted,
+                DT_RIGHT,
             );
+            if local.get(first + row).copied().flatten().is_some() {
+                paint.cross(1040, top + 21, palette.muted.0);
+            }
+        }
+    }
+
+    fn paint_todos(&self, paint: &CalendarPaint) {
+        let palette = crate::theme::Palette::new(paint.high);
+        let todos = self.todos.borrow();
+        paint.panel(TODO_CARD, 36);
+        paint.label(
+            "To do",
+            [598, 358, 700, 390],
+            13,
+            600,
+            palette.muted,
+            DT_LEFT,
+        );
+        let left = todos.iter().filter(|todo| !todo.1).count();
+        paint.label(
+            &format!("{left} left"),
+            [880, 358, 996, 390],
+            13,
+            400,
+            palette.muted,
+            DT_RIGHT,
+        );
+        if todos.is_empty() {
+            paint.label(
+                "Nothing to do. Press + to add one.",
+                [TODO_CARD[0], 440, TODO_CARD[2], 480],
+                14,
+                400,
+                palette.muted,
+                DT_CENTER,
+            );
+        }
+        for (row, (text, done)) in todos.iter().take(VISIBLE_TODOS).enumerate() {
+            let top = FIRST_TODO_Y + row as i32 * TODO_HEIGHT;
+            let ring = [592, top + 11, 612, top + 31];
+            let fill = if *done {
+                palette.selected
+            } else {
+                palette.card
+            };
+            crate::theme::round(
+                paint.dc,
+                RECT {
+                    left: ring[0],
+                    top: ring[1],
+                    right: ring[2],
+                    bottom: ring[3],
+                },
+                20,
+                fill,
+                if *done { fill } else { palette.ink },
+                2,
+            );
+            if *done {
+                let white = rgb(255, 255, 255);
+                paint.stroke([597, top + 21], [601, top + 25], white, 2);
+                paint.stroke([601, top + 25], [608, top + 17], white, 2);
+            }
+            paint.label(
+                text,
+                [626, top, 1016, top + 42],
+                15,
+                600,
+                if *done { palette.muted } else { palette.ink },
+                DT_LEFT,
+            );
+            paint.cross(1040, top + 21, palette.muted.0);
         }
     }
 
@@ -1280,34 +1324,23 @@ impl Calendar {
         }
     }
 
+    /// What the quick add line says, such as "Dentist tomorrow 15:00". Without
+    /// a day it goes on the chosen one.
     pub fn local_entry(&self) -> Option<Entry> {
-        let title = read_text(self.title, 160);
-        let time = read_text(self.time, 16);
-        let kind = KINDS[self.selected_kind.get()];
+        let line = read_text(self.title, 160);
+        let (title, date, time) = quick_entry(&line, today(), self.date());
         if title.is_empty() {
             return None;
         }
-        let time = if time.is_empty() {
-            "All day".to_owned()
-        } else if let Some((hour, minute)) = time.split_once(':')
-            && let (Ok(hour), Ok(minute)) = (hour.parse::<u8>(), minute.parse::<u8>())
-            && hour < 24
-            && minute < 60
-        {
-            format!("{hour:02}:{minute:02}")
-        } else {
-            self.notice(
-                "Use a 24-hour time such as 09:30, or leave it blank for an all-day entry.",
-            );
-            return None;
-        };
         set_text(self.title, "");
-        set_text(self.time, "");
+        self.selected_date.set(date);
+        self.month_view
+            .set(((date / 10000) as i32, date / 100 % 100));
         Some(Entry {
-            date: self.date(),
+            date,
             time,
             title,
-            kind: kind.into(),
+            kind: KINDS[self.selected_kind.get()].into(),
         })
     }
 
@@ -1424,13 +1457,13 @@ impl Calendar {
             let provider = id
                 .checked_sub(FIRST_PROVIDER)
                 .filter(|&index| index < PROVIDERS.len());
-            let option = ACTIONS.iter().find(|(_, action, _, _)| *action == id);
+            let option = ACTIONS.iter().find(|(_, action, ..)| *action == id);
             let (label, active) = if let Some(index) = provider {
                 (
                     PROVIDERS[index].to_owned(),
                     index == self.selected_provider.get(),
                 )
-            } else if let Some(&(_, _, name, primary)) = option {
+            } else if let Some(&(_, _, name, primary, _)) = option {
                 let label = if id == CONNECT {
                     format!("Connect {} feed", PROVIDERS[self.source()])
                 } else {
@@ -1518,7 +1551,8 @@ impl Calendar {
             .and_then(|row| self.visible_local.borrow().get(row).copied().flatten())
     }
 
-    pub fn redraw(&self, local: &[Entry], remote: &[Vec<Entry>]) {
+    pub fn redraw(&self, local: &[Entry], remote: &[Vec<Entry>], todos: Vec<(String, bool)>) {
+        self.todos.replace(todos);
         let all_dates: HashSet<u32> = local
             .iter()
             .chain(remote.iter().flatten())
@@ -1755,6 +1789,88 @@ impl CalendarPaint {
         );
     }
 
+    /// A card of the month view, in the theme's own colours.
+    fn panel(&self, bounds: Bounds, radius: i32) {
+        let palette = crate::theme::Palette::new(self.high);
+        self.tile_edged(bounds, radius, palette.card, palette.edge);
+    }
+
+    fn tile(&self, bounds: Bounds, radius: i32, fill: COLORREF) {
+        self.tile_edged(bounds, radius, fill, fill);
+    }
+
+    fn tile_edged(
+        &self,
+        [left, top, right, bottom]: Bounds,
+        radius: i32,
+        fill: COLORREF,
+        edge: COLORREF,
+    ) {
+        crate::theme::round(
+            self.dc,
+            RECT {
+                left,
+                top,
+                right,
+                bottom,
+            },
+            radius,
+            fill,
+            edge,
+            1,
+        );
+    }
+
+    fn label(
+        &self,
+        value: &str,
+        [left, top, right, bottom]: Bounds,
+        size: i32,
+        weight: i32,
+        color: COLORREF,
+        align: DRAW_TEXT_FORMAT,
+    ) {
+        let mut content = wide(value);
+        let length = content.len().saturating_sub(1);
+        let mut bounds = RECT {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        unsafe {
+            let font = crate::theme::font(-size, weight);
+            let old = SelectObject(self.dc, font.into());
+            SetBkMode(self.dc, TRANSPARENT);
+            SetTextColor(self.dc, color);
+            DrawTextW(
+                self.dc,
+                &mut content[..length],
+                &mut bounds,
+                align | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+            SelectObject(self.dc, old);
+            let _ = DeleteObject(font.into());
+        }
+    }
+
+    /// A line in exactly this colour.
+    fn stroke(&self, from: [i32; 2], to: [i32; 2], color: u32, width: i32) {
+        unsafe {
+            let pen = CreatePen(PS_SOLID, width, COLORREF(color));
+            let old = SelectObject(self.dc, pen.into());
+            let _ = MoveToEx(self.dc, from[0], from[1], None);
+            let _ = LineTo(self.dc, to[0], to[1]);
+            SelectObject(self.dc, old);
+            let _ = DeleteObject(pen.into());
+        }
+    }
+
+    fn cross(&self, x: i32, y: i32, color: u32) {
+        self.stroke([x - 5, y - 5], [x + 6, y + 6], color, 2);
+        self.stroke([x + 5, y - 5], [x - 6, y + 6], color, 2);
+    }
+
     fn dot(&self, x: i32, y: i32, color: u32) {
         unsafe {
             let brush =
@@ -1765,6 +1881,71 @@ impl CalendarPaint {
             let _ = DeleteObject(brush.into());
         }
     }
+}
+
+const DAY_NAMES: [&str; 7] = [
+    "Sunday",
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+];
+
+fn today() -> u32 {
+    let now = unsafe { GetLocalTime() };
+    u32::from(now.wYear) * 10000 + u32::from(now.wMonth) * 100 + u32::from(now.wDay)
+}
+
+/// The date `days` after this one.
+fn later(date: u32, days: i32) -> u32 {
+    let (year, month, day) = normalize_date(
+        (date / 10000) as i32,
+        (date / 100 % 100) as i32,
+        (date % 100) as i32 + days,
+    );
+    year as u32 * 10000 + month * 100 + day
+}
+
+fn next_day(date: u32) -> u32 {
+    later(date, 1)
+}
+
+/// Which of the seven columns, Monday first, holds the first of the month.
+fn first_column(year: i32, month: u32) -> i32 {
+    (weekday(year, month, 1) as i32 + 6) % 7
+}
+
+/// Takes the day and the time out of a line such as "Dentist tomorrow 15:00",
+/// leaving the title. A weekday means the next one, today included.
+fn quick_entry(line: &str, today: u32, chosen: u32) -> (String, u32, String) {
+    let mut date = chosen;
+    let mut time = "All day".to_owned();
+    let mut title = Vec::new();
+    for word in line.split_whitespace() {
+        let lower = word.to_ascii_lowercase();
+        let clock = word.split_once(':').and_then(|(hour, minute)| {
+            let (h, m) = (hour.parse::<u8>().ok()?, minute.parse::<u8>().ok()?);
+            (h < 24 && m < 60 && minute.len() == 2).then(|| format!("{h:02}:{m:02}"))
+        });
+        if let Some(clock) = clock {
+            time = clock;
+        } else if lower == "today" {
+            date = today;
+        } else if lower == "tomorrow" {
+            date = next_day(today);
+        } else if let Some(wanted) = DAY_NAMES
+            .iter()
+            .position(|name| name.eq_ignore_ascii_case(word))
+        {
+            let now = weekday((today / 10000) as i32, today / 100 % 100, today % 100);
+            date = later(today, (wanted as i32 - now as i32).rem_euclid(7));
+        } else {
+            title.push(word);
+        }
+    }
+    (title.join(" "), date, time)
 }
 
 fn days_in_month(year: i32, month: u32) -> i32 {
@@ -1835,28 +2016,6 @@ fn month_name(month: u32) -> &'static str {
     .unwrap_or("Month")
 }
 
-fn format_date(date: u32) -> String {
-    let year = (date / 10000) as i32;
-    let month = date / 100 % 100;
-    let day = date % 100;
-    let weekdays = [
-        "Sunday",
-        "Monday",
-        "Tuesday",
-        "Wednesday",
-        "Thursday",
-        "Friday",
-        "Saturday",
-    ];
-    format!(
-        "{}, {} {}, {}",
-        weekdays[weekday(year, month, day) as usize],
-        month_name(month),
-        day,
-        year
-    )
-}
-
 fn read_text(hwnd: HWND, limit: usize) -> String {
     let mut value = vec![0; limit + 1];
     let len = unsafe { GetWindowTextW(hwnd, &mut value) }.max(0) as usize;
@@ -1865,6 +2024,22 @@ fn read_text(hwnd: HWND, limit: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn the_quick_line_gives_a_title_a_day_and_a_time() {
+        let read = |line| quick_entry(line, 20261228, 20261205);
+        assert_eq!(
+            read("Dentist tomorrow 15:00"),
+            ("Dentist".into(), 20261229, "15:00".into())
+        );
+        assert_eq!(read("Swim"), ("Swim".into(), 20261205, "All day".into()));
+        assert_eq!(
+            read("Call the bank friday 9:05"),
+            ("Call the bank".into(), 20270101, "09:05".into())
+        );
+        assert_eq!(read("Room 3:7").0, "Room 3:7");
+        assert_eq!(first_column(2026, 12), 1);
+    }
+
     #[test]
     fn reads_folded_all_day_and_timed_entries() {
         let rows = parse_calendar(
@@ -2126,11 +2301,6 @@ mod tests {
         assert_eq!(normalize_date(2026, 3, 0), (2026, 2, 28));
 
         assert_eq!(weekday(2026, 12, 18), 5);
-        assert_eq!(format_date(20261218), "Friday, December 18, 2026");
-        assert_eq!(format_date(20240229), "Thursday, February 29, 2024");
-        // Malformed saved dates with out-of-range months must not panic.
-        assert!(format_date(20260015).contains("January"));
-        assert!(format_date(20261315).contains("Month"));
     }
 
     #[test]
@@ -2235,5 +2405,82 @@ mod tests {
             .collect();
         // Recurrence window for 2026-12-18 is [2025-12-17, 2028-12-18).
         assert_eq!(annual, [20260615, 20270615, 20280615]);
+    }
+
+    #[test]
+    #[ignore = "renders the README calendar from synthetic data; run with --test-threads=1"]
+    fn render_readme_calendar() {
+        crate::theme::register_fonts();
+        let folder = std::path::PathBuf::from(std::env::var_os("GLASSDRIFT_PREVIEWS").unwrap());
+        crate::theme::set_accent("#f472b6");
+        crate::theme::configure(
+            crate::settings::Appearance::Dark,
+            crate::settings::GlassFinish::Frosted,
+        );
+        unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
+        let instance = unsafe {
+            windows::Win32::System::LibraryLoader::GetModuleHandleW(None)
+                .unwrap()
+                .into()
+        };
+        let calendar = Calendar::new(instance, Some(proc)).unwrap();
+        calendar.selected_date.set(20261229);
+        calendar.month_view.set((2026, 12));
+        let entry = |date, time: &str, title: &str, kind: &str| Entry {
+            date,
+            time: time.into(),
+            title: title.into(),
+            kind: kind.into(),
+        };
+        calendar.redraw(
+            &[
+                entry(20261229, "08:00", "Swim", "Event"),
+                entry(20261229, "12:15", "glassdrift sync", "Event"),
+                entry(20261229, "21:00", "Domain renewal", "Renewal"),
+                entry(20261209, "09:00", "Review", "Event"),
+                entry(20261216, "09:00", "Payout", "Payout"),
+                entry(20261231, "All day", "Release", "Due date"),
+            ],
+            &[],
+            vec![
+                ("Order coffee".into(), false),
+                ("Fix the bike".into(), false),
+                ("Ship the glass".into(), true),
+            ],
+        );
+        let mut buffer = crate::dock::Dib::new(CALENDAR_WIDTH, CALENDAR_HEIGHT).unwrap();
+        calendar.paint_contents(buffer.dc);
+        let paint = CalendarPaint {
+            dc: buffer.dc,
+            high: false,
+        };
+        let down = |[left, top, right, bottom]: Bounds| {
+            [left, top + CHROME_HEIGHT, right, bottom + CHROME_HEIGHT]
+        };
+        for (bounds, _, label, primary, setup) in ACTIONS {
+            if !setup {
+                paint.button(label, down(bounds), primary);
+            }
+        }
+        paint.button("Event", down(KIND_FIELD), false);
+        paint.label(
+            "Dentist tomorrow 15:00",
+            down([48, TITLE_FIELD[1], TITLE_FIELD[2], TITLE_FIELD[3]]),
+            14,
+            400,
+            crate::theme::Palette::new(false).muted,
+            DT_LEFT,
+        );
+        let size = [CALENDAR_WIDTH, CALENDAR_HEIGHT];
+        crate::glass::stage::save(
+            &folder.join("readme-calendar.png"),
+            buffer.pixels(),
+            size,
+            [40, 30],
+            [size[0] + 80, size[1] + 60],
+            24.0,
+        );
     }
 }

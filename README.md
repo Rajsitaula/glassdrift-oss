@@ -68,11 +68,15 @@ The accent colour follows your wallpaper, follows Windows, or is one you pick, a
 
 <p align="center"><img src="docs/previews/widgets/clocks.png" width="820" alt="Clocks widgets with sample readings"></p>
 
-Clicking a clock or date opens the calendar, where you can add your own events. World Clocks shows Kathmandu, London and Tokyo. World Time shows UTC.
+Clicking a clock or date opens the calendar, where you can see the month, the chosen day and your to-dos, and add an event by typing it, such as `Dentist tomorrow 15:00`. Feeds and the weather city are behind **Setup**.
+
+<p align="center"><img src="docs/previews/calendar.png" width="720" alt="The calendar: a month starting on Monday with marked days, the events of the chosen day and a to-do list, with sample entries"></p>
+
+World Clocks shows Kathmandu, London and Tokyo. World Time shows UTC.
 
 #### Your calendar
 
-Pick Google, Outlook, iCloud or Other and press **Connect**. Your provider's page opens with numbered steps on top for copying the calendar link:
+In the calendar, press **Setup**, pick Google, Outlook, iCloud or Other and press **Connect**. Your provider's page opens with numbered steps on top for copying the calendar link:
 
 <p align="center"><img src="docs/previews/calendar-connect.png" width="420" alt="The numbered steps for connecting a Google calendar"></p>
 
@@ -80,7 +84,7 @@ Pick Google, Outlook, iCloud or Other and press **Connect**. Your provider's pag
 
 <p align="center"><img src="docs/previews/widgets/weather.png" width="820" alt="Weather widgets with sample readings"></p>
 
-Save a city in the calendar window to get real forecasts from [Open-Meteo](https://open-meteo.com/). Until then, clicking a weather widget opens that setting.
+Save a city under **Setup** in the calendar window to get real forecasts from [Open-Meteo](https://open-meteo.com/). Until then, clicking a weather widget opens that setting.
 
 ### Stocks
 
@@ -110,7 +114,11 @@ Many PCs do not report a CPU temperature to apps, and desktops have no battery. 
 
 <p align="center"><img src="docs/previews/widgets/media-audio.png" width="820" alt="Media and audio widgets with sample readings"></p>
 
-Now Playing follows whatever Windows says is playing: click to play or pause, and use the skip button on Now Playing Bar. Audio Output opens the sound page. On Microphone, the left button mutes your microphone and the right one mutes your speakers.
+Now Playing follows whatever Windows says is playing: click to play or pause, and use the skip button on Now Playing Bar. Its panel shows the cover, a line you can seek on, the volume, shuffle, repeat and the visualizer's settings, where the player supports them.
+
+<p align="center"><img src="docs/previews/now-playing.png" width="380" alt="The player: a drawn sunset cover melting into its own colour, with the title, seek line, play buttons and volume"></p>
+
+Audio Output opens the sound page. On Microphone, the left button mutes your microphone and the right one mutes your speakers.
 
 ### Productivity
 
@@ -185,7 +193,7 @@ Clipboard history is optional, stays in memory, is never written to disk, and le
 ### More
 
 - **System monitor:** click it for CPU, GPU, memory, disk and network details.
-- **Now Playing:** its panel has the playback buttons and the visualizer's style, color and size.
+- **Now Playing:** its panel is a player, with the visualizer's style, color and size one button away.
 - **Wallpaper:** choose your own picture to fill or fit the screen, or search Pixabay from the Wallpaper Gallery widget.
 - **Menus:** right-click anything on the dock for what it can do.
 - **Start with Windows:** tick the option in the installer.

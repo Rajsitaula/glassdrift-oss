@@ -276,6 +276,8 @@ struct DockWindow {
     visual: RefCell<Visual>,
     renderer: RefCell<Renderer>,
     sampler: RefCell<glass::Sampler>,
+    /// A window is behind the dock, which then draws solid.
+    covered: Cell<bool>,
     tooltips: RefCell<Option<Tooltips>>,
     drop_target: RefCell<Option<DockDropRegistration>>,
     last_frame_hash: Cell<u64>,
@@ -313,6 +315,7 @@ impl DockWindow {
             visual: RefCell::new(Visual::default()),
             renderer: RefCell::new(Renderer::new()),
             sampler: RefCell::new(glass::Sampler::new()),
+            covered: Cell::new(false),
             tooltips: RefCell::new(tooltips),
             drop_target: RefCell::new(drop_target),
             last_frame_hash: Cell::new(0),
@@ -1662,8 +1665,13 @@ impl Ui {
     fn capture_dock_backdrop(&self, dock: &DockWindow, active: bool) -> (bool, bool) {
         let layout = dock.layout.get();
         let dock_visible = unsafe { IsWindowVisible(dock.hwnd).as_bool() };
-        let window_backed =
-            active && dock_visible && (dock.fullscreen.get() || self.window_near_layout(layout));
+        let window_backed = active
+            && dock_visible
+            && (dock.fullscreen.get() || self.window_near_layout(layout, 56.0));
+        // Asked apart from sampling: a window shows through an unsampled dock too.
+        let covered =
+            dock_visible && (dock.fullscreen.get() || self.window_near_layout(layout, 0.0));
+        let recovered = dock.covered.replace(covered) != covered;
         let mut sampler = dock.sampler.borrow_mut();
         let changed = if !active || !dock_visible || window_backed {
             // Keep the actual background under the dock visible through its tint.
@@ -1685,7 +1693,7 @@ impl Ui {
                 layout.scale,
             )
         };
-        (changed, window_backed)
+        (changed || recovered, window_backed)
     }
 
     fn capture_backdrops(&self, repaint: bool) {
@@ -1725,8 +1733,9 @@ impl Ui {
         }
     }
 
-    fn window_near_layout(&self, layout: Layout) -> bool {
-        let sample_top = layout.origin.y - (56.0 * layout.scale).round() as i32;
+    /// Whether a window reaches the dock, or comes within `above` of its top.
+    fn window_near_layout(&self, layout: Layout, above: f32) -> bool {
+        let sample_top = layout.origin.y - (above * layout.scale).round() as i32;
         let overlaps = |hwnd: HWND| unsafe {
             let mut rect = RECT::default();
             if hwnd.is_invalid() || !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
@@ -1883,6 +1892,7 @@ impl Ui {
                 tint.hash(&mut hasher);
                 icon_size.hash(&mut hasher);
                 dock_panel_open.hash(&mut hasher);
+                dock.covered.get().hash(&mut hasher);
                 editing.hash(&mut hasher);
                 reading.battery.level.hash(&mut hasher);
                 reading.battery.charging.hash(&mut hasher);
@@ -1914,6 +1924,7 @@ impl Ui {
                 Frame {
                     layout,
                     backdrop: sampler.frame(),
+                    covered: dock.covered.get(),
                     visual: &visual,
                     items: &items,
                     material: glass::Material {
@@ -4955,6 +4966,19 @@ impl Ui {
             MediaAction::Previous => crate::media::send(crate::media::Command::Previous),
             MediaAction::Next => crate::media::send(crate::media::Command::Next),
             MediaAction::More => self.media_panel.toggle_options(),
+            MediaAction::Seek(seconds) => {
+                crate::media::send(crate::media::Command::Seek(seconds as f32));
+            }
+            MediaAction::Volume(percent) => {
+                crate::media::send(crate::media::Command::Volume(percent as f32 / 100.0));
+            }
+            MediaAction::Shuffle(on) => crate::media::send(crate::media::Command::Shuffle(on)),
+            MediaAction::Repeat(mode) => crate::media::send(crate::media::Command::Repeat(mode)),
+            MediaAction::Output => {
+                self.media_panel.hide();
+                self.sync_media_active();
+                self.open_app(apps::action("Sound settings", "ms-settings:sound"));
+            }
             MediaAction::Remove => {
                 self.media_panel.hide();
                 self.toggle_widget(Widget::NowPlaying);
@@ -5578,7 +5602,16 @@ impl Ui {
             } else {
                 "Showing local events and events from connected feeds."
             });
-        self.calendar.redraw(&settings.calendar_events, &remote[..]);
+        self.calendar.redraw(
+            &settings.calendar_events,
+            &remote[..],
+            settings
+                .todos
+                .items
+                .iter()
+                .map(|todo| (todo.text.clone(), todo.done))
+                .collect(),
+        );
     }
 
     fn refresh_calendar(&self) {
@@ -5613,7 +5646,37 @@ impl Ui {
             self.redraw_calendar();
             return;
         }
+        let todo = |first: usize| id.checked_sub(first).filter(|&index| index < 100);
+        if let Some(index) = todo(agenda::TODO_TOGGLE) {
+            self.settings.borrow_mut().todos.toggle(index);
+            self.save();
+            self.redraw_calendar();
+            return;
+        }
+        if let Some(index) = todo(agenda::TODO_REMOVE) {
+            self.settings.borrow_mut().todos.remove(index);
+            self.save();
+            self.redraw_calendar();
+            return;
+        }
         match id {
+            agenda::SETTINGS => self.calendar.set_setup(true),
+            agenda::DONE => self.calendar.set_setup(false),
+            agenda::ESCAPE => {
+                self.calendar.hide();
+                return;
+            }
+            agenda::TODO_ADD => {
+                let was_menu_open = self.panel.menu_open.replace(true);
+                let text =
+                    studio::prompt_on_top(self.calendar.hwnd, "New to-do", "What is to be done?");
+                self.panel.menu_open.set(was_menu_open);
+                if let Some(text) = text
+                    && self.settings.borrow_mut().todos.add(&text)
+                {
+                    self.save();
+                }
+            }
             agenda::ENTRY_KIND => {
                 self.calendar
                     .choose_kind(|point, entries| self.popup(self.calendar.hwnd, point, entries));
@@ -5631,7 +5694,7 @@ impl Ui {
                 return;
             }
             agenda::TODAY => self.calendar.today(),
-            agenda::ADD => {
+            agenda::ADD | agenda::ENTER => {
                 if let Some(item) = self.calendar.local_entry() {
                     self.settings.borrow_mut().calendar_events.push(item);
                     self.save();
@@ -6709,6 +6772,7 @@ unsafe extern "system" fn dock_proc(
                 app.schedule_widgets();
                 if app.media_panel.visible() {
                     app.media_panel.update(app.media_selection());
+                    app.media_panel.refresh();
                 }
                 app.draw_or_report();
             }
@@ -6892,8 +6956,17 @@ unsafe extern "system" fn media_panel_proc(
                 panel.hover(Some(point(lp)));
             }
             WM_MOUSELEAVE => panel.hover(None),
-            WM_LBUTTONDOWN => panel.press(point(lp)),
+            WM_TIMER if wp.0 == crate::media_panel::PROGRESS_TIMER => panel.tick(),
+            WM_LBUTTONDOWN => {
+                unsafe {
+                    SetCapture(hwnd);
+                }
+                panel.press(point(lp));
+            }
             WM_LBUTTONUP => {
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
                 if let Some(action) = panel.release(point(lp)) {
                     app.media_action(action);
                 }

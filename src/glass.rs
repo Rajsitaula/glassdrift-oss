@@ -369,7 +369,12 @@ impl Sampler {
     fn frosted_view(&mut self, scale: f32) -> Option<SnapshotView<'_>> {
         let frame = self.snapshot.as_ref()?;
         let (width, height) = (frame.width as usize, frame.height as usize);
-        let radius = (11.0 * scale).round().max(1.0) as usize;
+        let deep = if GLASS_FINISH.load(Ordering::Relaxed) == 1 {
+            11.0
+        } else {
+            6.0
+        };
+        let radius = (deep * scale).round().max(1.0) as usize;
         blur_into(
             &frame.blurred,
             &mut self.scratch,
@@ -1046,34 +1051,30 @@ impl Material {
         }
         if let Some(frame) = frame {
             let frosted = GLASS_FINISH.load(Ordering::Relaxed) == 1;
+            let lens = Lens::of(bounds);
+            let inset = -d;
             let rim = if frosted {
                 0.0
             } else {
-                (1.0 - ((d + 2.8).abs() / 3.8)).clamp(0.0, 1.0)
+                (1.0 - inset / lens.band).clamp(0.0, 1.0)
             };
-            let softened = frame.color(x * self.scale, y * self.scale, false);
             let source = if rim > 0.0 {
-                // Pull the sharp sample inward along the edge normal only in the rim.
-                let shift = 8.0 * rim * rim;
                 let nx =
                     distance([x + 0.5, y], bounds, radius) - distance([x - 0.5, y], bounds, radius);
                 let ny =
                     distance([x, y + 0.5], bounds, radius) - distance([x, y - 0.5], bounds, radius);
-                let refracted = frame.color(
-                    (x - nx * shift) * self.scale,
-                    (y - ny * shift) * self.scale,
-                    true,
-                );
-                mix(softened, refracted, rim * 0.90)
+                lens.see(inset, [x, y], [nx, ny], |sx, sy| {
+                    frame.color(sx * self.scale, sy * self.scale, false)
+                })
             } else {
-                softened
+                frame.color(x * self.scale, y * self.scale, false)
             };
             let cover = if frosted {
                 0.55 + 0.40 * opacity
             } else {
                 0.24 + 0.50 * opacity
             };
-            let center = mix(source, ink, cover * (1.0 - rim * 0.78));
+            let center = mix(source, ink, cover * (1.0 - rim * rim * 0.78));
             let highlight = line * (0.30 - depth * 0.18);
             (mix(center, [235, 247, 255], highlight), 255, d)
         } else {
@@ -1109,15 +1110,84 @@ pub fn distance([x, y]: [f32; 2], [l, t, r, b]: [f32; 4], radius: f32) -> f32 {
     }
 }
 
-/// How far in from the edge the glass bends and splits colour.
+/// The widest the lens at the edge of a panel gets.
 const BEVEL: f32 = 30.0;
 
-/// Liquid glass for panels: the desktop shows through gently magnified and still
-/// recognisable, under a veil of the theme's colour that thickens only where the
-/// backdrop would fight the text. It bends and splits colour at the rim and
-/// catches a sheen from the upper left.
+// The liquid optics follow lumbak by Joansitoh and contributors (MIT). See
+// THIRD_PARTY_NOTICES.md.
+
+/// Of the way in at the rim, how much less far red is bent, and how much further blue.
+const PARTS: f32 = 0.18;
+/// How much of the lens, from the rim, parts the colours and glows.
+const PARTED: f32 = 6.0 / 14.0;
+
+/// The shape of the lens on a pane of some size: how thick its edge is.
+#[derive(Clone, Copy)]
+struct Lens {
+    /// 0 for a pill, 1 for a large panel.
+    big: f32,
+    band: f32,
+    bend: f32,
+}
+
+impl Lens {
+    fn of([left, top, right, bottom]: [f32; 4]) -> Self {
+        let least = (right - left).min(bottom - top);
+        let part = ((least - 48.0) / 192.0).clamp(0.0, 1.0);
+        let big = part * part * (3.0 - 2.0 * part);
+        Self {
+            big,
+            band: (0.4 * least).min(16.0 + 10.0 * big),
+            bend: (0.55 * least).min(22.0 + 22.0 * big),
+        }
+    }
+
+    /// How far inward the pane looks, `inset` in from its rim: the edge is a
+    /// quarter of a circle, steep at the rim and flat where it meets the middle.
+    fn looks(self, inset: f32) -> f32 {
+        let t = 1.0 - (inset / self.band).clamp(0.0, 1.0);
+        self.bend * (1.0 - (1.0 - t * t).sqrt())
+    }
+
+    /// The backdrop seen through the rim, its colours parted and lit.
+    fn see(
+        self,
+        inset: f32,
+        [x, y]: [f32; 2],
+        [nx, ny]: [f32; 2],
+        sample: impl Fn(f32, f32) -> [u8; 3],
+    ) -> [u8; 3] {
+        let far = self.looks(inset);
+        let at = |far: f32| sample(x - nx * far, y - ny * far);
+        let parted = self.band * PARTED;
+        if inset >= parted {
+            return at(far);
+        }
+        let near = 1.0 - inset / parted;
+        let glow = (1.5 * near * near.sqrt()).exp2();
+        let seen = [
+            at(far * (1.0 - PARTS))[0],
+            at(far)[1],
+            at(far * (1.0 + PARTS))[2],
+        ];
+        seen.map(|channel| (f32::from(channel) * glow).min(255.0) as u8)
+    }
+}
+
+/// Richer in colour, with black lifted and white held down, so that what is
+/// written over it stays readable.
+fn held(source: [u8; 3]) -> [u8; 3] {
+    let luma = 0.2126 * f32::from(source[0])
+        + 0.7152 * f32::from(source[1])
+        + 0.0722 * f32::from(source[2]);
+    source.map(|channel| {
+        let rich = (1.45 * f32::from(channel) - 0.45 * luma).clamp(0.0, 255.0);
+        (0.7 * rich + 0.07 * 255.0) as u8
+    })
+}
+
 #[inline]
-fn glass_pixel(source: [u8; 3], bevel: f32, t: f32) -> [u8; 3] {
+fn glass_pixel(source: [u8; 3], big: f32, t: f32) -> [u8; 3] {
     let finish = GLASS_FINISH.load(Ordering::Relaxed);
     let (dark, surface, card) = current_tint();
     if finish == 2 {
@@ -1125,39 +1195,26 @@ fn glass_pixel(source: [u8; 3], bevel: f32, t: f32) -> [u8; 3] {
     }
     let luma =
         (u32::from(source[0]) * 54 + u32::from(source[1]) * 183 + u32::from(source[2]) * 19) / 256;
-    let vivid = source.map(|channel| {
-        (luma as f32 + (f32::from(channel) - luma as f32) * if finish == 1 { 1.35 } else { 1.55 })
-            .clamp(0.0, 255.0) as u8
-    });
     // Dark text needs help over dark backdrops, light text over bright ones.
     let against = if dark {
         luma as f32 / 255.0
     } else {
         1.0 - luma as f32 / 255.0
     };
-    let veil = if finish == 1 {
-        0.80 + 0.12 * against
-    } else {
-        (0.50 + 0.30 * against) * (1.0 - 0.55 * bevel * bevel)
-    };
-    let glass = mix(vivid, surface, veil);
-    // The far corner sinks slightly, which gives the slab its depth.
-    let sheen = if dark { 0.08 } else { 0.20 } * (1.0 - (t / 0.55).min(1.0)).powi(2);
-    let depth = 0.07 * ((t - 0.55) / 0.45).clamp(0.0, 1.0);
-    let shade = if dark { [0, 0, 0] } else { card };
-    mix(mix(glass, [255; 3], sheen), shade, depth)
-}
-
-/// A thick lens: the whole pane magnifies, more towards the edges.
-#[inline]
-fn lens([x, y]: [f32; 2], [left, top, right, bottom]: [f32; 4]) -> [f32; 2] {
-    let (cx, cy) = ((left + right) * 0.5, (top + bottom) * 0.5);
-    let (dx, dy) = (
-        (x - cx) / ((right - left) * 0.5),
-        (y - cy) / ((bottom - top) * 0.5),
-    );
-    let pull = 0.05 * ((dx * dx + dy * dy) * 0.5).min(1.0);
-    [x - (x - cx) * pull, y - (y - cy) * pull]
+    if finish == 1 {
+        let vivid = source.map(|channel| {
+            (luma as f32 + (f32::from(channel) - luma as f32) * 1.35).clamp(0.0, 255.0) as u8
+        });
+        let glass = mix(vivid, surface, 0.80 + 0.12 * against);
+        // The far corner sinks slightly, which gives the slab its depth.
+        let sheen = if dark { 0.08 } else { 0.20 } * (1.0 - (t / 0.55).min(1.0)).powi(2);
+        let depth = 0.07 * ((t - 0.55) / 0.45).clamp(0.0, 1.0);
+        let shade = if dark { [0, 0, 0] } else { card };
+        return mix(mix(glass, [255; 3], sheen), shade, depth);
+    }
+    let glass = mix(held(source), surface, 0.40 + 0.20 * against);
+    // A large pane holds white a little lower still.
+    mix(glass, [18; 3], 0.114 * big)
 }
 
 #[inline]
@@ -1167,15 +1224,9 @@ fn diagonal([x, y]: [f32; 2], [left, top, right, bottom]: [f32; 4]) -> f32 {
 
 #[inline]
 fn interior_at(scale: f32, frame: SnapshotView<'_>, point: [f32; 2], bounds: [f32; 4]) -> [u8; 3] {
-    // Frosted glass lies flat; only Liquid magnifies what is behind it.
-    let [lx, ly] = if GLASS_FINISH.load(Ordering::Relaxed) == 1 {
-        point
-    } else {
-        lens(point, bounds)
-    };
-    // Only the blurred backdrop: a sharp copy would leave readable ghost text.
-    let source = frame.color(lx * scale, ly * scale, false);
-    glass_pixel(source, 0.0, diagonal(point, bounds))
+    // Flat in the middle: what is behind is seen as it is, only blurred.
+    let source = frame.color(point[0] * scale, point[1] * scale, false);
+    glass_pixel(source, Lens::of(bounds).big, diagonal(point, bounds))
 }
 
 #[inline]
@@ -1188,32 +1239,29 @@ fn liquid_at(
 ) -> [u8; 3] {
     let edge = distance([x, y], bounds, radius);
     let inset = (-edge).max(0.0);
+    let line = (1.0 - (inset - 0.7).abs() / 1.2).max(0.0);
     if GLASS_FINISH.load(Ordering::Relaxed) == 1 {
         // A plain pane with one fine lit edge: nothing bends or splits.
-        let line = (1.0 - (inset - 1.0).abs()).max(0.0) * 0.28;
-        return mix(interior_at(scale, frame, [x, y], bounds), [255; 3], line);
+        return mix(
+            interior_at(scale, frame, [x, y], bounds),
+            [255; 3],
+            line * 0.28,
+        );
     }
-    if inset >= BEVEL {
+    let lens = Lens::of(bounds);
+    if inset >= lens.band {
         return interior_at(scale, frame, [x, y], bounds);
     }
-    let bevel = (1.0 - inset / BEVEL).clamp(0.0, 1.0);
-    let sample = |sx: f32, sy: f32, sharp| frame.color(sx * scale, sy * scale, sharp);
     let nx = distance([x + 0.5, y], bounds, radius) - distance([x - 0.5, y], bounds, radius);
     let ny = distance([x, y + 0.5], bounds, radius) - distance([x, y - 0.5], bounds, radius);
-    let [lx, ly] = lens([x, y], bounds);
-    let mut source = sample(lx, ly, false);
-    let bend = 34.0 * bevel * bevel;
-    source = mix(
-        source,
-        sample(lx - nx * bend, ly - ny * bend, true),
-        bevel * 0.7,
-    );
-    let glass = glass_pixel(source, bevel, diagonal([x, y], bounds));
-    // Light from the upper left, with a weaker return on the far edge.
-    let facing = (nx * 0.55 + ny * 0.83).abs();
-    let rim = (1.0 - (inset - 1.0).abs() / 1.4).max(0.0) * (0.30 + 0.70 * facing);
-    let halo = (1.0 - inset / 14.0).clamp(0.0, 1.0).powi(2) * 0.2;
-    mix(glass, [255; 3], (rim + halo).min(1.0))
+    let source = lens.see(inset, [x, y], [nx, ny], |sx, sy| {
+        frame.color(sx * scale, sy * scale, false)
+    });
+    let glass = glass_pixel(source, lens.big, diagonal([x, y], bounds));
+    // Light from the upper left, with its return at the lower right.
+    let facing = -(nx + ny) * std::f32::consts::FRAC_1_SQRT_2;
+    let light = 0.1 + 0.55 * facing.max(0.0) + 0.66 * (-facing).max(0.0);
+    mix(glass, [255; 3], (line * light).min(1.0))
 }
 
 pub fn render_liquid(
@@ -1667,7 +1715,7 @@ mod tests {
         let width = 48;
         let height = 36;
         let mut pixels = vec![0; (width * height) as usize];
-        pixels[(11 * width) as usize..(12 * width) as usize].fill(0x00ff00);
+        pixels[(8 * width) as usize..(15 * width) as usize].fill(0x00ff00);
         let frame = Snapshot {
             width,
             height,
@@ -1684,10 +1732,7 @@ mod tests {
         };
         let (rim, _, _) = material.shade(Some(&frame), [24.0, 2.8], [0.0, 0.0, 48.0, 36.0], 8.0);
         assert_eq!(frame.color(24.0, 3.0, true)[1], 0);
-        assert!(
-            rim[1] > 170,
-            "the line should appear eight pixels nearer the edge"
-        );
+        assert!(rim[1] > 90, "the band should appear nearer the edge");
     }
 
     #[test]
@@ -1695,7 +1740,7 @@ mod tests {
         let (width, height) = (128, 112);
         let mut pixels = vec![0x091023; (width * height) as usize];
         for row in pixels.chunks_exact_mut(width as usize) {
-            row[28..=38].fill(0xff1d08);
+            row[10..=24].fill(0xff1d08);
         }
         let frame = Snapshot {
             width,
@@ -1925,6 +1970,65 @@ mod tests {
     fn still_glass_interval_respects_one_hz_idle_ceiling() {
         const {
             assert!(STILL_INTERVAL_MS >= 1_000);
+        }
+    }
+}
+
+#[cfg(test)]
+mod over_text {
+    use super::*;
+
+    /// Text behind the search bar must not come through it as shapes or
+    /// coloured fringes, even at its rim.
+    #[test]
+    fn text_behind_the_search_bar_is_neither_sharp_nor_coloured() {
+        let [width, height, pad] = [660, 68, 40];
+        // Drawn with the default finish, Liquid: the one that bends the rim.
+        // Choosing one here would change it under the other tests.
+        {
+            let mut sampler = Sampler::new();
+            sampler.size_buffer(width + 2 * pad, height + 2 * pad);
+            let across = width + 2 * pad;
+            for (i, pixel) in sampler
+                .buffer
+                .as_mut()
+                .unwrap()
+                .pixels()
+                .iter_mut()
+                .enumerate()
+            {
+                // Lines of letter-sized black marks on white.
+                let [x, y] = [i as i32 % across, i as i32 / across];
+                let ink = y % 22 < 14 && x % 9 < 4;
+                *pixel = if ink { 0x0020_2020 } else { 0x00ff_ffff };
+            }
+            sampler.finish(height, pad, 1.0);
+            let mut panel = Dib::new(width, height).unwrap();
+            render_liquid_view(
+                panel.pixels(),
+                width,
+                height,
+                sampler.frosted_view(1.0),
+                1.0,
+                1.0,
+                34.0,
+                None,
+                false,
+            );
+            let pixels = panel.pixels();
+            let at = |x: i32, y: i32| rgb(pixels[(y * width + x) as usize]);
+            // Clear of the lit edge and of the round ends.
+            for y in 3..height - 4 {
+                for x in 40..width - 41 {
+                    let here = at(x, y);
+                    let spread = here.iter().max().unwrap() - here.iter().min().unwrap();
+                    assert!(spread < 24, "colour fringe {here:?} at {x},{y}");
+                    for next in [at(x + 1, y), at(x, y + 1)] {
+                        let step = here[1].abs_diff(next[1]);
+                        assert!(step < 24, "sharp detail at {x},{y}: {step}");
+                    }
+                }
+            }
         }
     }
 }

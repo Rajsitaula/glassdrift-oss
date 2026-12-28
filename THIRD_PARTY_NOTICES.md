@@ -22,3 +22,31 @@ Quick Access uses the [calculator parser from Smooth](https://github.com/fursone
 `Cargo.lock` identifies exact crate versions. Binary packages contain a `licenses/` directory with upstream notices and declared licenses. The main linked crates use permissive licenses compatible with GPLv3. These include Apache-2.0, BSD-2-Clause, BSD-3-Clause, MIT, Zlib and Unicode-3.0. Release source archives include the locked crate sources.
 
 The Windows installer uses Inno Setup 6.7.3, copyright Jordan Russell and Martijn Laan. Its license ships with the installer. [Inno Setup source and license](https://github.com/jrsoftware/issrc/tree/is-6_7_3).
+
+## lumbak
+
+The liquid glass optics (edge lens, colour fringe, lit rim) in `src/glass.rs` follow [lumbak](https://github.com/Joansitoh/lumbak), rewritten for CPU drawing. The calendar and now playing panels take their layout from it.
+
+```
+MIT License
+
+Copyright (c) 2026 Joansitoh and lumbak contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```

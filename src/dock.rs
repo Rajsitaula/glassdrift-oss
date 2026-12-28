@@ -422,6 +422,8 @@ pub struct Frame<'a> {
     pub layout: Layout,
     pub material: Material,
     pub backdrop: Option<&'a Snapshot>,
+    /// A window is behind the dock, so nothing may show through it.
+    pub covered: bool,
     pub visual: &'a Visual,
     pub items: &'a [EntryFrame<'a>],
     pub icon_size: u8,
@@ -434,6 +436,20 @@ pub struct EntryFrame<'a> {
     pub icon: Option<&'a Icon>,
     pub indicator: Indicator,
     pub widget: Option<WidgetView>,
+}
+
+impl Frame<'_> {
+    /// The dock's glass at a point. There is no blurred picture of a window
+    /// behind it, so there the glass closes up.
+    fn shade(&self, point: [f32; 2], bounds: [f32; 4], radius: f32) -> ([u8; 3], u8, f32) {
+        let (color, alpha, d) = self.material.shade(self.backdrop, point, bounds, radius);
+        let alpha = if self.covered && alpha > 0 {
+            255
+        } else {
+            alpha
+        };
+        (color, alpha, d)
+    }
 }
 
 impl Renderer {
@@ -471,9 +487,7 @@ impl Renderer {
         canvas.pixels.fill(0);
         let width = layout.width as f32 / layout.scale;
         let bounds = [1.0, 1.0, width - 1.0, 69.0];
-        canvas.shape(bounds, |p| {
-            frame.material.shade(frame.backdrop, p, bounds, 15.0)
-        });
+        canvas.shape(bounds, |p| frame.shade(p, bounds, 15.0));
         let date = layout.center(Item::Date);
         let weather = layout.center(Item::Weather);
         let clock_face = [date - 35.0, 13.0, weather + 27.0, 55.0];
@@ -1047,7 +1061,7 @@ impl Canvas<'_> {
         let bounds = [x - half, y - vertical, x + half, y + vertical];
         let skin = crate::theme::skin();
         self.shape(bounds, |p| {
-            let (color, alpha, d) = frame.material.shade(frame.backdrop, p, bounds, 11.0);
+            let (color, alpha, d) = frame.shade(p, bounds, 11.0);
             (glass::mix(color, skin.card, 0.55), alpha, d)
         });
         let mut media_view;
@@ -1677,6 +1691,7 @@ mod tests {
                 layout,
                 material,
                 backdrop: None,
+                covered: false,
                 visual: &visual,
                 items: &entries,
                 icon_size: 29,

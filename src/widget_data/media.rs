@@ -159,6 +159,7 @@ mod tests {
             title: "Midnight City".into(),
             artist: "M83".into(),
             playing: true,
+            ..Default::default()
         };
         let data = now_playing_data(Some(&playing));
         assert_eq!(data.rows[0].value, "Midnight City");
@@ -168,6 +169,7 @@ mod tests {
             title: String::new(),
             artist: "Boards of Canada".into(),
             playing: false,
+            ..Default::default()
         };
         let data = now_playing_data(Some(&paused_artist_only));
         assert_eq!(data.rows[0].value, "Boards of Canada");
