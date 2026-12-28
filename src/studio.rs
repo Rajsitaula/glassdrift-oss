@@ -93,7 +93,14 @@ const CONTENT_WIDTH: i32 = 1030;
 const CONTENT_HEIGHT: i32 = 640;
 const SIDEBAR: i32 = 290;
 /// How much of the theme's surface covers the glass behind the settings window.
-const VEIL: f32 = 0.78;
+/// Liquid keeps it thin, so the glass is seen.
+fn veil() -> f32 {
+    match (glass::liquid(), theme::is_dark()) {
+        (true, true) => 0.40,
+        (true, false) => 0.55,
+        (false, _) => 0.78,
+    }
+}
 const MOVE_THRESHOLD: i32 = 3;
 const BEHAVIOR_FIRST_Y: i32 = 156;
 const BEHAVIOR_ROW_GAP: i32 = 37;
@@ -1019,7 +1026,7 @@ impl Studio {
                 dc,
                 surface.rect([0, 0, content_width + SIDEBAR, content_height]),
                 theme::skin().surface,
-                VEIL,
+                veil(),
             );
             theme::outline(
                 dc,
@@ -1474,6 +1481,9 @@ const DIALOG_INPUT: u16 = 102;
 const DIALOG_INPUT_LIMIT: usize = 8_192;
 
 struct GlassDialog {
+    /// Whether to stand on glass, and the glass once taken.
+    glass: bool,
+    behind: Option<Dib>,
     palette: Palette,
     background: Brush,
     field: Brush,
@@ -1601,6 +1611,8 @@ fn show_dialog(
         .collect();
     let palette = Palette::current();
     let mut state = GlassDialog {
+        glass: input.is_some(),
+        behind: None,
         background: Brush(unsafe { CreateSolidBrush(palette.card) }),
         field: Brush(unsafe { CreateSolidBrush(palette.control) }),
         palette,
@@ -1620,14 +1632,94 @@ fn show_dialog(
     (result == IDOK.0 as isize).then_some(state.input).flatten()
 }
 
-fn paint_dialog(window: HWND, dc: HDC, palette: &Palette) {
+/// The desktop the dialog is about to cover, as glass. Taken before it shows.
+#[cfg(not(test))]
+fn dialog_glass(window: HWND) -> Option<Dib> {
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    };
+    let mut area = RECT::default();
+    let mut monitor = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        GetWindowRect(window, &mut area).ok()?;
+        GetMonitorInfoW(
+            MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST),
+            &mut monitor,
+        )
+        .ok()
+        .ok()?;
+    }
+    let scale = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(window) } as f32 / 96.0;
+    theme::glass_image(area, monitor.rcMonitor, scale, 8.0)
+}
+
+/// Pictures made by tests stand on the drawn wallpaper, never on the screen.
+#[cfg(test)]
+fn dialog_glass(window: HWND) -> Option<Dib> {
+    let mut client = RECT::default();
+    unsafe { GetClientRect(window, &mut client) }.ok()?;
+    let mut image = Dib::new(client.right, client.bottom).ok()?;
+    crate::glass::stage::glass(
+        &mut image,
+        [40, 30],
+        [client.right + 80, client.bottom + 60],
+        12.0,
+    );
+    Some(image)
+}
+
+/// Copies the glass under `child` into its own surface.
+unsafe fn glass_under(behind: &Dib, window: HWND, child: HWND, dc: HDC) {
+    let mut bounds = RECT::default();
+    unsafe {
+        if GetWindowRect(child, &mut bounds).is_err() {
+            return;
+        }
+        let mut corner = POINT {
+            x: bounds.left,
+            y: bounds.top,
+        };
+        let _ = ScreenToClient(window, &mut corner);
+        let _ = BitBlt(
+            dc,
+            0,
+            0,
+            bounds.right - bounds.left,
+            bounds.bottom - bounds.top,
+            Some(behind.dc),
+            corner.x,
+            corner.y,
+            SRCCOPY,
+        );
+    }
+}
+
+fn paint_dialog(window: HWND, dc: HDC, dialog: &GlassDialog) {
+    let palette = &dialog.palette;
     let scale = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(window) } as f32 / 96.0;
     let px = |value: f32| (value * scale).round() as i32;
     let mut client = RECT::default();
     unsafe {
         let _ = GetClientRect(window, &mut client);
-        let brush = Brush(CreateSolidBrush(palette.card));
-        FillRect(dc, &client, brush.0);
+        if let Some(behind) = &dialog.behind {
+            let _ = BitBlt(
+                dc,
+                0,
+                0,
+                client.right,
+                client.bottom,
+                Some(behind.dc),
+                0,
+                0,
+                SRCCOPY,
+            );
+        } else {
+            let brush = Brush(CreateSolidBrush(palette.card));
+            FillRect(dc, &client, brush.0);
+        }
         let Ok(edit) = GetDlgItem(Some(window), i32::from(DIALOG_INPUT)) else {
             return;
         };
@@ -1671,6 +1763,25 @@ unsafe extern "system" fn notice_proc(window: HWND, message: u32, wp: WPARAM, lp
                 SendMessageW(title, WM_SETFONT, Some(WPARAM(font.0.0 as usize)), None);
                 dialog.title_font = Some(font);
             }
+            if let Some(dialog) = (lp.0 as *mut GlassDialog).as_mut()
+                && dialog.glass
+                && theme::liquid_glass(&dialog.palette)
+            {
+                dialog.behind = dialog_glass(window);
+                if let Some(behind) = &dialog.behind {
+                    theme::veil(
+                        behind.dc,
+                        RECT {
+                            left: 0,
+                            top: 0,
+                            right: behind.width,
+                            bottom: behind.height,
+                        },
+                        theme::channels(dialog.palette.card),
+                        0.45,
+                    );
+                }
+            }
             SendMessageW(window, DM_SETDEFID, Some(WPARAM(IDOK.0 as usize)), None);
             if let Ok(edit) = GetDlgItem(Some(window), i32::from(DIALOG_INPUT)) {
                 theme::style_edit(edit, PCWSTR::null());
@@ -1692,7 +1803,7 @@ unsafe extern "system" fn notice_proc(window: HWND, message: u32, wp: WPARAM, lp
         let palette = &dialog.palette;
         match message {
             WM_ERASEBKGND => {
-                paint_dialog(window, HDC(wp.0 as *mut _), palette);
+                paint_dialog(window, HDC(wp.0 as *mut _), dialog);
                 1
             }
             WM_NCHITTEST => {
@@ -1706,6 +1817,12 @@ unsafe extern "system" fn notice_proc(window: HWND, message: u32, wp: WPARAM, lp
                 if message == WM_CTLCOLOREDIT {
                     SetBkColor(dc, palette.control);
                     dialog.field.0.0 as isize
+                } else if let Some(behind) = &dialog.behind
+                    && message == WM_CTLCOLORSTATIC
+                {
+                    glass_under(behind, window, HWND(lp.0 as *mut _), dc);
+                    SetBkMode(dc, TRANSPARENT);
+                    GetStockObject(NULL_BRUSH).0 as isize
                 } else {
                     SetBkColor(dc, palette.card);
                     dialog.background.0.0 as isize
@@ -1728,7 +1845,11 @@ unsafe extern "system" fn notice_proc(window: HWND, message: u32, wp: WPARAM, lp
                     (false, true) => palette.preview,
                     (false, false) => palette.control,
                 };
-                paint.card(bounds, 0, palette.card, palette.card);
+                if let Some(behind) = &dialog.behind {
+                    glass_under(behind, window, item.hwndItem, item.hDC);
+                } else {
+                    paint.card(bounds, 0, palette.card, palette.card);
+                }
                 theme::round(
                     item.hDC,
                     rect,

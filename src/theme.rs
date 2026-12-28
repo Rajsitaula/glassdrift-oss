@@ -387,6 +387,11 @@ pub fn text_width(text: &str, size: i32, weight: i32) -> i32 {
     (extent.cx + 15) / 16
 }
 
+/// Whether windows are to show Liquid glass.
+pub fn liquid_glass(palette: &Palette) -> bool {
+    !palette.high && FINISH.load(Ordering::Relaxed) == 0
+}
+
 /// Lays a translucent sheet of `color` over `area`.
 pub fn veil(dc: HDC, area: RECT, [red, green, blue]: [u8; 3], opacity: f32) {
     let Ok(mut pixel) = Dib::new(1, 1) else {
@@ -467,6 +472,11 @@ fn shape(
     let specular = !palette.high
         && !is_dark()
         && (edge == palette.edge || edge == palette.rim || edge == fill);
+    // On Liquid every surface is a little pane of its own, lit at two corners.
+    let lit = !palette.high
+        && FINISH.load(Ordering::Relaxed) == 0
+        && w.min(h) >= 20
+        && (edge == palette.edge || edge == palette.rim || edge == fill);
     let width = width.max(1) as f32;
     let base = channels(fill);
     let outline = channels(edge);
@@ -483,7 +493,11 @@ fn shape(
         let line = (width + 0.5 + d).clamp(0.0, 1.0);
         let mut color = base;
         let mut alpha = opacity;
-        if specular {
+        if lit {
+            let shine = (line * 0.16 + glass::shine([x, y], bounds, radius) * 1.5).min(0.85);
+            color = glass::mix(color, white, shine);
+            alpha += (1.0 - alpha) * shine;
+        } else if specular {
             if !palette.high {
                 // A soft sheen on the upper half and a bright top and bottom edge.
                 color = glass::mix(color, white, 0.16 * (1.0 - depth * 2.0).max(0.0));

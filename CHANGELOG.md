@@ -1,5 +1,19 @@
 # GlassDrift changelog
 
+## v0.3.2
+
+### Liquid Glass
+
+- Now Playing blends the desktop with colours from the album cover. The artwork fades into the tinted glass behind the playback controls.
+- Dock Settings shows more of the desktop in both light and dark mode. Text entry dialogs, including calendar setup, now use the same glass effect.
+- Rounded controls catch light at their corners. Windows high contrast mode skips these highlights.
+
+### README previews
+
+- Updated the animated dock, Quick Settings, search, themes, to-do list and widget library previews. The calendar, player and widget screenshots now show Liquid Glass with sample data.
+
+[Compare v0.3.1 with v0.3.2](https://github.com/Rajsitaula/glassdrift-oss/compare/v0.3.1...v0.3.2)
+
 ## v0.3.1
 
 ### Liquid Glass dock

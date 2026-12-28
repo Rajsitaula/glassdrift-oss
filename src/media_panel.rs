@@ -726,8 +726,26 @@ impl MediaPanel {
         };
         let flat = glass::packed(shade);
         let (melt, end) = (self.px(HEIGHT - 250 - MELT), width.min(height));
+        // Liquid lets the desktop through, coloured by the cover.
+        let behind = self.glass.borrow();
+        let behind = behind
+            .image()
+            .filter(|_| theme::liquid_glass(&Palette::current()));
+        if let Some(behind) = behind {
+            unsafe {
+                let _ = BitBlt(dc, 0, 0, width, height, Some(behind.dc), 0, 0, SRCCOPY);
+                let _ = GdiFlush();
+            }
+        }
+        let tinted = if theme::is_dark() { 0.52 } else { 0.68 };
         let pixels = buffer.pixels();
-        pixels.fill(flat);
+        if behind.is_some() {
+            for pixel in pixels.iter_mut() {
+                *pixel = glass::packed(glass::mix(glass::rgb(*pixel), shade, tinted));
+            }
+        } else {
+            pixels.fill(flat);
+        }
         if let Some(cover) = &cover {
             let side = crate::media::COVER as usize;
             for y in 0..end {
@@ -743,7 +761,13 @@ impl MediaPanel {
                         let art = f32::from([r, g, b][i]);
                         (art + (f32::from(shade[i]) - art) * gone).round() as u8
                     });
-                    *pixel = glass::packed(mixed);
+                    // The art melts into whatever stands below it.
+                    *pixel = if behind.is_some() {
+                        let art = [r, g, b];
+                        glass::packed(glass::mix(art, glass::rgb(*pixel), gone))
+                    } else {
+                        glass::packed(mixed)
+                    };
                 }
             }
         }
@@ -1332,9 +1356,12 @@ mod tests {
             size: WidgetSize::Medium,
             playing: Some(true),
         });
+        let canvas = [WIDTH + 100, HEIGHT + 60];
+        let mut behind = Dib::new(WIDTH, HEIGHT).unwrap();
+        stage::glass(&mut behind, [50, 30], canvas, RADIUS as f32);
+        panel.glass.borrow_mut().show_image(behind);
         let mut buffer = Dib::new(WIDTH, HEIGHT).unwrap();
         panel.paint_player(&mut buffer);
-        let canvas = [WIDTH + 100, HEIGHT + 60];
         stage::save(
             &folder.join("readme-player.png"),
             buffer.pixels(),
