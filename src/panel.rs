@@ -1,8 +1,9 @@
 use crate::{
-    apps::App,
+    apps::{App, OpenWindow},
     dock::{Dib, Layout},
     glass::{self, LiveGlass, Material},
     theme, wide,
+    widget_icons::Icon as WidgetIcon,
 };
 use std::cell::{Cell, RefCell};
 use std::time::Instant;
@@ -22,19 +23,70 @@ const WIDTH: f32 = 490.0;
 const HEIGHT: f32 = 452.0;
 
 #[derive(Clone)]
-pub struct Row {
-    pub app: App,
-    pub category: &'static str,
+pub enum Row {
+    App { app: App, category: &'static str },
+    Window { window: OpenWindow, name: String },
+    Clipboard { text: String },
+    Calculation { expression: String, value: String },
 }
 
 impl Row {
+    pub fn app(&self) -> Option<&App> {
+        match self {
+            Self::App { app, .. } => Some(app),
+            Self::Window { .. } => None,
+            Self::Clipboard { .. } => None,
+            Self::Calculation { .. } => None,
+        }
+    }
+
+    fn title(&self) -> &str {
+        match self {
+            Self::App { app, .. } => &app.name,
+            Self::Window { window, .. } => &window.title,
+            Self::Clipboard { text } => text.lines().next().unwrap_or(text),
+            Self::Calculation { value, .. } => value,
+        }
+    }
+
+    fn category(&self) -> &str {
+        match self {
+            Self::App { category, .. } => category,
+            Self::Window { name, .. } => name,
+            Self::Clipboard { .. } => "Clipboard",
+            Self::Calculation { expression, .. } => expression,
+        }
+    }
+
+    fn same_item(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::App { app: left, .. }, Self::App { app: right, .. }) => {
+                left.key() == right.key()
+            }
+            (Self::Window { window: left, .. }, Self::Window { window: right, .. }) => {
+                left.handle == right.handle && left.pid == right.pid
+            }
+            (Self::Clipboard { text: left }, Self::Clipboard { text: right }) => left == right,
+            (
+                Self::Calculation {
+                    expression: le,
+                    value: lv,
+                },
+                Self::Calculation {
+                    expression: re,
+                    value: rv,
+                },
+            ) => le == re && lv == rv,
+            _ => false,
+        }
+    }
+
     fn file_directory(&self) -> Option<&str> {
-        if !matches!(self.category, "File" | "Recent document") && !self.app.is_document() {
+        let app = self.app()?;
+        if !matches!(self.category(), "File" | "Recent document") && !app.is_document() {
             return None;
         }
-        std::path::Path::new(self.app.location()?)
-            .parent()?
-            .to_str()
+        std::path::Path::new(app.location()?).parent()?.to_str()
     }
 }
 
@@ -484,8 +536,20 @@ impl Panel {
     }
 
     pub fn reset_query(&self) {
+        self.set_query("");
+    }
+
+    pub fn set_query(&self, query: &str) {
+        let text = wide(query);
         unsafe {
-            let _ = SetWindowTextW(self.edit, w!(""));
+            let _ = SetWindowTextW(self.edit, windows::core::PCWSTR(text.as_ptr()));
+            let end = (text.len() - 1) as isize;
+            SendMessageW(
+                self.edit,
+                EM_SETSEL,
+                Some(WPARAM(end as usize)),
+                Some(LPARAM(end)),
+            );
         }
     }
 
@@ -493,12 +557,10 @@ impl Panel {
         if self.refreshing.replace(true) {
             return;
         }
-        let selected = keep_selection
-            .then(|| self.selected())
+        let selection = keep_selection
+            .then(|| self.selected_row())
             .flatten()
-            .map(|app| app.key());
-        let selection = selected
-            .and_then(|key| rows.iter().position(|row| row.app.key() == key))
+            .and_then(|selected| rows.iter().position(|row| row.same_item(&selected)))
             .unwrap_or(0);
         let status_changed = *self.status.borrow() != status;
         self.status.replace(status);
@@ -506,9 +568,7 @@ impl Panel {
             let old = self.rows.borrow();
             old.len() == rows.len()
                 && old.iter().zip(&rows).all(|(a, b)| {
-                    a.app.name == b.app.name
-                        && a.category == b.category
-                        && a.app.key() == b.app.key()
+                    a.title() == b.title() && a.category() == b.category() && a.same_item(b)
                 })
         };
         self.rows.replace(rows);
@@ -529,8 +589,8 @@ impl Panel {
             .borrow()
             .iter()
             .map(|row| match row.file_directory() {
-                Some(path) => wide(&format!("{} · {path}", row.app.name)),
-                None => wide(&row.app.name),
+                Some(path) => wide(&format!("{} · {path}", row.title())),
+                None => wide(row.title()),
             })
             .collect();
         unsafe {
@@ -554,12 +614,28 @@ impl Panel {
         self.refreshing.set(false);
     }
 
-    pub fn selected(&self) -> Option<App> {
+    fn selected_row(&self) -> Option<Row> {
         let index = unsafe { SendMessageW(self.list, LB_GETCURSEL, None, None).0 };
-        self.rows
-            .borrow()
-            .get(index as usize)
-            .map(|row| row.app.clone())
+        self.rows.borrow().get(index as usize).cloned()
+    }
+
+    pub fn selected(&self) -> Option<App> {
+        self.selected_row()?.app().cloned()
+    }
+
+    pub fn selected_window(&self) -> Option<OpenWindow> {
+        match self.selected_row()? {
+            Row::Window { window, .. } => Some(window),
+            Row::App { .. } | Row::Clipboard { .. } | Row::Calculation { .. } => None,
+        }
+    }
+
+    pub fn selected_clipboard_text(&self) -> Option<String> {
+        match self.selected_row()? {
+            Row::Clipboard { text } => Some(text),
+            Row::Calculation { value, .. } => Some(value),
+            _ => None,
+        }
     }
 
     pub fn navigate(&self, delta: isize) {
@@ -928,7 +1004,11 @@ impl Panel {
                 dc,
                 fonts.title,
                 palette.ink,
-                "Quick access",
+                if crate::window_search::query(&self.query()).is_some() {
+                    "Switch windows"
+                } else {
+                    "Quick access"
+                },
                 RECT {
                     left: px(21.0),
                     top: px(16.0),
@@ -991,6 +1071,43 @@ impl Panel {
             }
             bounds.left += (12.0 * scale).round() as i32;
             bounds.right -= (12.0 * scale).round() as i32;
+            let custom_icon = match row {
+                Row::Calculation { .. } => Some(WidgetIcon::Calculator),
+                Row::App { app, .. } if app.name.eq_ignore_ascii_case("calculator") => {
+                    Some(WidgetIcon::Calculator)
+                }
+                _ => None,
+            };
+            if let Some(icon) = custom_icon {
+                let size = (26.0 * scale).round().max(18.0) as i32;
+                if let Some(pixels) =
+                    crate::widget_icons::pixels(icon, size, crate::theme::channels(palette.accent))
+                    && let Ok(mut image) = Dib::new(size, size)
+                {
+                    image.pixels().copy_from_slice(&pixels);
+                    let top = bounds.top + ((bounds.bottom - bounds.top - size) / 2);
+                    let _ = GdiFlush();
+                    let _ = AlphaBlend(
+                        dc,
+                        bounds.left,
+                        top,
+                        size,
+                        size,
+                        image.dc,
+                        0,
+                        0,
+                        size,
+                        size,
+                        BLENDFUNCTION {
+                            BlendOp: AC_SRC_OVER as u8,
+                            SourceConstantAlpha: 255,
+                            AlphaFormat: AC_SRC_ALPHA as u8,
+                            ..Default::default()
+                        },
+                    );
+                    bounds.left += size + (9.0 * scale).round() as i32;
+                }
+            }
             let category = RECT {
                 left: bounds.right - (114.0 * scale).round() as i32,
                 ..bounds
@@ -1000,7 +1117,7 @@ impl Panel {
                 dc,
                 fonts.small,
                 palette.muted,
-                row.category,
+                row.category(),
                 category,
                 DT_RIGHT,
             );
@@ -1010,7 +1127,7 @@ impl Panel {
                     dc,
                     fonts.body,
                     palette.ink,
-                    &row.app.name,
+                    row.title(),
                     RECT {
                         bottom: split,
                         ..bounds
@@ -1029,7 +1146,7 @@ impl Panel {
                     DT_LEFT | DT_PATH_ELLIPSIS,
                 );
             } else {
-                text(dc, fonts.body, palette.ink, &row.app.name, bounds, DT_LEFT);
+                text(dc, fonts.body, palette.ink, row.title(), bounds, DT_LEFT);
             }
         }
     }

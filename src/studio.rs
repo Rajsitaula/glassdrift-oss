@@ -28,11 +28,15 @@ pub const RECENT: usize = 23;
 pub const EDIT_DOCK: usize = 24;
 pub const RESTORE: usize = 25;
 pub const AUTO_HIDE: usize = 26;
+pub const AUTO_HIDE_OVERLAP: usize = 27;
+pub const CLIPBOARD: usize = 28;
 pub const SHORTCUT: usize = 30;
 pub const TASKBAR: usize = 34;
 pub const WALLPAPER: usize = 35;
 pub const AUTO_WIDTH: usize = 36;
 pub const DISPLAY: usize = 37;
+pub const APPEARANCE: usize = 38;
+pub const FINISH: usize = 39;
 pub const WIDGET: usize = 40;
 pub const WIDGET_END: usize = WIDGET + Widget::ALL.len() - 1;
 pub const CALENDAR: usize = 300;
@@ -73,7 +77,7 @@ const CONTENT_HEIGHT: i32 = 640;
 const SIDEBAR: i32 = 290;
 const MOVE_THRESHOLD: i32 = 3;
 const BEHAVIOR_FIRST_Y: i32 = 172;
-const BEHAVIOR_ROW_GAP: i32 = 48;
+const BEHAVIOR_ROW_GAP: i32 = 44;
 const MATERIAL_ROW_GAP: i32 = 64;
 const SEARCH_FIELD: [i32; 4] = [24, 170, 266, 208];
 const PREVIEW_TIMER: usize = 1;
@@ -94,7 +98,7 @@ struct View {
     opacity: u8,
     tint: u8,
     size: u8,
-    toggles: [bool; 5],
+    toggles: [bool; 7],
     hidden: usize,
     editing: bool,
     shortcut: Shortcut,
@@ -102,6 +106,8 @@ struct View {
     values: [WidgetView; Widget::ALL.len()],
     widget_scroll: usize,
     high_contrast: bool,
+    appearance: crate::settings::Appearance,
+    finish: crate::settings::GlassFinish,
     display: String,
 }
 
@@ -115,7 +121,7 @@ impl Default for View {
             opacity: 84,
             tint: 65,
             size: 29,
-            toggles: [false; 5],
+            toggles: [false; 7],
             hidden: 0,
             editing: false,
             shortcut: Shortcut::default(),
@@ -125,8 +131,19 @@ impl Default for View {
             }),
             widget_scroll: 0,
             high_contrast: false,
+            appearance: crate::settings::Appearance::System,
+            finish: crate::settings::GlassFinish::Liquid,
             display: "primary".into(),
         }
+    }
+}
+
+fn behavior_row(id: usize) -> usize {
+    match id {
+        AUTO_HIDE => 4,
+        AUTO_HIDE_OVERLAP => 5,
+        CLIPBOARD => 6,
+        _ => id - SAMPLE,
     }
 }
 
@@ -162,7 +179,7 @@ impl View {
     }
 
     fn toggle(&self, id: usize) -> bool {
-        self.toggles[if id == AUTO_HIDE { 4 } else { id - SAMPLE }]
+        self.toggles[behavior_row(id)]
     }
 }
 
@@ -238,6 +255,8 @@ impl Studio {
                     24,
                     25,
                     AUTO_HIDE,
+                    AUTO_HIDE_OVERLAP,
+                    CLIPBOARD,
                     30,
                     31,
                     32,
@@ -245,6 +264,8 @@ impl Studio {
                     35,
                     AUTO_WIDTH,
                     DISPLAY,
+                    APPEARANCE,
+                    FINISH,
                     CALENDAR,
                 ];
                 ids.extend(WIDGET..=WIDGET_END);
@@ -466,8 +487,12 @@ impl Studio {
             settings.high_contrast,
             settings.show_recent_apps,
             settings.auto_hide_fullscreen,
+            settings.auto_hide_overlap,
+            settings.clipboard_history,
         ];
         view.hidden = settings.hidden_apps.len();
+        view.appearance = settings.appearance;
+        view.finish = settings.glass_finish;
         view.shortcut = settings.shortcut;
         view.editing = editing;
         view.widgets = Widget::ALL.map(|kind| {
@@ -570,8 +595,8 @@ impl Studio {
                     let x = if id % 2 == 0 { 333 } else { 435 };
                     Some([x, 172 + MATERIAL_ROW_GAP * row, 36, 36])
                 }
-                SAMPLE..=RECENT | AUTO_HIDE if !gallery => {
-                    let row = if id == AUTO_HIDE { 4 } else { id - SAMPLE };
+                SAMPLE..=RECENT | AUTO_HIDE | AUTO_HIDE_OVERLAP | CLIPBOARD if !gallery => {
+                    let row = behavior_row(id);
                     Some([
                         927,
                         BEHAVIOR_FIRST_Y + BEHAVIOR_ROW_GAP * row as i32,
@@ -580,6 +605,8 @@ impl Studio {
                     ])
                 }
                 DISPLAY if !gallery => Some([48, 414, 431, 36]),
+                APPEARANCE if !gallery => Some([48, 366, 208, 36]),
+                FINISH if !gallery => Some([271, 366, 208, 36]),
                 EDIT_DOCK if !gallery => Some([551, 414, 208, 36]),
                 RESTORE if !gallery => Some([771, 414, 211, 36]),
                 30 if !gallery => Some([315, 546, 135, 36]),
@@ -977,6 +1004,14 @@ impl Studio {
             }
             surface.text("Material", [48, 124, 400, 154], 18, 600, p.ink, DT_LEFT);
             surface.text(
+                "Appearance and glass",
+                [48, 334, 450, 356],
+                13,
+                500,
+                p.muted,
+                DT_LEFT,
+            );
+            surface.text(
                 "Dock behavior",
                 [551, 124, 900, 154],
                 18,
@@ -1002,6 +1037,8 @@ impl Studio {
                 "High contrast",
                 "Show recently closed apps",
                 "Auto-hide in full-screen apps",
+                "Auto-hide when a window covers the dock",
+                "Keep clipboard history in memory",
             ]
             .into_iter()
             .enumerate()
@@ -1127,11 +1164,12 @@ impl Studio {
             ALL_WIDGETS => !v.pinned_only && v.category.is_none(),
             FIRST_CATEGORY..=LAST_CATEGORY => v.category == Some(CATEGORIES[id - FIRST_CATEGORY]),
             PINNED_WIDGETS => v.pinned_only,
-            SAMPLE..=RECENT | AUTO_HIDE => v.toggle(id),
+            SAMPLE..=RECENT | AUTO_HIDE | AUTO_HIDE_OVERLAP | CLIPBOARD => v.toggle(id),
             EDIT_DOCK => v.editing,
             SHORTCUT..=32 => SHORTCUTS[id - SHORTCUT] == v.shortcut,
             WIDGET..=WIDGET_END => !v.widgets[id - WIDGET],
             DISPLAY => false,
+            APPEARANCE | FINISH => true,
             _ => false,
         };
         self.draw_shell_button(item, &v, &p, selected);
@@ -1157,7 +1195,10 @@ impl Studio {
 
         let pressed = item.itemState.0 & ODS_SELECTED.0 != 0;
         let focused = item.itemState.0 & ODS_FOCUS.0 != 0;
-        if matches!(id, SAMPLE..=RECENT | AUTO_HIDE) {
+        if matches!(
+            id,
+            SAMPLE..=RECENT | AUTO_HIDE | AUTO_HIDE_OVERLAP | CLIPBOARD
+        ) {
             let height = r.bottom - r.top;
             theme::round(
                 item.hDC,
@@ -1663,7 +1704,7 @@ fn label(id: usize, v: &View) -> String {
         NEXT_PAGE => "Next",
         10 | 12 | 14 => "−",
         11 | 13 | 15 => "+",
-        SAMPLE..=RECENT | AUTO_HIDE => {
+        SAMPLE..=RECENT | AUTO_HIDE | AUTO_HIDE_OVERLAP | CLIPBOARD => {
             if v.toggle(id) {
                 "On"
             } else {
@@ -1684,6 +1725,8 @@ fn label(id: usize, v: &View) -> String {
         WALLPAPER => "Photo wallpaper",
         AUTO_WIDTH => "Fit width to apps",
         DISPLAY if v.display == "all" => "Display: All screens",
+        APPEARANCE => return format!("Theme: {:?}", v.appearance),
+        FINISH => return format!("Glass: {:?}", v.finish),
         DISPLAY if v.display == "primary" => "Display: Primary screen",
         DISPLAY => return format!("Display: {}", v.display.trim_start_matches("monitor:")),
         CALENDAR => "Open calendar",
@@ -2089,6 +2132,9 @@ impl Drop for Brush {
 #[cfg(test)]
 mod widget_render_tests {
     use super::*;
+    use crate::ai_usage::Metric;
+    use crate::local_metrics::ResourceUsage;
+    use std::io::BufWriter;
 
     #[test]
     fn every_widget_draws_in_both_appearance_modes() {
@@ -2124,5 +2170,197 @@ mod widget_render_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    #[ignore = "renders explicitly labeled documentation fixtures with synthetic widget data"]
+    fn render_widget_demo_pages() {
+        let out =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/previews/widget-demo");
+        std::fs::create_dir_all(&out).unwrap();
+        let widgets = Widgets::default();
+        let columns = 3i32;
+        let cell_w = 326i32;
+        let cell_h = 112i32;
+        let width = columns * cell_w + 48;
+        let height = 560i32;
+        let mut global_index = 0usize;
+        let mut categories = Vec::<&str>::new();
+        for kind in Widget::ALL {
+            if !categories.contains(&kind.category()) {
+                categories.push(kind.category());
+            }
+        }
+        for (category_index, category) in categories.iter().enumerate() {
+            let dark = category_index % 2 == 0;
+            theme::configure(
+                if dark {
+                    crate::settings::Appearance::Dark
+                } else {
+                    crate::settings::Appearance::Light
+                },
+                crate::settings::GlassFinish::Liquid,
+            );
+            theme::set_high_contrast(false);
+            let kinds = Widget::ALL
+                .iter()
+                .copied()
+                .filter(|kind| kind.category() == *category)
+                .collect::<Vec<_>>();
+            for (page_index, page) in kinds.chunks(12).enumerate() {
+                let mut dib = Dib::new(width, height).unwrap();
+                dib.pixels().fill(0);
+                let surface = Paint {
+                    dc: dib.dc,
+                    scale: 1.0,
+                };
+                let palette = Palette::for_appearance(false, dark);
+                surface.card(
+                    [0, 0, width, height],
+                    0,
+                    palette.background,
+                    palette.background,
+                );
+                surface.text(
+                    "GLASSDRIFT  ·  WIDGET LIBRARY  ·  SAMPLE DATA",
+                    [28, 22, width - 28, 48],
+                    13,
+                    600,
+                    palette.muted,
+                    DT_LEFT,
+                );
+                surface.text(
+                    category,
+                    [28, 52, width - 28, 84],
+                    24,
+                    600,
+                    palette.ink,
+                    DT_LEFT,
+                );
+                for (slot, kind) in page.iter().enumerate() {
+                    let x = 24 + slot as i32 % columns * cell_w;
+                    let y = 100 + slot as i32 / columns * cell_h;
+                    surface.card(
+                        [x, y, x + cell_w - 12, y + cell_h - 8],
+                        18,
+                        palette.card,
+                        palette.rim,
+                    );
+                    surface.text(
+                        kind.name(),
+                        [x + 14, y + 7, x + cell_w - 26, y + 23],
+                        11,
+                        600,
+                        palette.muted,
+                        DT_LEFT,
+                    );
+                    let mut view = widgets.view(*kind, Visualizer::Off, Default::default());
+                    view.value = match slot % 4 {
+                        0 => "41%".into(),
+                        1 => "84%".into(),
+                        2 => "17°".into(),
+                        _ => "3 today".into(),
+                    };
+                    view.detail = "Demo data · shown locally".into();
+                    view.active = true;
+                    view.media_artist = "GlassDrift Demo".into();
+                    view.resources = ResourceUsage {
+                        cpu: Some(41),
+                        gpu: Some(63),
+                        memory: Some(78),
+                    };
+                    let metrics = match kind {
+                        Widget::AiLimits => vec![
+                            Metric::with_percent("Codex", "84%".into(), "Resets in 2h 18m", 84),
+                            Metric::with_percent("Claude", "61%".into(), "Resets in 1d 4h", 61),
+                            Metric::with_percent("Gemini", "38%".into(), "Resets tomorrow", 38),
+                        ],
+                        Widget::ClaudeUsage | Widget::ClaudePlanUsage => {
+                            vec![Metric::with_percent(
+                                "Claude",
+                                "61%".into(),
+                                "Resets in 1d 4h",
+                                61,
+                            )]
+                        }
+                        Widget::GeminiUsage => vec![Metric::with_percent(
+                            "Gemini",
+                            "38%".into(),
+                            "Resets tomorrow",
+                            38,
+                        )],
+                        Widget::DeepSeekBalance => vec![Metric::with_percent(
+                            "Balance",
+                            "$14.20".into(),
+                            "Credits remaining",
+                            71,
+                        )],
+                        Widget::OpenCodeUsage | Widget::OpenCodePlanUsage => {
+                            vec![Metric::with_percent(
+                                "OpenCode",
+                                "38%".into(),
+                                "Resets in 4h",
+                                38,
+                            )]
+                        }
+                        Widget::GlmUsage => vec![Metric::with_percent(
+                            "GLM",
+                            "76%".into(),
+                            "Resets in 8h",
+                            76,
+                        )],
+                        _ => vec![Metric::with_percent(
+                            "Codex",
+                            "84%".into(),
+                            "Resets in 2h 18m",
+                            84,
+                        )],
+                    };
+                    view.usage = Some(Ok(metrics));
+                    view.series = Some(vec![18.0, 24.0, 22.0, 31.0, 29.0, 41.0, 37.0, 43.0]);
+                    view.weather_display = "17°".into();
+                    view.weather_place = "Demo City".into();
+                    view.weather_condition = "Partly cloudy".into();
+                    view.todos_open = 2;
+                    view.todos_total = 4;
+                    view.todos_next = "Review the project plan".into();
+                    view.note_title = "Demo note".into();
+                    view.note_body = "A sample note for the preview.".into();
+                    view.audio_output_name = "Speakers".into();
+                    view.audio_output_vol = Some(72);
+                    let mut tile = GalleryTile {
+                        surface: &surface,
+                        origin: [x + 12, y + 24],
+                    };
+                    if dark {
+                        widget_tiles::detailed(&mut tile, &view);
+                    } else {
+                        widget_tiles::preview(&mut tile, &view, false);
+                    }
+                }
+                unsafe {
+                    let _ = GdiFlush();
+                }
+                let name = format!("{:02}-{:02}.png", category_index + 1, page_index + 1);
+                let path = out.join(name);
+                let file = std::fs::File::create(path).unwrap();
+                let mut encoder =
+                    png::Encoder::new(BufWriter::new(file), width as u32, height as u32);
+                encoder.set_color(png::ColorType::Rgba);
+                encoder.set_depth(png::BitDepth::Eight);
+                let mut writer = encoder.write_header().unwrap();
+                let rgba = dib
+                    .pixels()
+                    .iter()
+                    .flat_map(|pixel| {
+                        let [blue, green, red, _] = pixel.to_le_bytes();
+                        [red, green, blue, 255]
+                    })
+                    .collect::<Vec<_>>();
+                writer.write_image_data(&rgba).unwrap();
+                global_index += page.len();
+            }
+        }
+        assert_eq!(global_index, Widget::ALL.len());
     }
 }

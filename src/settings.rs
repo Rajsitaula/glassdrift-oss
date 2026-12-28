@@ -13,12 +13,30 @@ use windows::core::PCWSTR;
 
 pub const MAX_PINS: usize = 8;
 pub const DOCK_SIZE_RANGE: std::ops::RangeInclusive<u8> = 75..=160;
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub enum Appearance {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub enum GlassFinish {
+    #[default]
+    Liquid,
+    Frosted,
+    Solid,
+}
 
 #[derive(Deserialize, Serialize)]
 #[serde(default)]
 pub struct Settings {
     pub version: u32,
+    pub appearance: Appearance,
+    pub glass_finish: GlassFinish,
     pub pins: Vec<App>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub widget_sizes: BTreeMap<String, WidgetSize>,
@@ -36,7 +54,9 @@ pub struct Settings {
     pub recent_documents: Vec<App>,
     pub destinations: Vec<App>,
     pub show_recent_apps: bool,
+    pub clipboard_history: bool,
     pub auto_hide_fullscreen: bool,
+    pub auto_hide_overlap: bool,
     pub sample_backdrop: bool,
     pub reduced_motion: bool,
     pub high_contrast: bool,
@@ -81,6 +101,8 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             version: VERSION,
+            appearance: Appearance::System,
+            glass_finish: GlassFinish::Liquid,
             pins: crate::apps::default_pins(),
             widget_sizes: BTreeMap::new(),
             media_visualizer: Visualizer::default(),
@@ -94,7 +116,9 @@ impl Default for Settings {
             recent_documents: Vec::new(),
             destinations: Vec::new(),
             show_recent_apps: true,
+            clipboard_history: true,
             auto_hide_fullscreen: true,
+            auto_hide_overlap: false,
             sample_backdrop: true,
             reduced_motion: false,
             high_contrast: false,
@@ -143,7 +167,18 @@ impl Settings {
                 return Ok(Self::default());
             }
         };
-        if settings.version != VERSION {
+        if settings.version == 1 {
+            let quick_toggles = crate::widgets::Widget::QuickToggles;
+            if settings.pins.len() < MAX_PINS
+                && !settings
+                    .pins
+                    .iter()
+                    .any(|pin| Widget::of(pin) == Some(quick_toggles))
+            {
+                settings.pins.push(quick_toggles.item());
+            }
+            settings.version = VERSION;
+        } else if settings.version != VERSION {
             return Err(io::Error::other(format!(
                 "{} uses settings version {}, which this build cannot read.",
                 path.display(),
@@ -385,6 +420,26 @@ mod tests {
     }
 
     #[test]
+    fn v1_settings_gain_quick_toggles_once_without_replacing_pins() {
+        let (dir, path) = temp_settings_path("quick-toggles-migration");
+        fs::create_dir_all(&dir).unwrap();
+        let mut settings = Settings::default();
+        settings.pins.truncate(4);
+        settings.version = 1;
+        settings.save(&path).unwrap();
+
+        let loaded = Settings::load(&path).unwrap();
+        assert_eq!(loaded.version, VERSION);
+        assert_eq!(loaded.pins.len(), 5);
+        assert_eq!(
+            Widget::of(loaded.pins.last().unwrap()),
+            Some(Widget::QuickToggles)
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn saved_settings_round_trip_unchanged() {
         let (dir, path) = temp_settings_path("roundtrip");
         let mut settings = Settings {
@@ -396,6 +451,7 @@ mod tests {
             dock_width: Some(62.5),
             show_recent_apps: false,
             auto_hide_fullscreen: false,
+            auto_hide_overlap: true,
             sample_backdrop: false,
             reduced_motion: true,
             high_contrast: true,
@@ -427,6 +483,7 @@ mod tests {
         assert_eq!(reloaded.dock_width, settings.dock_width);
         assert_eq!(reloaded.show_recent_apps, settings.show_recent_apps);
         assert_eq!(reloaded.auto_hide_fullscreen, settings.auto_hide_fullscreen);
+        assert_eq!(reloaded.auto_hide_overlap, settings.auto_hide_overlap);
         assert_eq!(reloaded.sample_backdrop, settings.sample_backdrop);
         assert_eq!(reloaded.reduced_motion, settings.reduced_motion);
         assert_eq!(reloaded.high_contrast, settings.high_contrast);

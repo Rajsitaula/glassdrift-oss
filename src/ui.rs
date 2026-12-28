@@ -24,7 +24,9 @@ use windows::Win32::Foundation::{
     ERROR_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, POINTL, RECT,
     SYSTEMTIME, WPARAM,
 };
-use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
+};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::{DVASPECT_CONTENT, FORMATETC, IDataObject, TYMED_HGLOBAL};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -58,6 +60,7 @@ const AUTO_HIDE_POLL: usize = 9;
 const FILE_SEARCH_DEBOUNCE: usize = 10;
 const LOCAL_WIDGET_TICK: usize = 11;
 const STATS_TICK: usize = 12;
+const WINDOW_OVERLAP_REFRESH: usize = 13;
 const WORKER_POOL_THREADS: usize = 4;
 const ASYNC: u32 = WM_APP + 1;
 const TRAY: u32 = WM_APP + 2;
@@ -264,6 +267,7 @@ struct DockWindow {
     layout: Cell<Layout>,
     has_tooltips: Cell<bool>,
     fullscreen: Cell<bool>,
+    overlapping: Cell<bool>,
     visual: RefCell<Visual>,
     renderer: RefCell<Renderer>,
     sampler: RefCell<glass::Sampler>,
@@ -300,6 +304,7 @@ impl DockWindow {
             layout: Cell::new(layout),
             has_tooltips: Cell::new(false),
             fullscreen: Cell::new(false),
+            overlapping: Cell::new(false),
             visual: RefCell::new(Visual::default()),
             renderer: RefCell::new(Renderer::new()),
             sampler: RefCell::new(glass::Sampler::new()),
@@ -452,6 +457,7 @@ struct Ui {
     recent_documents: RefCell<Vec<App>>,
     recent_query: Cell<bool>,
     file_search: RefCell<file_search::Search>,
+    clipboard_history: RefCell<std::collections::VecDeque<String>>,
     icon_cache: RefCell<HashMap<String, Option<icons::Icon>>>,
     icon_cache_rev: Cell<u64>,
     icon_size: Cell<i32>,
@@ -464,6 +470,8 @@ struct Ui {
     local_inputs_dirty: Cell<bool>,
     local_tick_ms: Cell<u32>,
     refresh_pending: Cell<bool>,
+    overlap_refresh_pending: Cell<bool>,
+    auto_hide_polling: Cell<bool>,
     window_query: Cell<bool>,
     paused: Cell<bool>,
     hotkey: Cell<Option<(Shortcut, i32)>>,
@@ -543,6 +551,7 @@ enum Event {
 }
 
 pub fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    theme::register_fonts();
     let _apartment = apps::Apartment::enter()?;
     // Keep one settings writer per Windows session, including during concurrent startup.
     let (_instance_lock, already_running) = unsafe {
@@ -627,7 +636,7 @@ pub fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
         )?;
         let panel = Panel::new(panel_window, instance, Some(panel_keys))?;
         panel.set_floating(settings.quick_access_position);
-        theme::refresh_system_appearance();
+        theme::configure(settings.appearance, settings.glass_finish);
         let studio = Studio::new(instance, dock, Some(studio_proc))?;
         theme::set_high_contrast(settings.high_contrast || system_high_contrast());
         let calendar = Calendar::new(instance, Some(calendar_proc))?;
@@ -700,6 +709,7 @@ pub fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
             recent_documents: RefCell::new(Vec::new()),
             recent_query: Cell::new(false),
             file_search: RefCell::new(file_search::Search::default()),
+            clipboard_history: RefCell::new(std::collections::VecDeque::new()),
             icon_cache: RefCell::new(HashMap::new()),
             icon_cache_rev: Cell::new(1),
             icon_size: Cell::new(0),
@@ -712,6 +722,8 @@ pub fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
             local_inputs_dirty: Cell::new(true),
             local_tick_ms: Cell::new(0),
             refresh_pending: Cell::new(false),
+            overlap_refresh_pending: Cell::new(false),
+            auto_hide_polling: Cell::new(false),
             window_query: Cell::new(false),
             paused: Cell::new(false),
             hotkey: Cell::new(None),
@@ -729,6 +741,10 @@ pub fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
             last_query: RefCell::new(String::new()),
         });
         STATE.with(|slot| slot.replace(Some(Rc::clone(&app))));
+        if app.settings.borrow().clipboard_history {
+            let _ = windows::Win32::System::DataExchange::AddClipboardFormatListener(app.dock);
+            app.capture_clipboard();
+        }
         app.relayout()?;
         app.add_tray();
         app.update_fullscreen();
@@ -789,6 +805,15 @@ pub fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
             SetWinEventHook(
                 EVENT_OBJECT_LOCATIONCHANGE,
                 EVENT_OBJECT_LOCATIONCHANGE,
+                None,
+                Some(window_event),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            ),
+            SetWinEventHook(
+                EVENT_OBJECT_NAMECHANGE,
+                EVENT_OBJECT_NAMECHANGE,
                 None,
                 Some(window_event),
                 0,
@@ -984,6 +1009,12 @@ impl Ui {
                 Event::Windows(windows, resolved_pins) => {
                     self.window_query.set(false);
                     self.update_running(&windows, &resolved_pins);
+                    self.update_fullscreen();
+                    if self.panel.open.get()
+                        && crate::window_search::query(&self.panel.query()).is_some()
+                    {
+                        self.refresh_rows(true);
+                    }
                     if self.refresh_pending.replace(false) {
                         self.refresh_windows();
                     }
@@ -1529,9 +1560,13 @@ impl Ui {
             }
             self.update_dock_tooltips(&dock);
         }
-        if created_new && self.started_showing.get() {
-            self.update_fullscreen();
-            self.show_dock();
+        if self.started_showing.get() {
+            if created_new || self.settings.borrow().auto_hide_overlap {
+                self.update_fullscreen();
+            }
+            if created_new {
+                self.show_dock();
+            }
         }
         Ok(())
     }
@@ -1997,6 +2032,39 @@ impl Ui {
 
     fn refresh_rows(&self, keep_selection: bool) {
         let raw = self.panel.query();
+        if let Some(query) = crate::clipboard::query(&raw) {
+            let needle = query.to_lowercase();
+            let rows = self
+                .clipboard_history
+                .borrow()
+                .iter()
+                .filter(|text| needle.is_empty() || text.to_lowercase().contains(&needle))
+                .take(9)
+                .cloned()
+                .map(|text| Row::Clipboard { text })
+                .collect::<Vec<_>>();
+            let status = if rows.is_empty() {
+                "No copied text matches."
+            } else {
+                "↑ ↓ Select    Enter Paste    Ctrl+Tab Apps"
+            };
+            self.last_query.replace(raw);
+            self.panel.update_rows(rows, status.into(), keep_selection);
+            return;
+        }
+        if let Some(query) = crate::window_search::query(&raw) {
+            self.queue_file_search(None);
+            let rows =
+                crate::window_search::rows(query, &self.windows.borrow(), &self.index.borrow());
+            let status = if rows.is_empty() {
+                "No open windows match. Ctrl+Tab returns to apps."
+            } else {
+                "↑ ↓ Select    Enter Switch    Ctrl+Tab Apps"
+            };
+            self.last_query.replace(raw);
+            self.panel.update_rows(rows, status.into(), keep_selection);
+            return;
+        }
         let (query, files_only) = file_search::scope(&raw);
         self.queue_file_search(file_search::can_search(query).then_some(query));
         let settings = self.settings.borrow();
@@ -2017,8 +2085,11 @@ impl Ui {
                 }
                 let app = app.with_known_command(&catalog);
                 let app = app.installed_alias(&catalog);
-                if !rows.iter().any(|row| row.app.same_destination(app)) {
-                    rows.push(Row {
+                if !rows
+                    .iter()
+                    .any(|row| row.app().is_some_and(|item| item.same_destination(app)))
+                {
+                    rows.push(Row::App {
                         app: app.clone(),
                         category,
                     });
@@ -2080,8 +2151,11 @@ impl Ui {
                 } else {
                     "App"
                 };
-                if !rows.iter().any(|row| row.app.same_destination(&app)) {
-                    rows.push(Row { app, category });
+                if !rows
+                    .iter()
+                    .any(|row| row.app().is_some_and(|item| item.same_destination(&app)))
+                {
+                    rows.push(Row::App { app, category });
                 }
             }
         }
@@ -2089,15 +2163,56 @@ impl Ui {
         if let file_search::Results::Ready(files) = &file_search.results {
             let indexed_rows = files
                 .iter()
-                .filter(|file| !rows.iter().any(|row| row.app.same_destination(file)))
+                .filter(|file| {
+                    !rows
+                        .iter()
+                        .any(|row| row.app().is_some_and(|item| item.same_destination(file)))
+                })
                 .take(9)
-                .map(|file| Row {
+                .map(|file| Row::App {
                     app: file.clone(),
                     category: "File",
                 })
                 .collect::<Vec<_>>();
             let insertion = rows.len().min(3);
             rows.splice(insertion..insertion, indexed_rows);
+        }
+        if !files_only
+            && !query.trim().is_empty()
+            && let Some(value) = crate::calculator::eval(query, false).map(crate::calculator::show)
+        {
+            rows.insert(
+                0,
+                Row::Calculation {
+                    expression: query.trim().into(),
+                    value,
+                },
+            );
+        }
+        if !files_only && !query.trim().is_empty() {
+            if let Some((engine, url)) = crate::web_search::shortcut(query) {
+                rows.insert(
+                    0,
+                    Row::App {
+                        app: apps::action(
+                            &format!(
+                                "Search {engine} for {}",
+                                query.split_once(' ').map_or("", |(_, terms)| terms.trim())
+                            ),
+                            &url,
+                        ),
+                        category: "Web search",
+                    },
+                );
+            } else if let Some(url) = crate::web_search::address(query) {
+                rows.insert(
+                    0,
+                    Row::App {
+                        app: apps::action(&format!("Open {url}"), &url),
+                        category: "Web address",
+                    },
+                );
+            }
         }
         rows.truncate(9);
         let status = match &file_search.results {
@@ -2117,7 +2232,13 @@ impl Ui {
                 "App index unavailable. Try Refresh app index."
             }
             _ if rows.is_empty() => "No matching apps or indexed files.",
-            _ => "↑ ↓ Select    Enter Open    Ctrl+P Pin    files: Files only",
+            _ if rows
+                .iter()
+                .any(|row| matches!(row, Row::Calculation { .. })) =>
+            {
+                "↑ ↓ Select    Enter Paste result    Ctrl+Tab Windows"
+            }
+            _ => "↑ ↓ Select    Enter Open    Ctrl+P Pin    Ctrl+Tab Windows",
         };
         drop(file_search);
         drop(settings);
@@ -2235,8 +2356,54 @@ impl Ui {
         }
     }
 
+    fn open_window_switcher(&self) {
+        if !self.panel.open.get() {
+            self.open_panel(false);
+        }
+        self.panel.set_query("windows: ");
+        self.refresh_rows(false);
+        self.refresh_windows();
+    }
+
+    fn toggle_window_switcher(&self) {
+        if crate::window_search::query(&self.panel.query()).is_some() {
+            self.panel.reset_query();
+            self.refresh_rows(false);
+        } else {
+            self.open_window_switcher();
+        }
+    }
+
     fn open_selection(&self) {
         self.finish_search();
+        if let Some(window) = self.panel.selected_window() {
+            if apps::activate(&window, false) {
+                self.dismiss_panel(false, false);
+            } else {
+                self.refresh_windows();
+            }
+            return;
+        }
+        if let Some(text) = self.panel.selected_clipboard_text() {
+            let prior = self.panel.prior.get();
+            if !crate::clipboard::write_text(self.dock, &text) {
+                self.message(
+                    "Clipboard busy",
+                    "Windows did not let GlassDrift update the clipboard. Try again.",
+                );
+                return;
+            }
+            self.dismiss_panel(false, false);
+            if !prior.is_invalid() && unsafe { SetForegroundWindow(prior).as_bool() } {
+                unsafe {
+                    keybd_event(VK_CONTROL.0 as u8, 0, KEYBD_EVENT_FLAGS(0), 0);
+                    keybd_event(b'V', 0, KEYBD_EVENT_FLAGS(0), 0);
+                    keybd_event(b'V', 0, KEYEVENTF_KEYUP, 0);
+                    keybd_event(VK_CONTROL.0 as u8, 0, KEYEVENTF_KEYUP, 0);
+                }
+            }
+            return;
+        }
         if let Some(app) = self.panel.selected() {
             if matches!(&app.target, apps::Target::Action(uri) if uri == "glassdrift:widget-picker")
             {
@@ -2251,6 +2418,26 @@ impl Ui {
     fn finish_search(&self) {
         if self.panel.query() != *self.last_query.borrow() {
             self.refresh_rows(false);
+        }
+    }
+
+    fn capture_clipboard(&self) {
+        if !self.settings.borrow().clipboard_history {
+            return;
+        }
+        let Some(text) = crate::clipboard::read_text(self.dock) else {
+            return;
+        };
+        let mut history = self.clipboard_history.borrow_mut();
+        if history.front() == Some(&text) {
+            return;
+        }
+        history.retain(|item| item != &text);
+        history.push_front(text);
+        history.truncate(20);
+        drop(history);
+        if crate::clipboard::query(&self.panel.query()).is_some() {
+            self.refresh_rows(true);
         }
     }
 
@@ -3062,6 +3249,7 @@ impl Ui {
         self.hide_preview();
         let entries = [
             (1, "Quick access", false),
+            (7, "Switch windows", false),
             (2, "Widgets", false),
             (3, "Settings", false),
             (
@@ -3091,6 +3279,7 @@ impl Ui {
         }
         match self.popup(self.active_dock().hwnd, point, &entries) {
             1 => self.open_panel(false),
+            7 => self.open_window_switcher(),
             2 => self.show_studio(Page::Widgets),
             3 => self.show_studio(Page::Settings),
             4 => {
@@ -3254,17 +3443,65 @@ impl Ui {
                         *value = (i16::from(*value) + step).clamp(low, high) as u8;
                     }
                     studio::SAMPLE => settings.sample_backdrop = !settings.sample_backdrop,
+                    studio::APPEARANCE => {
+                        settings.appearance = match settings.appearance {
+                            crate::settings::Appearance::System => {
+                                crate::settings::Appearance::Light
+                            }
+                            crate::settings::Appearance::Light => crate::settings::Appearance::Dark,
+                            crate::settings::Appearance::Dark => {
+                                crate::settings::Appearance::System
+                            }
+                        }
+                    }
+                    studio::FINISH => {
+                        settings.glass_finish = match settings.glass_finish {
+                            crate::settings::GlassFinish::Liquid => {
+                                crate::settings::GlassFinish::Frosted
+                            }
+                            crate::settings::GlassFinish::Frosted => {
+                                crate::settings::GlassFinish::Solid
+                            }
+                            crate::settings::GlassFinish::Solid => {
+                                crate::settings::GlassFinish::Liquid
+                            }
+                        }
+                    }
                     studio::MOTION => settings.reduced_motion = !settings.reduced_motion,
                     studio::CONTRAST => settings.high_contrast = !settings.high_contrast,
                     studio::RECENT => settings.show_recent_apps = !settings.show_recent_apps,
                     studio::AUTO_HIDE => {
                         settings.auto_hide_fullscreen = !settings.auto_hide_fullscreen
                     }
+                    studio::AUTO_HIDE_OVERLAP => {
+                        settings.auto_hide_overlap = !settings.auto_hide_overlap;
+                    }
+                    studio::CLIPBOARD => settings.clipboard_history = !settings.clipboard_history,
                     studio::RESTORE => settings.hidden_apps.clear(),
                     studio::AUTO_WIDTH => settings.dock_width = None,
                     _ => return,
                 }
             }
+        }
+        if id == studio::CLIPBOARD {
+            if self.settings.borrow().clipboard_history {
+                unsafe {
+                    let _ =
+                        windows::Win32::System::DataExchange::AddClipboardFormatListener(self.dock);
+                }
+                self.capture_clipboard();
+            } else {
+                unsafe {
+                    let _ = windows::Win32::System::DataExchange::RemoveClipboardFormatListener(
+                        self.dock,
+                    );
+                }
+                self.clipboard_history.borrow_mut().clear();
+            }
+        }
+        {
+            let settings = self.settings.borrow();
+            theme::configure(settings.appearance, settings.glass_finish);
         }
         self.update_studio();
         if id == studio::CONTRAST {
@@ -3278,7 +3515,7 @@ impl Ui {
         }
         self.save();
         self.rebuild_dock();
-        if id == studio::AUTO_HIDE {
+        if matches!(id, studio::AUTO_HIDE | studio::AUTO_HIDE_OVERLAP) {
             self.update_fullscreen();
             self.show_dock();
         }
@@ -3585,10 +3822,7 @@ impl Ui {
                 self.launch(apps::action("Task Manager", "taskmgr.exe"));
             }
             Widget::QuickToggles => {
-                self.launch(apps::action(
-                    "Network & Internet",
-                    "ms-settings:network-wifi",
-                ));
+                crate::widget_data::system::open_windows_quick_settings();
             }
             Widget::DoNotDisturb | Widget::Notifications => {
                 self.launch(apps::action("Notifications", "ms-settings:notifications"));
@@ -5261,32 +5495,51 @@ impl Ui {
         }
     }
 
+    fn hide_modes(&self) -> (bool, bool) {
+        let settings = self.settings.borrow();
+        (settings.auto_hide_fullscreen, settings.auto_hide_overlap)
+    }
+
+    fn dock_should_hide(dock: &DockWindow, (fullscreen, overlap): (bool, bool)) -> bool {
+        (fullscreen && dock.fullscreen.get()) || (overlap && dock.overlapping.get())
+    }
+
     fn show_dock(&self) {
         let paused = self.paused.get();
-        let auto_hide = self.settings.borrow().auto_hide_fullscreen;
+        let mode = self.hide_modes();
         for dock in self.docks_snapshot() {
-            let hidden_for_fullscreen = dock.fullscreen.get() && auto_hide;
-            self.set_dock_window_visible(&dock, !paused && !hidden_for_fullscreen);
+            self.set_dock_window_visible(&dock, !paused && !Self::dock_should_hide(&dock, mode));
         }
         self.sync_auto_hide_timer();
     }
 
     fn sync_auto_hide_timer(&self) {
-        let any_fullscreen = self
+        let mode = self.hide_modes();
+        let any_obstructed = self
             .docks_snapshot()
             .iter()
-            .any(|dock| dock.fullscreen.get());
-        let active = should_poll_auto_hide(
-            self.paused.get(),
-            self.settings.borrow().auto_hide_fullscreen,
-            any_fullscreen,
-        );
+            .any(|dock| Self::dock_should_hide(dock, mode));
+        let active = should_poll_auto_hide(self.paused.get(), mode.0 || mode.1, any_obstructed);
+        if self.auto_hide_polling.get() == active {
+            return;
+        }
         unsafe {
             if active {
-                SetTimer(Some(self.dock), AUTO_HIDE_POLL, 70, None);
+                self.auto_hide_polling
+                    .set(SetTimer(Some(self.dock), AUTO_HIDE_POLL, 70, None) != 0);
             } else {
                 let _ = KillTimer(Some(self.dock), AUTO_HIDE_POLL);
+                self.auto_hide_polling.set(false);
             }
+        }
+    }
+
+    fn schedule_overlap_refresh(&self) {
+        if !self.overlap_refresh_pending.replace(true)
+            && unsafe { SetTimer(Some(self.dock), WINDOW_OVERLAP_REFRESH, 35, None) } == 0
+        {
+            self.overlap_refresh_pending.set(false);
+            self.update_fullscreen();
         }
     }
 
@@ -5344,13 +5597,8 @@ impl Ui {
     }
 
     fn auto_hide_poll(&self) {
-        if self.paused.get() || !self.settings.borrow().auto_hide_fullscreen {
-            self.sync_auto_hide_timer();
-            return;
-        }
-        self.update_fullscreen();
-        let docks = self.docks_snapshot();
-        if !docks.iter().any(|dock| dock.fullscreen.get()) {
+        let mode = self.hide_modes();
+        if self.paused.get() || !(mode.0 || mode.1) {
             self.sync_auto_hide_timer();
             return;
         }
@@ -5360,13 +5608,16 @@ impl Ui {
             monitor_info(unsafe { MonitorFromPoint(pointer, MONITOR_DEFAULTTONULL) })
                 .map(|info| info.rcMonitor);
         let capture = unsafe { GetCapture() };
-        for dock in &docks {
-            if !dock.fullscreen.get() {
+        let focused = unsafe { GetFocus() };
+        for dock in self.docks_snapshot() {
+            if !Self::dock_should_hide(&dock, mode) {
                 continue;
             }
             let visible = unsafe { IsWindowVisible(dock.hwnd).as_bool() };
             let held_open = visible
                 && (capture == dock.hwnd
+                    || focused == dock.hwnd
+                    || (self.panel.open.get() && self.panel_dock.get() == Some(dock.hwnd))
                     || (self.tray_flyout.visible() && self.tray_dock.get() == Some(dock.hwnd))
                     || (self.media_panel.visible() && self.media_dock.get() == Some(dock.hwnd))
                     || (self.hover_dock.get() == Some(dock.hwnd)
@@ -5378,69 +5629,60 @@ impl Ui {
             let revealed = pointer_monitor.is_some_and(|monitor| {
                 pointer_reveals_dock(pointer, dock.dock_rect(), monitor, visible)
             });
-            self.set_dock_window_visible(dock, held_open || revealed);
+            self.set_dock_window_visible(&dock, held_open || revealed);
         }
     }
 
     fn reveal_dock(&self) {
         self.paused.set(false);
-        for dock in self.docks_snapshot() {
-            dock.fullscreen.set(false);
-        }
         self.rebuild_dock();
         self.show_dock();
+        self.set_dock_window_visible(&self.active_dock(), true);
     }
 
     fn update_fullscreen(&self) {
-        unsafe {
-            let foreground = GetForegroundWindow();
-            if foreground.is_invalid() {
-                return;
-            }
-            let mut pid = 0;
-            GetWindowThreadProcessId(foreground, Some(&mut pid));
-            if pid == std::process::id() {
-                return;
-            }
-            let window_state = |window: HWND| -> Option<(RECT, bool)> {
-                let mut rect = RECT::default();
-                (is_foreign_application(window)
-                    && !IsIconic(window).as_bool()
-                    && GetWindowRect(window, &mut rect).is_ok())
-                .then(|| (rect, IsZoomed(window).as_bool()))
-            };
-            let foreground_state = window_state(foreground);
-            let owner = GetAncestor(foreground, GA_ROOTOWNER);
-            let owner_state = (owner != foreground).then(|| window_state(owner)).flatten();
+        let (hide_fullscreen, hide_overlap) = self.hide_modes();
+        if !hide_fullscreen && !hide_overlap {
+            return;
+        }
 
-            let mut any_changed = false;
-            for dock in self.docks_snapshot() {
-                let dock_rect = dock.dock_rect();
-                let center = POINT {
-                    x: dock_rect.left + (dock_rect.right - dock_rect.left) / 2,
-                    y: dock_rect.top + (dock_rect.bottom - dock_rect.top) / 2,
-                };
-                let (work, monitor) =
-                    monitor_info(MonitorFromPoint(center, MONITOR_DEFAULTTONEAREST)).map_or_else(
-                        || (dock.work.get(), dock.monitor.get()),
-                        |info| (info.rcWork, info.rcMonitor),
-                    );
-                let covers = [foreground_state, owner_state].into_iter().flatten().any(
-                    |(rect, maximized)| {
-                        window_covers_dock(rect, maximized, dock_rect, work, monitor)
-                    },
-                );
-                if dock.fullscreen.replace(covers) != covers {
-                    any_changed = true;
-                }
+        let overlap_frames: Vec<_> = if hide_overlap {
+            self.windows
+                .borrow()
+                .iter()
+                .filter_map(window_overlap_frame)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let fullscreen_frames = hide_fullscreen.then(foreground_window_frames).flatten();
+        let mut visibility_changed = false;
+        for dock in self.docks_snapshot() {
+            let previous = Self::dock_should_hide(&dock, (hide_fullscreen, hide_overlap));
+            let rect = dock.dock_rect();
+            let monitor = dock.monitor.get();
+            if let Some(frames) = fullscreen_frames {
+                dock.fullscreen
+                    .set(frames.into_iter().flatten().any(|(bounds, maximized)| {
+                        window_covers_dock(bounds, maximized, rect, dock.work.get(), monitor)
+                    }));
+            } else if !hide_fullscreen {
+                dock.fullscreen.set(false);
             }
-            if any_changed {
-                self.show_dock();
-                self.capture_backdrops(true);
-            } else {
-                self.sync_auto_hide_timer();
+            dock.overlapping
+                .set(overlap_frames.iter().any(|&(bounds, maximized_on)| {
+                    window_reaches_dock(bounds, maximized_on, rect, monitor)
+                }));
+            let hidden = Self::dock_should_hide(&dock, (hide_fullscreen, hide_overlap));
+            if previous != hidden {
+                self.set_dock_window_visible(&dock, !self.paused.get() && !hidden);
+                visibility_changed = true;
             }
         }
+        if visibility_changed {
+            self.capture_backdrops(true);
+        }
+        self.sync_auto_hide_timer();
     }
 }
 
@@ -5575,6 +5817,81 @@ fn is_foreign_application(hwnd: HWND) -> bool {
                 "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
             )
     }
+}
+
+fn foreground_window_frames() -> Option<[Option<(RECT, bool)>; 2]> {
+    unsafe {
+        let foreground = GetForegroundWindow();
+        if foreground.is_invalid() {
+            return None;
+        }
+        let mut pid = 0;
+        GetWindowThreadProcessId(foreground, Some(&mut pid));
+        if pid == std::process::id() {
+            return None;
+        }
+        let frame = |window: HWND| {
+            let mut rect = RECT::default();
+            (is_foreign_application(window)
+                && !IsIconic(window).as_bool()
+                && GetWindowRect(window, &mut rect).is_ok())
+            .then(|| (rect, IsZoomed(window).as_bool()))
+        };
+        let owner = GetAncestor(foreground, GA_ROOTOWNER);
+        Some([
+            frame(foreground),
+            (owner != foreground).then(|| frame(owner)).flatten(),
+        ])
+    }
+}
+
+// Adapted from Smooth's overlap detection (GPL-3.0-only). See THIRD_PARTY_NOTICES.md.
+fn window_overlap_frame(window: &OpenWindow) -> Option<(RECT, Option<RECT>)> {
+    let hwnd = HWND(window.handle as *mut _);
+    unsafe {
+        let mut pid = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid != window.pid || !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return None;
+        }
+        let mut cloaked = 0u32;
+        let _ = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, (&mut cloaked as *mut u32).cast(), 4);
+        if cloaked != 0 {
+            return None;
+        }
+
+        // DWM bounds exclude invisible resize borders.
+        let mut bounds = RECT::default();
+        if DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&mut bounds as *mut RECT).cast(),
+            std::mem::size_of::<RECT>() as u32,
+        )
+        .is_err()
+            && GetWindowRect(hwnd, &mut bounds).is_err()
+        {
+            return None;
+        }
+        let maximized_on = IsZoomed(hwnd)
+            .as_bool()
+            .then(|| {
+                monitor_info(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST))
+                    .map(|monitor| monitor.rcMonitor)
+            })
+            .flatten();
+        Some((bounds, maximized_on))
+    }
+}
+
+fn window_reaches_dock(
+    bounds: RECT,
+    maximized_on: Option<RECT>,
+    dock: RECT,
+    monitor: RECT,
+) -> bool {
+    // A maximized frame can extend across an adjoining display by a few pixels.
+    maximized_on.is_none_or(|source| source == monitor) && dock_on_monitor(bounds, dock)
 }
 
 fn window_fills_display(window: RECT, work_area: RECT, monitor: RECT, maximized: bool) -> bool {
@@ -5863,7 +6180,12 @@ unsafe extern "system" fn window_event(
         && let Some(app) = state()
     {
         if event == EVENT_OBJECT_LOCATIONCHANGE {
-            if hwnd == unsafe { GetForegroundWindow() } {
+            let foreground = hwnd == unsafe { GetForegroundWindow() };
+            if app.settings.borrow().auto_hide_overlap {
+                if foreground || app.running_handles.borrow().contains(&(hwnd.0 as isize)) {
+                    app.schedule_overlap_refresh();
+                }
+            } else if foreground {
                 app.update_fullscreen();
             }
             return;
@@ -5995,6 +6317,7 @@ unsafe extern "system" fn dock_proc(
                     app.open_panel(true);
                 }
             }
+            message if message == crate::clipboard::UPDATE_MESSAGE => app.capture_clipboard(),
             WM_TIMER if wparam.0 == ANIMATION => {
                 crate::perf::record_timer(crate::perf::TimerKind::DockAnimate);
                 app.animate();
@@ -6042,6 +6365,13 @@ unsafe extern "system" fn dock_proc(
                     let _ = KillTimer(Some(hwnd), WINDOW_REFRESH);
                 }
                 app.refresh_windows();
+            }
+            WM_TIMER if wparam.0 == WINDOW_OVERLAP_REFRESH => {
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), WINDOW_OVERLAP_REFRESH);
+                }
+                app.overlap_refresh_pending.set(false);
+                app.update_fullscreen();
             }
             WM_TIMER if wparam.0 == AUTO_HIDE_POLL => {
                 crate::perf::record_timer(crate::perf::TimerKind::DockAutoHide);
@@ -6634,6 +6964,12 @@ unsafe extern "system" fn panel_keys(
                 x if x == VK_RETURN.0 => app.open_selection(),
                 x if x == VK_UP.0 => app.panel.navigate(-1),
                 x if x == VK_DOWN.0 => app.panel.navigate(1),
+                x if x == VK_TAB.0 && unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0 => {
+                    app.toggle_window_switcher();
+                    unsafe {
+                        let _ = SetFocus(Some(app.panel.edit));
+                    }
+                }
                 x if x == VK_TAB.0 => unsafe {
                     let _ = SetFocus(Some(if hwnd == app.panel.edit {
                         app.panel.list
@@ -7095,6 +7431,46 @@ mod dock_visibility_tests {
             }),
             Some(33)
         );
+    }
+
+    #[test]
+    fn overlapping_windows_hide_only_the_dock_the_visible_frame_reaches() {
+        let left = RECT {
+            left: -1000,
+            top: 0,
+            right: 0,
+            bottom: 800,
+        };
+        let right = RECT {
+            left: 0,
+            top: 0,
+            right: 1000,
+            bottom: 800,
+        };
+        let dock = RECT {
+            left: 0,
+            top: 720,
+            right: 600,
+            bottom: 790,
+        };
+        let window = RECT {
+            left: -600,
+            top: 100,
+            right: 400,
+            bottom: 750,
+        };
+        assert!(window_reaches_dock(window, None, dock, right));
+        assert!(window_reaches_dock(window, Some(right), dock, right));
+        assert!(!window_reaches_dock(window, Some(left), dock, right));
+        assert!(!window_reaches_dock(
+            RECT {
+                bottom: dock.top,
+                ..window
+            },
+            None,
+            dock,
+            right
+        ));
     }
 
     #[test]

@@ -64,6 +64,7 @@ New-Item -ItemType Directory -Path "$stage/licenses", "$stage/scripts" -Force | 
 try {
     Copy-Item -LiteralPath "target/$target/release/glassdrift.exe", 'LICENSE', 'THIRD_PARTY_NOTICES.md' -Destination $stage
     Copy-Item -LiteralPath 'scripts/claude-usage.ps1' -Destination "$stage/scripts"
+    Copy-Item -LiteralPath 'assets/fonts/poppins/OFL.txt' -Destination "$stage/licenses/Poppins-OFL.txt"
     $iconNotices = @('NOTICE.md', 'lucide/LICENSE', 'lobe/LICENSE', 'simple-icons/LICENSE.md', 'simple-icons/DISCLAIMER.md')
     foreach ($notice in $iconNotices) {
         $destination = Join-Path "$stage/licenses/widget-icons" $notice

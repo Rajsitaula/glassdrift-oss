@@ -1,5 +1,7 @@
 # Privacy and local data
 
+Clipboard history is enabled by default. GlassDrift keeps up to 20 copied text items in memory and respects Windows clipboard history exclusion flags. Turn off clipboard history in Dock Settings to clear the list and stop collection. Selecting a result in `clips:` replaces the Windows clipboard and pastes the text into the previous app.
+
 The dock, launcher, previews and core system widgets work locally. GlassDrift does not send telemetry. Windows provides app discovery, search results, window thumbnails, media sessions, and audio levels. Live glass samples pixels in memory. Turn off **Sample dock glass** if you prefer a static dock background.
 
 Optional widgets and wallpaper searches contact their providers directly. Location, search terms, account identifiers and credentials are sent when the corresponding integration needs them. Local AI usage widgets read the provider-specific local usage files. Remote integrations are opt-in through settings or adding a widget. See the provider's terms for its handling of requests.

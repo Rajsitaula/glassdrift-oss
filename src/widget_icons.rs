@@ -129,6 +129,7 @@ icons! {
     Previous => "glass/previous.svg",
     Next => "glass/next.svg",
     GlassDrift => "glass/glassdrift.svg",
+    Calculator => "glass/calculator.svg",
 }
 
 pub(crate) const TREE_CACHE_CAP: usize = 48;

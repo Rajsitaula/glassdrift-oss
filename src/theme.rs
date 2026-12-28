@@ -18,7 +18,32 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{PCWSTR, w};
 
 /// The one typeface used by every GlassDrift window.
-pub const FONT_FACE: PCWSTR = w!("Segoe UI Variable Text");
+pub const FONT_FACE: PCWSTR = w!("Poppins");
+
+static FONT_RESOURCES: std::sync::OnceLock<Vec<isize>> = std::sync::OnceLock::new();
+
+/// Register bundled Poppins faces for this process without installing anything
+/// into Windows. Keep the backing bytes and GDI registrations for the app life.
+pub fn register_fonts() {
+    FONT_RESOURCES.get_or_init(|| {
+        let faces: [&[u8]; 3] = [
+            include_bytes!("../assets/fonts/poppins/Poppins-Regular.ttf"),
+            include_bytes!("../assets/fonts/poppins/Poppins-SemiBold.ttf"),
+            include_bytes!("../assets/fonts/poppins/Poppins-Bold.ttf"),
+        ];
+        faces
+            .iter()
+            .filter_map(|bytes| {
+                let mut count = 0u32;
+                let count_ptr = std::ptr::from_mut(&mut count).cast_const();
+                let handle = unsafe {
+                    AddFontMemResourceEx(bytes.as_ptr().cast(), bytes.len() as u32, None, count_ptr)
+                };
+                (!handle.0.is_null() && count > 0).then_some(handle.0 as usize as isize)
+            })
+            .collect()
+    });
+}
 
 /// The type scale, in logical pixels.
 pub const TITLE: i32 = 24;
@@ -27,12 +52,37 @@ pub const BODY: i32 = 14;
 pub const CAPTION: i32 = 12;
 
 static DARK: AtomicBool = AtomicBool::new(false);
+static APPEARANCE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static FINISH: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
-pub fn refresh_system_appearance() {
-    DARK.store(
-        crate::widget_data::system::read_light_theme() == Some(false),
+pub fn configure(appearance: crate::settings::Appearance, finish: crate::settings::GlassFinish) {
+    APPEARANCE.store(
+        match appearance {
+            crate::settings::Appearance::System => 0,
+            crate::settings::Appearance::Light => 1,
+            crate::settings::Appearance::Dark => 2,
+        },
         Ordering::Relaxed,
     );
+    FINISH.store(
+        match finish {
+            crate::settings::GlassFinish::Liquid => 0,
+            crate::settings::GlassFinish::Frosted => 1,
+            crate::settings::GlassFinish::Solid => 2,
+        },
+        Ordering::Relaxed,
+    );
+    crate::glass::set_finish(FINISH.load(Ordering::Relaxed));
+    refresh_system_appearance();
+}
+
+pub fn refresh_system_appearance() {
+    let dark = match APPEARANCE.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => crate::widget_data::system::read_light_theme() == Some(false),
+    };
+    DARK.store(dark, Ordering::Relaxed);
 }
 
 pub fn is_dark() -> bool {
@@ -153,8 +203,7 @@ impl Palette {
     }
 }
 
-/// Creates the app font. Only the weights Segoe UI really has are used, so
-/// text looks the same from one window to the next.
+/// Creates the app font using the bundled Poppins family.
 pub fn font(height: i32, weight: i32) -> HFONT {
     let weight = match weight {
         ..500 => 400,
@@ -192,17 +241,37 @@ pub fn frost(sample: Option<[u8; 3]>, horizontal: f32, vertical: f32) -> [u8; 3]
 }
 
 pub fn dark_glass(color: [u8; 3]) -> [u8; 3] {
-    glass::mix([13, 23, 38], color, 0.22)
+    let veil = match FINISH.load(Ordering::Relaxed) {
+        1 => 0.38,
+        2 => 0.0,
+        _ => 0.22,
+    };
+    if veil == 0.0 {
+        color
+    } else {
+        glass::mix([13, 23, 38], color, veil)
+    }
 }
 
 /// How much of a surface colour covers the glass behind it.
 fn coverage(fill: COLORREF, palette: &Palette) -> f32 {
+    if FINISH.load(Ordering::Relaxed) == 2 {
+        return 1.0;
+    }
     if palette.high {
         1.0
     } else if fill == palette.card {
-        0.46
+        if FINISH.load(Ordering::Relaxed) == 1 {
+            0.76
+        } else {
+            0.46
+        }
     } else if fill == palette.control || fill == palette.header {
-        0.62
+        if FINISH.load(Ordering::Relaxed) == 1 {
+            0.88
+        } else {
+            0.62
+        }
     } else if fill == palette.preview {
         0.44
     } else {

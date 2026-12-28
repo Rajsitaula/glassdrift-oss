@@ -354,7 +354,7 @@ impl App {
 
 pub fn default_pins() -> Vec<App> {
     let system = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
-    vec![
+    let mut pins = vec![
         App {
             name: "File Explorer".into(),
             target: Target::Path {
@@ -366,7 +366,11 @@ pub fn default_pins() -> Vec<App> {
         },
         packaged("Notepad", "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App"),
         packaged("Paint", "Microsoft.Paint_8wekyb3d8bbwe!App"),
-    ]
+    ];
+    pins.push(crate::widgets::Widget::SystemMonitor.item());
+    pins.push(crate::widgets::Widget::AiLimits.item());
+    pins.push(crate::widgets::Widget::QuickToggles.item());
+    pins
 }
 
 fn packaged(name: &str, id: &str) -> App {
@@ -1319,5 +1323,22 @@ mod tests {
             pins[0].location(),
             Some(format!(r"{expected_root}\explorer.exe").as_str())
         );
+    }
+
+    #[test]
+    fn first_run_pins_resource_and_ai_limits_widgets() {
+        let pins = default_pins();
+        assert!(
+            pins.iter().any(|app| crate::widgets::Widget::of(app)
+                == Some(crate::widgets::Widget::SystemMonitor))
+        );
+        assert!(
+            pins.iter().any(
+                |app| crate::widgets::Widget::of(app) == Some(crate::widgets::Widget::AiLimits)
+            )
+        );
+        assert!(pins.iter().any(
+            |app| crate::widgets::Widget::of(app) == Some(crate::widgets::Widget::QuickToggles)
+        ));
     }
 }

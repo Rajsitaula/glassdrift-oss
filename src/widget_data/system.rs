@@ -610,6 +610,11 @@ pub fn open_windows_quick_menu() {
     send_win_chord(Some(b'X'));
 }
 
+/// Opens the native Windows 11 Quick Settings flyout (`Win+A`).
+pub fn open_windows_quick_settings() {
+    send_win_chord(Some(b'A'));
+}
+
 pub fn toggle_show_desktop() {
     use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
     use windows::Win32::UI::Shell::{IShellDispatch4, Shell};

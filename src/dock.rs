@@ -1414,6 +1414,221 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "renders a full-width README dock preview with synthetic data"]
+    fn render_full_dock_demo_frames() {
+        use crate::{
+            ai_usage::Metric,
+            status::{Battery, Reading},
+            widgets::{Visualizer, Widgets},
+        };
+        use std::io::BufWriter;
+
+        crate::theme::register_fonts();
+        let output =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/previews/dock-demo");
+        std::fs::create_dir_all(&output).unwrap();
+        let display = RECT {
+            left: 0,
+            top: 0,
+            right: 1600,
+            bottom: 900,
+        };
+        let kinds = [
+            Widget::SystemMonitor,
+            Widget::AiLimits,
+            Widget::NowPlaying,
+            Widget::WeatherDetails,
+            Widget::Todos,
+        ];
+        let widths = [53.0, 53.0, 53.0, 232.0, 232.0, 164.0, 164.0, 164.0];
+        let layout = Layout::new(
+            display,
+            96,
+            100,
+            Some(90.0),
+            &widths,
+            [widths.len(), 0],
+            true,
+        );
+        let widgets = Widgets::default();
+        let icons = [
+            widget_demo_icon(WidgetIcon::Grid, 40, [224, 237, 255]),
+            widget_demo_icon(WidgetIcon::Calendar, 40, [255, 255, 255]),
+            widget_demo_icon(WidgetIcon::SlidersHorizontal, 40, [255, 255, 255]),
+            widget_demo_icon(WidgetIcon::Cpu, 40, [255, 255, 255]),
+            widget_demo_icon(WidgetIcon::Sparkles, 40, [255, 255, 255]),
+            widget_demo_icon(WidgetIcon::Media, 40, [255, 255, 255]),
+            widget_demo_icon(WidgetIcon::CloudSun, 40, [255, 255, 255]),
+            widget_demo_icon(WidgetIcon::ListChecks, 40, [255, 255, 255]),
+        ];
+        let mut renderer = Renderer::new();
+        for frame_index in 0..4usize {
+            let mut views =
+                kinds.map(|kind| widgets.view(kind, Visualizer::Off, Default::default()));
+            views[0].resources = crate::local_metrics::ResourceUsage {
+                cpu: Some([41, 76, 34, 52][frame_index]),
+                gpu: Some([63, 35, 71, 48][frame_index]),
+                memory: Some([78, 83, 75, 80][frame_index]),
+            };
+            views[0].value = "CPU 41%".into();
+            views[0].detail = "GPU 63%  ·  RAM 78%".into();
+            views[1].usage = Some(Ok(vec![
+                Metric::with_percent(
+                    "Codex",
+                    ["84%", "82%", "79%", "76%"][frame_index].into(),
+                    "Resets in 2h",
+                    [84, 82, 79, 76][frame_index],
+                ),
+                Metric::with_percent("Claude", "61%".into(), "Resets tomorrow", 61),
+                Metric::with_percent("Gemini", "38%".into(), "Resets in 4h", 38),
+            ]));
+            views[1].value = "AI plan usage".into();
+            views[2].value = "Northern Lights".into();
+            views[2].media_artist = "The Quiet Hours".into();
+            views[2].media_controls = true;
+            views[2].active = true;
+            views[2].audio = crate::audio_visualizer::Frame::SILENCE;
+            views[3].value = "17°".into();
+            views[3].weather_display = "17°".into();
+            views[3].weather_place = "Demo City".into();
+            views[3].weather_condition = "Partly cloudy".into();
+            views[4].todos_open = 2;
+            views[4].todos_total = 4;
+            views[4].todos_next = "Review the project plan".into();
+            let entries = (0..widths.len())
+                .map(|index| EntryFrame {
+                    icon: Some(&icons[index]),
+                    indicator: match index {
+                        0 => Indicator::Running,
+                        1 => Indicator::Active,
+                        2 => Indicator::Running,
+                        _ => Indicator::Hidden,
+                    },
+                    widget: (index >= 3).then(|| views[index - 3].clone()),
+                })
+                .collect::<Vec<_>>();
+            let weather = "17°";
+            let condition = "Partly cloudy";
+            let battery = Battery {
+                level: Some(78),
+                charging: true,
+                plugged: true,
+            };
+            let status = Reading {
+                battery,
+                wave: 0.62,
+                weekday: "Thursday",
+                date: "May 14".into(),
+                time: "4:29".into(),
+                meridiem: "PM",
+                weather,
+                condition: Some(condition),
+            };
+            let mut visual = Visual::default();
+            let hover_index = [None, Some(3), Some(4), Some(5)][frame_index];
+            if let Some(index) = hover_index {
+                visual.hover = Some(Item::Pin(index));
+                visual.current[index] = 1.0;
+            }
+            let material = Material {
+                scale: 1.0,
+                contrast: false,
+                opacity: 88,
+                tint: 72,
+            };
+            let frame = Frame {
+                layout,
+                material,
+                backdrop: None,
+                visual: &visual,
+                items: &entries,
+                icon_size: 29,
+                panel_open: false,
+                editing: false,
+                status,
+            };
+            let _ = renderer.draw(HWND::default(), frame);
+            let dock = renderer.dib.as_mut().unwrap();
+            let canvas_width = 1600usize;
+            let canvas_height = 460usize;
+            let mut background = vec![0u32; canvas_width * canvas_height];
+            for y in 0..canvas_height {
+                for x in 0..canvas_width {
+                    let hx = x as f32 / canvas_width as f32;
+                    let hy = y as f32 / canvas_height as f32;
+                    let glow = |cx: f32, cy: f32, radius: f32, amount: f32| {
+                        (1.0 - (((hx - cx).powi(2) + (hy - cy).powi(2)).sqrt() / radius).min(1.0))
+                            * amount
+                    };
+                    let purple = glow(0.26, 0.25, 0.58, 0.58);
+                    let cyan = glow(0.69, 0.06, 0.44, 0.52);
+                    let orange = glow(1.05, 0.82, 0.48, 0.72);
+                    let channel = |base: f32, p: f32, c: f32, o: f32, pc: f32, cc: f32, oc: f32| {
+                        (base + p * pc + c * cc + o * oc).clamp(0.0, 255.0) as u32
+                    };
+                    let red = channel(15.0, purple, cyan, orange, 70.0, 12.0, 110.0);
+                    let green = channel(20.0, purple, cyan, orange, 38.0, 92.0, 38.0);
+                    let blue = channel(43.0, purple, cyan, orange, 100.0, 82.0, 8.0);
+                    background[y * canvas_width + x] =
+                        0xff000000 | (red << 16) | (green << 8) | blue;
+                }
+            }
+            let dock_width = dock.width;
+            let dock_height = dock.height;
+            let dock_pixels = dock.pixels();
+            let left = (canvas_width as i32 - dock_width) / 2;
+            let top = 260i32;
+            for dy in 0..dock_height {
+                for dx in 0..dock_width {
+                    let x = left + dx;
+                    let y = top + dy;
+                    if !(0..canvas_width as i32).contains(&x)
+                        || !(0..canvas_height as i32).contains(&y)
+                    {
+                        continue;
+                    }
+                    let src = dock_pixels[(dy * dock_width + dx) as usize];
+                    let alpha = src >> 24;
+                    let rgb = [(src >> 16) & 255, (src >> 8) & 255, src & 255];
+                    let dest = &mut background[y as usize * canvas_width + x as usize];
+                    *dest = over(*dest, [rgb[0] as u8, rgb[1] as u8, rgb[2] as u8], alpha);
+                }
+            }
+            let path = output.join(format!("frame-{frame_index:02}.png"));
+            let file = std::fs::File::create(path).unwrap();
+            let mut encoder = png::Encoder::new(
+                BufWriter::new(file),
+                canvas_width as u32,
+                canvas_height as u32,
+            );
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().unwrap();
+            let rgba = background
+                .iter()
+                .flat_map(|p| {
+                    [
+                        ((p >> 16) & 255) as u8,
+                        ((p >> 8) & 255) as u8,
+                        (p & 255) as u8,
+                        255,
+                    ]
+                })
+                .collect::<Vec<_>>();
+            writer.write_image_data(&rgba).unwrap();
+        }
+    }
+
+    fn widget_demo_icon(icon: WidgetIcon, size: i32, ink: [u8; 3]) -> crate::icons::Icon {
+        let pixels = widget_icons::pixels(icon, size, ink).unwrap();
+        crate::icons::Icon {
+            width: size as usize,
+            height: size as usize,
+            pixels: pixels.to_vec(),
+        }
+    }
+
+    #[test]
     fn wide_widget_reserves_space_and_responds_at_its_edge() {
         let display = RECT {
             right: 1200,

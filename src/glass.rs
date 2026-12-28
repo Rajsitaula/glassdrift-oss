@@ -1,5 +1,6 @@
 use crate::dock::Dib;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Instant;
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Dwm::DwmFlush;
@@ -12,6 +13,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
 pub const DRAG_INTERVAL_MS: u32 = 16;
 pub const STILL_INTERVAL_MS: u32 = 1_000;
 const DRAG_CAPTURE_STEP: i32 = 2;
+static GLASS_FINISH: AtomicU8 = AtomicU8::new(0);
+
+pub fn set_finish(finish: u8) {
+    GLASS_FINISH.store(finish.min(2), Ordering::Relaxed);
+}
 
 struct DragSource {
     region: RECT,
@@ -1063,14 +1069,25 @@ const BEVEL: f32 = 30.0;
 /// the upper left.
 #[inline]
 fn glass_pixel(source: [u8; 3], bevel: f32, t: f32) -> [u8; 3] {
+    let finish = GLASS_FINISH.load(Ordering::Relaxed);
+    if finish == 2 {
+        let (a, b) = if crate::theme::is_dark() {
+            ([27, 32, 49], [44, 50, 70])
+        } else {
+            ([248, 247, 252], [225, 229, 242])
+        };
+        return mix(a, b, t * 0.72);
+    }
     let luma =
         (u32::from(source[0]) * 54 + u32::from(source[1]) * 183 + u32::from(source[2]) * 19) / 256;
     let vivid = source.map(|channel| {
-        (luma as f32 + (f32::from(channel) - luma as f32) * 1.6).clamp(0.0, 255.0) as u8
+        (luma as f32 + (f32::from(channel) - luma as f32) * if finish == 1 { 1.35 } else { 1.55 })
+            .clamp(0.0, 255.0) as u8
     });
     // Dark backdrops get a thicker veil so dark text on top stays readable.
     let dark = 1.0 - luma as f32 / 255.0;
-    let veil = (0.30 + 0.34 * dark) * (1.0 - 0.55 * bevel * bevel);
+    let veil =
+        ((if finish == 1 { 0.52 } else { 0.36 }) + 0.30 * dark) * (1.0 - 0.55 * bevel * bevel);
     let glass = mix(vivid, [246, 248, 255], veil);
     // The far corner sinks slightly, which gives the slab its depth.
     let sheen = 0.20 * (1.0 - (t / 0.55).min(1.0)).powi(2);
