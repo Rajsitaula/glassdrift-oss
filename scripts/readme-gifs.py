@@ -60,28 +60,6 @@ def read_png(path):
     return width, height, rows
 
 
-def on_backdrop(width, height, pixels, size=(460, 620), radius=28, top=None):
-    """Stands a flyout on a wallpaper-like gradient, bottom aligned."""
-    cw, ch = size
-    canvas = bytearray()
-    for y in range(ch):
-        for x in range(cw):
-            u, v = x / cw, y / ch
-            canvas += bytes(
-                (int(38 + 46 * u), int(30 + 26 * (1 - v)), int(72 + 58 * (1 - u * v)))
-            )
-    left = (cw - width) // 2
-    top = ch - height - 30 if top is None else top
-    for y in range(height):
-        for x in range(width):
-            dx = max(radius - x, x - (width - 1 - radius), 0)
-            dy = max(radius - y, y - (height - 1 - radius), 0)
-            if dx * dx + dy * dy <= radius * radius:
-                at, src = ((top + y) * cw + left + x) * 3, (y * width + x) * 3
-                canvas[at : at + 3] = pixels[src : src + 3]
-    return cw, ch, canvas
-
-
 def palette_for(frames):
     """256 colours by median cut over every frame."""
     counts = Counter()
@@ -184,19 +162,16 @@ def write_gif(path, frames, delay):
 
 
 def main():
-    quick = [on_backdrop(*read_png(FRAMES / f"readme-quick-{i}.png")) for i in range(5)]
+    # These arrive already standing on their glass and wallpaper.
+    quick = [read_png(FRAMES / f"readme-quick-{i}.png") for i in range(5)]
     write_gif(OUT / "quick-settings.gif", quick, 180)
-    # The bar stays where it is while the results open below it.
-    search = [
-        on_backdrop(*read_png(FRAMES / f"readme-search-{i}.png"), (660, 478), 30, 30)
-        for i in range(4)
-    ]
+    search = [read_png(FRAMES / f"readme-search-{i}.png") for i in range(4)]
     write_gif(OUT / "search.gif", search, 140)
     themes = [read_png(FRAMES / f"readme-theme-{i}.png") for i in range(6)]
     write_gif(OUT / "themes.gif", themes, 150)
     gallery = [read_png(FRAMES / f"readme-gallery-{i}.png") for i in range(5)]
     write_gif(OUT / "widget-library.gif", gallery, 180)
-    lists = [on_backdrop(*read_png(FRAMES / f"readme-list-{i}.png")) for i in range(6)]
+    lists = [read_png(FRAMES / f"readme-list-{i}.png") for i in range(6)]
     write_gif(OUT / "todos-notes.gif", lists, 110)
     # Only the band the dock sits in; the rest of the frame is empty backdrop.
     dock = [

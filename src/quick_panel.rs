@@ -69,7 +69,6 @@ mod glyph {
     pub const CAST: char = '\u{E7F4}';
     pub const HEADPHONES: char = '\u{E7F6}';
     pub const GAUGE: char = '\u{EC4A}';
-    pub const BATTERY: char = '\u{E83F}';
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1277,6 +1276,16 @@ impl Painter {
         self.write(label, area, font, color, DT_CENTER);
     }
 
+    fn battery(&mut self, area: [i32; 4], battery: power::Battery) {
+        crate::dock::battery_chip(
+            self.dc,
+            self.rect(area),
+            self.scale,
+            battery.percent,
+            battery.charging || battery.plugged,
+        );
+    }
+
     fn icon(&mut self, glyph: char, area: [i32; 4], size: i32, color: COLORREF) {
         let font = self.font(size, 400, true);
         self.write(glyph.encode_utf8(&mut [0; 4]), area, font, color, DT_CENTER);
@@ -1751,20 +1760,20 @@ fn main_page(model: &Model, p: &mut Painter) {
     let top = model.height() - PAD - FOOT;
     let (ink, muted_ink) = (p.palette.ink, p.palette.muted);
     if let Some(battery) = model.battery {
+        p.battery([PAD, top, PAD + 44, top + FOOT], battery);
         let state = if battery.charging {
-            " · Charging".to_owned()
+            "Charging".to_owned()
+        } else if battery.plugged {
+            "Plugged in".to_owned()
         } else {
-            battery
-                .minutes
-                .filter(|_| !battery.plugged)
-                .map_or_else(String::new, |m| {
-                    format!(" · {}h {:02}m left", m / 60, m % 60)
-                })
+            battery.minutes.map_or_else(
+                || "On battery".to_owned(),
+                |m| format!("{}h {:02}m left", m / 60, m % 60),
+            )
         };
-        p.icon(glyph::BATTERY, [PAD, top, PAD + 30, top + FOOT], 17, ink);
         p.text(
-            &format!("{}%{state}", battery.percent),
-            [PAD + 36, top, WIDTH - PAD - 168, top + FOOT],
+            &state,
+            [PAD + 52, top, WIDTH - PAD - 168, top + FOOT],
             12,
             400,
             muted_ink,
@@ -2036,16 +2045,16 @@ fn sound_page(model: &Model, p: &mut Painter) {
 
 fn power_page(model: &Model, p: &mut Painter) {
     p.head("Power", None);
-    let (ink, muted, accent) = (p.palette.ink, p.palette.muted, p.palette.accent);
+    let (ink, muted) = (p.palette.ink, p.palette.muted);
     let (card, edge) = (p.palette.card, p.palette.edge);
     let (l, r) = (PAD, WIDTH - PAD);
     let mut y = LIST_TOP;
     if let Some(battery) = model.battery {
         p.round([l, y, r, y + 64], 32, card, edge);
-        p.icon(glyph::BATTERY, [l + 12, y, l + 52, y + 64], 24, accent);
+        p.battery([l + 12, y + 10, l + 56, y + 54], battery);
         p.text(
             &format!("{}%", battery.percent),
-            [l + 62, y + 10, r - 10, y + 36],
+            [l + 68, y + 10, r - 10, y + 36],
             17,
             600,
             ink,
@@ -2060,7 +2069,7 @@ fn power_page(model: &Model, p: &mut Painter) {
                 |m| format!("{}h {:02}m left", m / 60, m % 60),
             )
         };
-        p.text(&status, [l + 62, y + 36, r - 10, y + 54], 12, 400, muted);
+        p.text(&status, [l + 68, y + 36, r - 10, y + 54], 12, 400, muted);
         y += 76;
     }
     if let Some(mode) = model.mode {
@@ -2221,15 +2230,30 @@ mod tests {
         controls
     }
 
+    /// A page on its glass, standing at the foot of a wallpaper.
+    fn picture(model: &Model, path: &std::path::Path) {
+        let (size, canvas) = ([WIDTH, model.height()], [460, 620]);
+        let origin = [(canvas[0] - size[0]) / 2, canvas[1] - size[1] - 30];
+        let mut dib = Dib::new(size[0], size[1]).unwrap();
+        glass::stage::glass(&mut dib, origin, canvas, RADIUS as f32);
+        let mut painter = Painter::new(dib.dc, 1.0, 0, Palette::current());
+        draw(model, &mut painter, None, None);
+        drop(painter);
+        unsafe {
+            let _ = GdiFlush();
+        }
+        glass::stage::save(path, dib.pixels(), size, origin, canvas, RADIUS as f32);
+    }
+
     #[test]
     #[ignore = "renders README frames from synthetic data; run with --test-threads=1"]
     fn render_readme_frames() {
         theme::register_fonts();
         let folder = std::path::PathBuf::from(std::env::var_os("GLASSDRIFT_PREVIEWS").unwrap());
-        theme::set_accent("#7aa2f7");
+        theme::set_accent("#f472b6");
         theme::configure(
             crate::settings::Appearance::Dark,
-            crate::settings::GlassFinish::Liquid,
+            crate::settings::GlassFinish::Frosted,
         );
         let pages = [
             Page::Main,
@@ -2243,7 +2267,7 @@ mod tests {
         for (i, page) in pages.into_iter().enumerate() {
             let mut model = sample();
             model.page = page;
-            render(&model, Some(&folder.join(format!("readme-quick-{i}.png"))));
+            picture(&model, &folder.join(format!("readme-quick-{i}.png")));
         }
         let mut model = sample();
         model.page = Page::Todos;
@@ -2257,7 +2281,7 @@ mod tests {
                 "note" => model.page = Page::Notes,
                 typed => model.draft = typed.to_owned(),
             }
-            render(&model, Some(&folder.join(format!("readme-list-{i}.png"))));
+            picture(&model, &folder.join(format!("readme-list-{i}.png")));
         }
     }
 

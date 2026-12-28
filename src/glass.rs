@@ -450,6 +450,12 @@ impl LiveGlass {
         }
     }
 
+    /// Hands a panel drawn for the README the glass it would have captured.
+    #[cfg(test)]
+    pub(crate) fn show_image(&mut self, image: Dib) {
+        self.image = Some(image);
+    }
+
     pub fn image(&self) -> Option<&Dib> {
         self.image.as_ref()
     }
@@ -1512,6 +1518,98 @@ fn blur_vertical_rows(
             acc[1] = acc[1] + u32::from(ag) - u32::from(rg);
             acc[2] = acc[2] + u32::from(ab) - u32::from(rb);
         }
+    }
+}
+
+/// Draws panels for the README the way the live windows look: the same glass
+/// pipeline, over a drawn wallpaper instead of the screen.
+#[cfg(test)]
+pub(crate) mod stage {
+    use super::*;
+
+    /// The wallpaper at a point of a picture `canvas` pixels big.
+    pub fn wallpaper([x, y]: [i32; 2], [w, h]: [i32; 2]) -> [u8; 3] {
+        let [u, v] = [x as f32 / w as f32, y as f32 / h as f32];
+        let mut color = [
+            38.0 + 46.0 * u,
+            30.0 + 26.0 * (1.0 - v),
+            72.0 + 58.0 * (1.0 - u * v),
+        ];
+        // Soft lights, so there is something for the glass to show.
+        for ([cx, cy], radius, light) in [
+            ([0.18, 0.22], 0.42, [236.0, 90.0, 160.0]),
+            ([0.86, 0.34], 0.38, [70.0, 190.0, 235.0]),
+            ([0.62, 0.92], 0.46, [250.0, 160.0, 80.0]),
+        ] {
+            let near = 1.0 - (((u - cx).powi(2) + (v - cy).powi(2)).sqrt() / radius).min(1.0);
+            for (channel, light) in color.iter_mut().zip(light) {
+                *channel += (light - *channel) * near * near * (3.0 - 2.0 * near);
+            }
+        }
+        color.map(|c| c.round() as u8)
+    }
+
+    /// Fills a panel standing at `origin` of the picture with its glass.
+    pub fn glass(panel: &mut Dib, origin: [i32; 2], canvas: [i32; 2], radius: f32) {
+        let (width, height) = (panel.width, panel.height);
+        let pad = 20;
+        let mut sampler = Sampler::new();
+        sampler.size_buffer(width + 2 * pad, height + 2 * pad);
+        let buffer = sampler.buffer.as_mut().unwrap();
+        for (i, pixel) in buffer.pixels().iter_mut().enumerate() {
+            let i = i as i32;
+            let at = [
+                origin[0] - pad + i % (width + 2 * pad),
+                origin[1] - pad + i / (width + 2 * pad),
+            ];
+            *pixel = packed(wallpaper(at, canvas));
+        }
+        sampler.finish(height, pad, 1.0);
+        let view = sampler.frosted_view(1.0);
+        render_liquid_view(
+            panel.pixels(),
+            width,
+            height,
+            view,
+            1.0,
+            1.0,
+            radius,
+            None,
+            false,
+        );
+    }
+
+    /// Saves the picture: the wallpaper with the panel's rounded shape on it.
+    pub fn save(
+        path: &std::path::Path,
+        panel: &[u32],
+        size: [i32; 2],
+        origin: [i32; 2],
+        canvas: [i32; 2],
+        radius: f32,
+    ) {
+        let bounds = [0.0, 0.0, size[0] as f32, size[1] as f32];
+        let mut rgb_bytes = Vec::with_capacity((canvas[0] * canvas[1] * 3) as usize);
+        for y in 0..canvas[1] {
+            for x in 0..canvas[0] {
+                let [px, py] = [x - origin[0], y - origin[1]];
+                let mut color = wallpaper([x, y], canvas);
+                if (0..size[0]).contains(&px) && (0..size[1]).contains(&py) {
+                    let edge = distance([px as f32 + 0.5, py as f32 + 0.5], bounds, radius);
+                    let cover = (0.5 - edge).clamp(0.0, 1.0);
+                    color = mix(color, rgb(panel[(py * size[0] + px) as usize]), cover);
+                }
+                rgb_bytes.extend(color);
+            }
+        }
+        let file = std::fs::File::create(path).unwrap();
+        let mut encoder = png::Encoder::new(file, canvas[0] as u32, canvas[1] as u32);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder
+            .write_header()
+            .unwrap()
+            .write_image_data(&rgb_bytes)
+            .unwrap();
     }
 }
 

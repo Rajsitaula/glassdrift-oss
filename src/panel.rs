@@ -1410,10 +1410,10 @@ mod tests {
     fn render_readme_frames() {
         theme::register_fonts();
         let folder = std::path::PathBuf::from(std::env::var_os("GLASSDRIFT_PREVIEWS").unwrap());
-        theme::set_accent("#7aa2f7");
+        theme::set_accent("#f472b6");
         theme::configure(
             crate::settings::Appearance::Dark,
-            crate::settings::GlassFinish::Solid,
+            crate::settings::GlassFinish::Frosted,
         );
         let instance = unsafe { windows::Win32::System::LibraryLoader::GetModuleHandleW(None) };
         let instance: HINSTANCE = instance.unwrap().into();
@@ -1471,7 +1471,11 @@ mod tests {
             };
             panel.update_rows(rows, status, false);
             let width = WIDTH as i32;
+            let (canvas, origin) = ([660, 478], [(660 - width) / 2, 30]);
             let mut page = Dib::new(width, HEIGHT as i32).unwrap();
+            let mut backdrop = Dib::new(width, height).unwrap();
+            crate::glass::stage::glass(&mut backdrop, origin, canvas, 30.0);
+            panel.glass.borrow_mut().show_image(backdrop);
             unsafe {
                 let _ = MoveWindow(window, 0, 0, width, height, false);
                 let _ = MoveWindow(panel.edit, 52, 23, FIELD_RIGHT as i32 - 66, 22, false);
@@ -1530,21 +1534,14 @@ mod tests {
                 let _ = SetViewportOrgEx(page.dc, 0, 0, None);
                 let _ = GdiFlush();
             }
-            let rgb: Vec<u8> = page
-                .pixels()
-                .iter()
-                .take((width * height) as usize)
-                .flat_map(|p| glass::rgb(*p))
-                .collect();
-            let file =
-                std::fs::File::create(folder.join(format!("readme-search-{frame}.png"))).unwrap();
-            let mut encoder = png::Encoder::new(file, width as u32, height as u32);
-            encoder.set_color(png::ColorType::Rgb);
-            encoder
-                .write_header()
-                .unwrap()
-                .write_image_data(&rgb)
-                .unwrap();
+            crate::glass::stage::save(
+                &folder.join(format!("readme-search-{frame}.png")),
+                &page.pixels()[..(width * height) as usize],
+                [width, height],
+                origin,
+                canvas,
+                30.0,
+            );
         }
         unsafe {
             let _ = DestroyWindow(window);

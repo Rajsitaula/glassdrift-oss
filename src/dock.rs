@@ -819,6 +819,37 @@ impl Canvas<'_> {
         }
     }
 
+    /// The liquid battery: its level as water, with the number floating in it.
+    fn battery_face(&mut self, x: f32, bounds: [f32; 4], level: u8, powered: bool, wave: f32) {
+        let middle = (bounds[1] + bounds[3]) / 2.0;
+        let colors = match level {
+            0..=15 => [[252, 129, 129], [239, 68, 68]],
+            16..=25 => [[253, 186, 116], [245, 158, 11]],
+            _ => [[102, 206, 255], [14, 140, 250]],
+        };
+        self.liquid(bounds, 10.0, level, wave, colors);
+        // Dark on the bright liquid, the theme's ink on the bare chip.
+        let on = if level >= 45 {
+            [12, 18, 28]
+        } else {
+            crate::theme::skin().ink
+        };
+        // A bolt says it; the word never fitted a chip this narrow.
+        if powered {
+            let side = (11.0 * self.layout.scale).round().max(8.0) as i32;
+            if let Some(bolt) = widget_icons::pixels(WidgetIcon::Bolt, side, on) {
+                let at = if level < 100 { x - 12.0 } else { x - 15.0 };
+                let side = side as usize;
+                self.blit_pixels(&bolt, side, side, at, middle, 11.0);
+            }
+        }
+        let shift = if powered { 6.0 } else { 0.0 };
+        let number = level.to_string();
+        let weight = std::mem::replace(&mut self.weight, 700);
+        self.label_sized(x + shift, middle - 11.0, &number, 16.0, on, 34.0, 22.0);
+        self.weight = weight;
+    }
+
     fn status_item(&mut self, item: Item, x: f32, frame: &Frame<'_>) {
         let reading = &frame.status;
         let half = self.layout.item_half_width(item) - 1.0;
@@ -844,27 +875,8 @@ impl Canvas<'_> {
         match item {
             Item::Battery => {
                 if let Some(level) = reading.battery.level {
-                    let colors = match level {
-                        0..=15 => [[252, 129, 129], [239, 68, 68]],
-                        16..=25 => [[253, 186, 116], [245, 158, 11]],
-                        _ => [[102, 206, 255], [14, 140, 250]],
-                    };
-                    self.liquid(bounds, 10.0, level, reading.wave, colors);
-                    // Dark on the bright liquid, the theme's ink on the bare chip.
-                    let on = if level >= 45 { [12, 18, 28] } else { ink };
                     let powered = reading.battery.charging || reading.battery.plugged;
-                    // A bolt says it; the word never fitted a chip this narrow.
-                    if powered {
-                        let side = (11.0 * self.layout.scale).round().max(8.0) as i32;
-                        if let Some(bolt) = widget_icons::pixels(WidgetIcon::Bolt, side, on) {
-                            let at = if level < 100 { x - 12.0 } else { x - 15.0 };
-                            let side = side as usize;
-                            self.blit_pixels(&bolt, side, side, at, 34.0, 11.0);
-                        }
-                    }
-                    let shift = if powered { 6.0 } else { 0.0 };
-                    let number = level.to_string();
-                    self.label_sized(x + shift, 23.0, &number, 16.0, on, 34.0, 22.0);
+                    self.battery_face(x, bounds, level, powered, reading.wave);
                 }
             }
             Item::Hidden => {
@@ -1491,6 +1503,54 @@ pub fn over(background: u32, [r, g, b]: Rgb, alpha: u32) -> u32 {
         | channel(u32::from(b), 0)
 }
 
+/// The dock's battery tile, drawn over whatever `dc` already shows in `area`.
+pub(crate) fn battery_chip(dc: HDC, area: RECT, scale: f32, level: u8, powered: bool) {
+    let (width, height) = (area.right - area.left, area.bottom - area.top);
+    let Ok(mut chip) = Dib::new(width, height) else {
+        return;
+    };
+    unsafe {
+        let _ = BitBlt(
+            chip.dc,
+            0,
+            0,
+            width,
+            height,
+            Some(dc),
+            area.left,
+            area.top,
+            SRCCOPY,
+        );
+        let _ = GdiFlush();
+    }
+    // Only the canvas's size and scale matter here, not where a dock would go.
+    let mut layout = Layout::new(area, 96, 100, None, &[APP_SLOT_WIDTH], [1, 0], true);
+    (layout.scale, layout.width, layout.height) = (scale, width, height);
+    let bounds = [0.0, 0.0, width as f32 / scale, height as f32 / scale];
+    let mut text = None;
+    let mut canvas = Canvas {
+        pixels: chip.pixels(),
+        layout,
+        text: &mut text,
+        weight: 400,
+    };
+    canvas.round(bounds, 10.0, crate::theme::skin().card, 190);
+    canvas.battery_face(bounds[2] / 2.0, bounds, level, powered, 0.62);
+    unsafe {
+        let _ = BitBlt(
+            dc,
+            area.left,
+            area.top,
+            width,
+            height,
+            Some(chip.dc),
+            0,
+            0,
+            SRCCOPY,
+        );
+    }
+}
+
 /// "Monday" as "Mon".
 fn short_weekday(weekday: &str) -> &str {
     weekday.get(..3).unwrap_or(weekday)
@@ -1510,10 +1570,10 @@ mod tests {
         use std::io::BufWriter;
 
         crate::theme::register_fonts();
-        crate::theme::set_accent("#7aa2f7");
+        crate::theme::set_accent("#f472b6");
         crate::theme::configure(
             crate::settings::Appearance::Dark,
-            crate::settings::GlassFinish::Liquid,
+            crate::settings::GlassFinish::Frosted,
         );
         let output = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/previews/dock");
         std::fs::create_dir_all(&output).unwrap();
