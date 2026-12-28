@@ -954,7 +954,7 @@ pub fn brand(widget: Widget) -> Option<(crate::widget_icons::Icon, [u8; 3])> {
         Widget::LeetCodeStats => (Icon::LeetCode, [184, 114, 16]),
         Widget::TikTok => (Icon::TikTok, [24, 28, 36]),
 
-        Widget::Calendar => (Icon::GoogleCalendar, [38, 104, 196]),
+        Widget::Calendar => (Icon::Calendar, [38, 104, 196]),
         Widget::WhatsApp => (Icon::WhatsApp, [24, 134, 68]),
         Widget::Currency => (Icon::Coins, [24, 124, 92]),
         Widget::DayTimeline => (Icon::CalendarClock, [48, 102, 174]),
@@ -1586,7 +1586,7 @@ mod calendar_widget_tests {
             let view = widgets.view(Widget::Stripe, Visualizer::Off, Default::default());
             view.usage.unwrap()
         };
-        assert_eq!(shown(&widgets).unwrap()[0].value, "$5,336");
+        assert_eq!(shown(&widgets).unwrap()[0].value, "$4,120");
         widgets.data.insert(
             Widget::Stripe,
             Ok(WidgetData::rows(vec![Metric::new(

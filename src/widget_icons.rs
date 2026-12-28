@@ -51,7 +51,6 @@ icons! {
     Supabase => "simple-icons/supabase.svg",
     TikTok => "simple-icons/tiktok.svg",
     Bitcoin => "simple-icons/bitcoin.svg",
-    GoogleCalendar => "simple-icons/googlecalendar.svg",
     Sparkles => "lucide/sparkles.svg",
     Clock => "lucide/clock.svg",
     Media => "lucide/audio-lines.svg",

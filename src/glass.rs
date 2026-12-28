@@ -354,7 +354,7 @@ impl Sampler {
     pub fn frosted(&self, scale: f32) -> Option<Snapshot> {
         let frame = self.snapshot.as_ref()?;
         let (width, height) = (frame.width as usize, frame.height as usize);
-        let radius = (7.0 * scale).round().max(1.0) as usize;
+        let radius = (11.0 * scale).round().max(1.0) as usize;
         let blurred = blur(&frame.blurred, width, height, radius);
         Some(Snapshot {
             width: frame.width,
@@ -369,7 +369,7 @@ impl Sampler {
     fn frosted_view(&mut self, scale: f32) -> Option<SnapshotView<'_>> {
         let frame = self.snapshot.as_ref()?;
         let (width, height) = (frame.width as usize, frame.height as usize);
-        let radius = (7.0 * scale).round().max(1.0) as usize;
+        let radius = (11.0 * scale).round().max(1.0) as usize;
         blur_into(
             &frame.blurred,
             &mut self.scratch,
@@ -1045,7 +1045,12 @@ impl Material {
             return (fill, 255, d);
         }
         if let Some(frame) = frame {
-            let rim = (1.0 - ((d + 2.8).abs() / 3.8)).clamp(0.0, 1.0);
+            let frosted = GLASS_FINISH.load(Ordering::Relaxed) == 1;
+            let rim = if frosted {
+                0.0
+            } else {
+                (1.0 - ((d + 2.8).abs() / 3.8)).clamp(0.0, 1.0)
+            };
             let softened = frame.color(x * self.scale, y * self.scale, false);
             let source = if rim > 0.0 {
                 // Pull the sharp sample inward along the edge normal only in the rim.
@@ -1063,7 +1068,12 @@ impl Material {
             } else {
                 softened
             };
-            let center = mix(source, ink, (0.24 + 0.50 * opacity) * (1.0 - rim * 0.78));
+            let cover = if frosted {
+                0.55 + 0.40 * opacity
+            } else {
+                0.24 + 0.50 * opacity
+            };
+            let center = mix(source, ink, cover * (1.0 - rim * 0.78));
             let highlight = line * (0.30 - depth * 0.18);
             (mix(center, [235, 247, 255], highlight), 255, d)
         } else {
@@ -1125,8 +1135,11 @@ fn glass_pixel(source: [u8; 3], bevel: f32, t: f32) -> [u8; 3] {
     } else {
         1.0 - luma as f32 / 255.0
     };
-    let veil =
-        ((if finish == 1 { 0.46 } else { 0.30 }) + 0.30 * against) * (1.0 - 0.55 * bevel * bevel);
+    let veil = if finish == 1 {
+        0.80 + 0.12 * against
+    } else {
+        (0.50 + 0.30 * against) * (1.0 - 0.55 * bevel * bevel)
+    };
     let glass = mix(vivid, surface, veil);
     // The far corner sinks slightly, which gives the slab its depth.
     let sheen = if dark { 0.08 } else { 0.20 } * (1.0 - (t / 0.55).min(1.0)).powi(2);
@@ -1154,7 +1167,12 @@ fn diagonal([x, y]: [f32; 2], [left, top, right, bottom]: [f32; 4]) -> f32 {
 
 #[inline]
 fn interior_at(scale: f32, frame: SnapshotView<'_>, point: [f32; 2], bounds: [f32; 4]) -> [u8; 3] {
-    let [lx, ly] = lens(point, bounds);
+    // Frosted glass lies flat; only Liquid magnifies what is behind it.
+    let [lx, ly] = if GLASS_FINISH.load(Ordering::Relaxed) == 1 {
+        point
+    } else {
+        lens(point, bounds)
+    };
     // Only the blurred backdrop: a sharp copy would leave readable ghost text.
     let source = frame.color(lx * scale, ly * scale, false);
     glass_pixel(source, 0.0, diagonal(point, bounds))
@@ -1170,6 +1188,11 @@ fn liquid_at(
 ) -> [u8; 3] {
     let edge = distance([x, y], bounds, radius);
     let inset = (-edge).max(0.0);
+    if GLASS_FINISH.load(Ordering::Relaxed) == 1 {
+        // A plain pane with one fine lit edge: nothing bends or splits.
+        let line = (1.0 - (inset - 1.0).abs()).max(0.0) * 0.28;
+        return mix(interior_at(scale, frame, [x, y], bounds), [255; 3], line);
+    }
     if inset >= BEVEL {
         return interior_at(scale, frame, [x, y], bounds);
     }
@@ -1180,9 +1203,11 @@ fn liquid_at(
     let [lx, ly] = lens([x, y], bounds);
     let mut source = sample(lx, ly, false);
     let bend = 34.0 * bevel * bevel;
-    let split = [1.14, 1.0, 0.86]
-        .map(|spread| sample(lx - nx * bend * spread, ly - ny * bend * spread, true));
-    source = mix(source, [split[0][0], split[1][1], split[2][2]], bevel);
+    source = mix(
+        source,
+        sample(lx - nx * bend, ly - ny * bend, true),
+        bevel * 0.7,
+    );
     let glass = glass_pixel(source, bevel, diagonal([x, y], bounds));
     // Light from the upper left, with a weaker return on the far edge.
     let facing = (nx * 0.55 + ny * 0.83).abs();

@@ -2137,24 +2137,24 @@ mod tests {
         Model {
             net: Net {
                 online: true,
-                name: "Home network".into(),
+                name: "glassdrift".into(),
                 wireless: true,
                 wifi: Some(true),
                 bluetooth: Some(true),
                 networks: vec![
-                    network("Home network", true, true, true),
-                    network("Neighbour", true, false, false),
-                    network("Coffee shop", false, false, false),
+                    network("glassdrift", true, true, true),
+                    network("Guest", true, false, false),
+                    network("Studio", false, false, false),
                 ],
                 devices: vec![net::Bluetooth {
-                    name: "Headset".into(),
+                    name: "glassdrift buds".into(),
                     connected: true,
                     battery: Some(64),
                 }],
                 ..Default::default()
             },
             sound: audio::Sound {
-                volume: 0.6,
+                volume: 0.45,
                 muted: false,
                 device: "a".into(),
                 devices: vec![device("a", "Speakers", false), device("b", "Headset", true)],
@@ -2166,11 +2166,11 @@ mod tests {
                 }],
             },
             battery: Some(power::Battery {
-                percent: 78,
+                percent: 83,
                 charging: false,
                 plugged: false,
                 saver: false,
-                minutes: Some(203),
+                minutes: Some(266),
             }),
             mode: Some(power::Mode::Balanced),
             plans: vec![power::Plan {
@@ -2180,21 +2180,21 @@ mod tests {
             }],
             screens: vec![power::Screen {
                 monitor: 1,
-                level: 0.7,
+                level: 0.8,
             }],
             monitor: 1,
             todos: {
                 let mut todos = TodoList::default();
-                todos.add("Ship the new widgets");
-                todos.add("Reply to Sam");
-                todos.add("Book the dentist");
+                todos.add("Polish the glass theme");
+                todos.add("Write the release notes");
+                todos.add("Try the new shortcuts");
                 todos.toggle(1);
                 todos
             },
             notes: {
                 let mut notes = NotesState::default();
-                notes.add("Wi-Fi code is on the router");
-                notes.add("Gift idea: a fountain pen");
+                notes.add("glassdrift: softer shadows");
+                notes.add("Try a teal accent next");
                 notes
             },
             ..Default::default()
@@ -2271,7 +2271,7 @@ mod tests {
         }
         let mut model = sample();
         model.page = Page::Todos;
-        for (i, step) in ["", "Call", "Call mum", "add", "tick", "note"]
+        for (i, step) in ["", "Ship", "Ship v0.3", "add", "tick", "note"]
             .into_iter()
             .enumerate()
         {
@@ -2301,7 +2301,7 @@ mod tests {
             let mut model = sample();
             model.page = page;
             if page == Page::Wifi {
-                model.ask = Some(("Neighbour".into(), "secret123".into()));
+                model.ask = Some(("Guest".into(), "secret123".into()));
             }
             let preview = folder
                 .as_ref()

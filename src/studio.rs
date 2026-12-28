@@ -31,6 +31,7 @@ pub const RESTORE: usize = 25;
 pub const AUTO_HIDE: usize = 26;
 pub const AUTO_HIDE_OVERLAP: usize = 27;
 pub const CLIPBOARD: usize = 28;
+pub const HIDE_TASKBAR: usize = 29;
 pub const SHORTCUT: usize = 30;
 pub const TASKBAR: usize = 34;
 pub const WALLPAPER: usize = 35;
@@ -94,7 +95,7 @@ const SIDEBAR: i32 = 290;
 const VEIL: f32 = 0.78;
 const MOVE_THRESHOLD: i32 = 3;
 const BEHAVIOR_FIRST_Y: i32 = 156;
-const BEHAVIOR_ROW_GAP: i32 = 40;
+const BEHAVIOR_ROW_GAP: i32 = 37;
 const MATERIAL_FIRST_Y: i32 = 324;
 const MATERIAL_ROW_GAP: i32 = 42;
 const SEARCH_FIELD: [i32; 4] = [24, 170, 266, 208];
@@ -116,7 +117,7 @@ struct View {
     opacity: u8,
     tint: u8,
     size: u8,
-    toggles: [bool; 7],
+    toggles: [bool; 8],
     hidden: usize,
     editing: bool,
     shortcut: Shortcut,
@@ -140,7 +141,7 @@ impl Default for View {
             opacity: 84,
             tint: 65,
             size: 29,
-            toggles: [false; 7],
+            toggles: [false; 8],
             hidden: 0,
             editing: false,
             shortcut: Shortcut::default(),
@@ -163,6 +164,7 @@ fn behavior_row(id: usize) -> usize {
         AUTO_HIDE => 4,
         AUTO_HIDE_OVERLAP => 5,
         CLIPBOARD => 6,
+        HIDE_TASKBAR => 7,
         _ => id - SAMPLE,
     }
 }
@@ -277,6 +279,7 @@ impl Studio {
                     AUTO_HIDE,
                     AUTO_HIDE_OVERLAP,
                     CLIPBOARD,
+                    HIDE_TASKBAR,
                     30,
                     31,
                     32,
@@ -537,6 +540,7 @@ impl Studio {
             settings.auto_hide_fullscreen,
             settings.auto_hide_overlap,
             settings.clipboard_history,
+            settings.hide_taskbar,
         ];
         view.hidden = settings.hidden_apps.len();
         view.appearance = settings.appearance;
@@ -644,7 +648,9 @@ impl Studio {
                     let x = if id % 2 == 0 { 333 } else { 435 };
                     Some([x, MATERIAL_FIRST_Y + MATERIAL_ROW_GAP * row, 34, 34])
                 }
-                SAMPLE..=RECENT | AUTO_HIDE | AUTO_HIDE_OVERLAP | CLIPBOARD if !gallery => {
+                SAMPLE..=RECENT | AUTO_HIDE | AUTO_HIDE_OVERLAP | CLIPBOARD | HIDE_TASKBAR
+                    if !gallery =>
+                {
                     let row = behavior_row(id);
                     Some([
                         927,
@@ -1107,6 +1113,7 @@ impl Studio {
                 "Auto-hide in full-screen apps",
                 "Auto-hide when a window covers the dock",
                 "Keep clipboard history in memory",
+                "Hide the Windows taskbar",
             ]
             .into_iter()
             .enumerate()
@@ -1232,7 +1239,9 @@ impl Studio {
             ALL_WIDGETS => !v.pinned_only && v.category.is_none(),
             FIRST_CATEGORY..=LAST_CATEGORY => v.category == Some(CATEGORIES[id - FIRST_CATEGORY]),
             PINNED_WIDGETS => v.pinned_only,
-            SAMPLE..=RECENT | AUTO_HIDE | AUTO_HIDE_OVERLAP | CLIPBOARD => v.toggle(id),
+            SAMPLE..=RECENT | AUTO_HIDE | AUTO_HIDE_OVERLAP | CLIPBOARD | HIDE_TASKBAR => {
+                v.toggle(id)
+            }
             EDIT_DOCK => v.editing,
             SHORTCUT..=32 => SHORTCUTS[id - SHORTCUT] == v.shortcut,
             WIDGET..=WIDGET_END => !v.widgets[id - WIDGET],
@@ -1267,7 +1276,7 @@ impl Studio {
         let focused = item.itemState.0 & ODS_FOCUS.0 != 0;
         if matches!(
             id,
-            SAMPLE..=RECENT | AUTO_HIDE | AUTO_HIDE_OVERLAP | CLIPBOARD
+            SAMPLE..=RECENT | AUTO_HIDE | AUTO_HIDE_OVERLAP | CLIPBOARD | HIDE_TASKBAR
         ) {
             let height = r.bottom - r.top;
             theme::round(
@@ -1809,12 +1818,8 @@ fn label(id: usize, v: &View) -> String {
         NEXT_PAGE => "Next",
         10 | 12 | 14 => "−",
         11 | 13 | 15 => "+",
-        SAMPLE..=RECENT | AUTO_HIDE | AUTO_HIDE_OVERLAP | CLIPBOARD => {
-            if v.toggle(id) {
-                "On"
-            } else {
-                "Off"
-            }
+        SAMPLE..=RECENT | AUTO_HIDE | AUTO_HIDE_OVERLAP | CLIPBOARD | HIDE_TASKBAR => {
+            if v.toggle(id) { "On" } else { "Off" }
         }
         EDIT_DOCK => {
             if v.editing {

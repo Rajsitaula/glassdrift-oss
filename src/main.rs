@@ -32,6 +32,7 @@ mod social;
 mod status;
 mod studio;
 mod system_control;
+mod taskbar;
 mod theme;
 mod tooltips;
 mod tray;

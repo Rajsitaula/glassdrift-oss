@@ -6,7 +6,7 @@ The release toolchain is pinned in `rust-toolchain.toml`. Install Visual Studio 
 cargo fmt --check
 cargo clippy --all-targets --locked
 cargo test --locked
-pwsh ./scripts/package.ps1 -Tag v0.2.1 -IncludeSource
+pwsh ./scripts/package.ps1 -Tag v0.2.2 -IncludeSource
 ```
 
 The packaging script takes the release version from Cargo. It builds for `x86_64-pc-windows-msvc`, remaps local Rust paths, sets the reproducible-link flag and fixes ZIP entry order and timestamps. Use identical MSVC, SDK, Rust, PowerShell and Inno Setup versions when comparing builds. Windows installers can contain compiler-generated metadata, so compare the extracted executable and portable archive separately.

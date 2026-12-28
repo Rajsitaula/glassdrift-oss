@@ -1627,7 +1627,7 @@ mod tests {
         for (frame_index, kinds) in sets.into_iter().enumerate() {
             let views = kinds.map(|kind| {
                 let mut view = widgets.view(kind, Visualizer::Off, Default::default());
-                (view.hour, view.minute, view.second) = (10, 9, 36);
+                (view.hour, view.minute, view.second) = (14, 47, 12);
                 view
             });
             let widths: Vec<f32> = std::iter::repeat_n(53.0, icons.len())
@@ -1645,10 +1645,10 @@ mod tests {
                     widget: index.checked_sub(icons.len()).map(|i| views[i].clone()),
                 })
                 .collect::<Vec<_>>();
-            let weather = "32°";
+            let weather = "24°";
             let condition = "Partly cloudy";
             let battery = Battery {
-                level: Some(78),
+                level: Some(83),
                 charging: true,
                 plugged: true,
             };
@@ -1657,8 +1657,8 @@ mod tests {
                 wave: 0.62,
                 weekday: "Monday",
                 date: "Dec 28".into(),
-                time: "10:09".into(),
-                meridiem: "AM",
+                time: "2:47".into(),
+                meridiem: "PM",
                 weather,
                 condition: Some(condition),
             };
@@ -1956,7 +1956,7 @@ mod tests {
                 let x = (n % columns) as f32 * CELL[0];
                 let y = (n / columns) as f32 * CELL[1];
                 let mut view = widgets.view(kind, Visualizer::Off, Default::default());
-                (view.hour, view.minute, view.second) = (10, 9, 36);
+                (view.hour, view.minute, view.second) = (14, 47, 12);
                 let compact = kind.default_size() == crate::widgets::WidgetSize::Compact;
                 let size = if compact {
                     widget_tiles::COMPACT_SIZE

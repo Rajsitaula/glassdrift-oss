@@ -59,6 +59,8 @@ pub struct Settings {
     pub clipboard_history: bool,
     pub auto_hide_fullscreen: bool,
     pub auto_hide_overlap: bool,
+    /// Put the Windows taskbar away while the dock is showing.
+    pub hide_taskbar: bool,
     pub sample_backdrop: bool,
     pub reduced_motion: bool,
     pub high_contrast: bool,
@@ -104,7 +106,7 @@ impl Default for Settings {
         Self {
             version: VERSION,
             appearance: Appearance::System,
-            glass_finish: GlassFinish::Liquid,
+            glass_finish: GlassFinish::Frosted,
             accent: String::new(),
             pins: crate::apps::default_pins(),
             widget_sizes: BTreeMap::new(),
@@ -122,6 +124,7 @@ impl Default for Settings {
             clipboard_history: true,
             auto_hide_fullscreen: true,
             auto_hide_overlap: false,
+            hide_taskbar: false,
             sample_backdrop: true,
             reduced_motion: false,
             high_contrast: false,

@@ -233,6 +233,8 @@ $env:GLASSDRIFT_PREVIEWS = "$PWD\target\previews"; New-Item -ItemType Directory 
 - Windows shows the Wi-Fi network list to desktop apps only with location access allowed.
 - Networks that need a company sign-in (802.1X) are joined through Windows settings.
 - GlassDrift does not replace the Start menu, Alt+Tab or notifications.
+- The Windows taskbar stays unless you choose **Hide Windows taskbar** (right-click the dock, or Settings). It comes back when you quit or hide the dock.
+- The Start menu always opens above the dock; Windows does not let other apps draw over it.
 
 ## Privacy and license
 

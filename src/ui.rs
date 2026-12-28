@@ -65,6 +65,7 @@ const FILE_SEARCH_DEBOUNCE: usize = 10;
 const LOCAL_WIDGET_TICK: usize = 11;
 const STATS_TICK: usize = 12;
 const WINDOW_OVERLAP_REFRESH: usize = 13;
+const TASKBAR_TICK: usize = 14;
 const WORKER_POOL_THREADS: usize = 4;
 const ASYNC: u32 = WM_APP + 1;
 const TRAY: u32 = WM_APP + 2;
@@ -759,6 +760,7 @@ pub fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
         app.started_showing.set(true);
         app.show_dock();
         app.sync_auto_hide_timer();
+        app.sync_taskbar();
         app.local_widget_tick();
         if crate::perf::enabled() {
             SetTimer(Some(app.dock), STATS_TICK, 10_000, None);
@@ -894,6 +896,7 @@ pub fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
         app.resource_monitor.hide();
         app.tray_flyout.hide();
         app.wallpaper_browser.hide();
+        crate::taskbar::restore(&app.settings_file);
         app.remove_tray();
         app.shutdown_docks();
         let _ = DestroyWindow(app.panel.hwnd);
@@ -3354,6 +3357,15 @@ impl Ui {
                 },
                 false,
             ),
+            (
+                8,
+                if self.settings.borrow().hide_taskbar {
+                    "Show Windows taskbar"
+                } else {
+                    "Hide Windows taskbar"
+                },
+                false,
+            ),
             (0, "", false),
             (
                 5,
@@ -3385,11 +3397,37 @@ impl Ui {
                 self.paused.set(!self.paused.get());
                 self.rebuild_dock();
                 self.show_dock();
+                self.sync_taskbar();
+            }
+            8 => {
+                let hide = !self.settings.borrow().hide_taskbar;
+                self.settings.borrow_mut().hide_taskbar = hide;
+                self.save();
+                self.sync_taskbar();
+                self.update_studio();
             }
             6 => unsafe {
                 PostQuitMessage(0);
             },
             _ => {}
+        }
+    }
+
+    /// The taskbar is away only while the dock is there to stand in for it.
+    fn sync_taskbar(&self) {
+        let Ok(path) = Settings::path() else {
+            return;
+        };
+        if self.settings.borrow().hide_taskbar && !self.paused.get() {
+            crate::taskbar::hide(&path);
+            unsafe {
+                SetTimer(Some(self.dock), TASKBAR_TICK, 500, None);
+            }
+        } else {
+            unsafe {
+                let _ = KillTimer(Some(self.dock), TASKBAR_TICK);
+            }
+            crate::taskbar::restore(&path);
         }
     }
 
@@ -3555,11 +3593,15 @@ impl Ui {
                         settings.auto_hide_overlap = !settings.auto_hide_overlap;
                     }
                     studio::CLIPBOARD => settings.clipboard_history = !settings.clipboard_history,
+                    studio::HIDE_TASKBAR => settings.hide_taskbar = !settings.hide_taskbar,
                     studio::RESTORE => settings.hidden_apps.clear(),
                     studio::AUTO_WIDTH => settings.dock_width = None,
                     _ => return,
                 }
             }
+        }
+        if id == studio::HIDE_TASKBAR {
+            self.sync_taskbar();
         }
         if id == studio::CLIPBOARD {
             if self.settings.borrow().clipboard_history {
@@ -6692,6 +6734,7 @@ unsafe extern "system" fn dock_proc(
                 crate::perf::record_timer(crate::perf::TimerKind::DockLocalWidget);
                 app.local_widget_tick();
             }
+            WM_TIMER if wparam.0 == TASKBAR_TICK => app.sync_taskbar(),
             WM_TIMER if wparam.0 == STATS_TICK => {
                 crate::perf::record_timer(crate::perf::TimerKind::DockStats);
                 crate::perf::report_interval();
@@ -6754,6 +6797,7 @@ unsafe extern "system" fn dock_proc(
                 if app.recent_unsaved.replace(false) {
                     app.save();
                 }
+                crate::taskbar::restore(&Settings::path().unwrap_or_default());
                 unsafe { PostQuitMessage(0) };
             }
             WM_CLOSE => unsafe {
@@ -6789,6 +6833,7 @@ unsafe extern "system" fn dock_proc(
             DISPLAY_LAYOUT => app.rebuild_dock(),
             msg if msg == app.taskbar_created => {
                 app.add_tray();
+                app.sync_taskbar();
                 let _ = app.relayout();
                 app.schedule_refresh();
             }

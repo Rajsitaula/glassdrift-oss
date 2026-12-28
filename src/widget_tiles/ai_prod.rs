@@ -918,9 +918,6 @@ fn draw_calendar(tile: &mut Content<'_>, view: &WidgetView, rect: [i32; 4], comp
     tile.name(title, [l + 96, t + 12, r - 12, t + 35], 14);
     tile.draw
         .left_caption(sub, [l + 72, t + 40, r - 52, b - 10], 11, tile.muted, false);
-    if first.is_some() && r - l >= 240 {
-        tile.badge(Icon::GoogleCalendar, r - 30, b - 28, 16, [37, 99, 235]);
-    }
 }
 
 /// 20. WhatsApp: green WhatsApp rounded badge + big unread count + last sender.
