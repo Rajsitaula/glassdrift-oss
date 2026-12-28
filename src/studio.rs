@@ -35,8 +35,22 @@ pub const TASKBAR: usize = 34;
 pub const WALLPAPER: usize = 35;
 pub const AUTO_WIDTH: usize = 36;
 pub const DISPLAY: usize = 37;
-pub const APPEARANCE: usize = 38;
-pub const FINISH: usize = 39;
+pub const THEME: usize = 200;
+pub const THEME_END: usize = THEME + APPEARANCES.len() - 1;
+pub const GLASS: usize = 203;
+pub const GLASS_END: usize = GLASS + FINISHES.len() - 1;
+pub const ACCENT: usize = 210;
+pub const ACCENT_END: usize = ACCENT + crate::accent::CHOICES.len() - 1;
+pub const APPEARANCES: [crate::settings::Appearance; 3] = [
+    crate::settings::Appearance::System,
+    crate::settings::Appearance::Light,
+    crate::settings::Appearance::Dark,
+];
+pub const FINISHES: [crate::settings::GlassFinish; 3] = [
+    crate::settings::GlassFinish::Liquid,
+    crate::settings::GlassFinish::Frosted,
+    crate::settings::GlassFinish::Solid,
+];
 pub const WIDGET: usize = 40;
 pub const WIDGET_END: usize = WIDGET + Widget::ALL.len() - 1;
 pub const CALENDAR: usize = 300;
@@ -67,7 +81,7 @@ const LAST_CATEGORY: usize = FIRST_CATEGORY + CATEGORIES.len() - 1;
 const PREVIOUS_PAGE: usize = 330;
 const NEXT_PAGE: usize = 331;
 // Widget buttons must not run into the other control ids.
-const _: () = assert!(WIDGET_END < CALENDAR);
+const _: () = assert!(WIDGET_END < THEME && ACCENT_END < CALENDAR);
 const GALLERY_COLUMNS: usize = 3;
 const GALLERY_PAGE_SIZE: usize = GALLERY_COLUMNS * 3;
 const GALLERY_CARD_WIDTH: i32 = 318;
@@ -76,9 +90,10 @@ const CONTENT_WIDTH: i32 = 1030;
 const CONTENT_HEIGHT: i32 = 640;
 const SIDEBAR: i32 = 290;
 const MOVE_THRESHOLD: i32 = 3;
-const BEHAVIOR_FIRST_Y: i32 = 172;
-const BEHAVIOR_ROW_GAP: i32 = 44;
-const MATERIAL_ROW_GAP: i32 = 64;
+const BEHAVIOR_FIRST_Y: i32 = 156;
+const BEHAVIOR_ROW_GAP: i32 = 40;
+const MATERIAL_FIRST_Y: i32 = 324;
+const MATERIAL_ROW_GAP: i32 = 42;
 const SEARCH_FIELD: [i32; 4] = [24, 170, 266, 208];
 const PREVIEW_TIMER: usize = 1;
 const GLASS_TIMER: usize = 2;
@@ -108,6 +123,7 @@ struct View {
     high_contrast: bool,
     appearance: crate::settings::Appearance,
     finish: crate::settings::GlassFinish,
+    accent: String,
     display: String,
 }
 
@@ -133,6 +149,7 @@ impl Default for View {
             high_contrast: false,
             appearance: crate::settings::Appearance::System,
             finish: crate::settings::GlassFinish::Liquid,
+            accent: String::new(),
             display: "primary".into(),
         }
     }
@@ -264,11 +281,12 @@ impl Studio {
                     35,
                     AUTO_WIDTH,
                     DISPLAY,
-                    APPEARANCE,
-                    FINISH,
                     CALENDAR,
                 ];
                 ids.extend(WIDGET..=WIDGET_END);
+                ids.extend(THEME..=THEME_END);
+                ids.extend(GLASS..=GLASS_END);
+                ids.extend(ACCENT..=ACCENT_END);
                 ids.extend(FIRST_CATEGORY..=LAST_CATEGORY);
                 for id in ids {
                     let edit = id == SEARCH;
@@ -493,6 +511,7 @@ impl Studio {
         view.hidden = settings.hidden_apps.len();
         view.appearance = settings.appearance;
         view.finish = settings.glass_finish;
+        view.accent = settings.accent.clone();
         view.shortcut = settings.shortcut;
         view.editing = editing;
         view.widgets = Widget::ALL.map(|kind| {
@@ -593,7 +612,7 @@ impl Studio {
                 10..=15 if !gallery => {
                     let row = (id - 10) as i32 / 2;
                     let x = if id % 2 == 0 { 333 } else { 435 };
-                    Some([x, 172 + MATERIAL_ROW_GAP * row, 36, 36])
+                    Some([x, MATERIAL_FIRST_Y + MATERIAL_ROW_GAP * row, 34, 34])
                 }
                 SAMPLE..=RECENT | AUTO_HIDE | AUTO_HIDE_OVERLAP | CLIPBOARD if !gallery => {
                     let row = behavior_row(id);
@@ -604,16 +623,25 @@ impl Studio {
                         27,
                     ])
                 }
-                DISPLAY if !gallery => Some([48, 414, 431, 36]),
-                APPEARANCE if !gallery => Some([48, 366, 208, 36]),
-                FINISH if !gallery => Some([271, 366, 208, 36]),
-                EDIT_DOCK if !gallery => Some([551, 414, 208, 36]),
-                RESTORE if !gallery => Some([771, 414, 211, 36]),
-                30 if !gallery => Some([315, 546, 135, 36]),
-                31 if !gallery => Some([456, 546, 150, 36]),
-                32 if !gallery => Some([612, 546, 108, 36]),
-                TASKBAR if !gallery => Some([24, 546, 164, 36]),
-                WALLPAPER if !gallery => Some([842, 546, 164, 36]),
+                THEME..=THEME_END if !gallery => {
+                    Some([179 + 102 * (id - THEME) as i32, 148, 96, 34])
+                }
+                GLASS..=GLASS_END if !gallery => {
+                    Some([179 + 102 * (id - GLASS) as i32, 192, 96, 34])
+                }
+                // "Auto" and "Windows" are named buttons; the fixed colours are dots.
+                ACCENT..=ACCENT_END if !gallery => Some(match id - ACCENT {
+                    named @ 0..=1 => [281 + 102 * named as i32, 232, 96, 30],
+                    dot => [48 + 44 * (dot - 2) as i32, 268, 32, 32],
+                }),
+                DISPLAY if !gallery => Some([48, 462, 431, 36]),
+                EDIT_DOCK if !gallery => Some([551, 462, 208, 36]),
+                RESTORE if !gallery => Some([771, 462, 211, 36]),
+                30 if !gallery => Some([315, 582, 135, 36]),
+                31 if !gallery => Some([456, 582, 150, 36]),
+                32 if !gallery => Some([612, 582, 108, 36]),
+                TASKBAR if !gallery => Some([24, 582, 164, 36]),
+                WALLPAPER if !gallery => Some([842, 582, 164, 36]),
                 WIDGET..=WIDGET_END if gallery => active_widgets
                     .iter()
                     .position(|&i| i == id - WIDGET)
@@ -975,15 +1003,6 @@ impl Studio {
         if view.page == Page::Widgets {
             theme::field(dc, surface.rect(SEARCH_FIELD), self.control(SEARCH), &p, s);
             surface.icon(NavIcon::Search, 34, 181, p.muted);
-        } else {
-            surface.text(
-                "Liquid Glass Engine",
-                [28, content_height - 44, 266, content_height - 20],
-                12,
-                500,
-                p.muted,
-                DT_LEFT,
-            );
         }
         let saved = unsafe { SaveDC(dc) };
         unsafe {
@@ -999,21 +1018,25 @@ impl Studio {
                 p.muted,
                 DT_LEFT,
             );
-            for bounds in [[24, 102, 503, 470], [527, 102, 1006, 470]] {
+            for bounds in [[24, 96, 503, 520], [527, 96, 1006, 520]] {
                 surface.card(bounds, 40, p.card, p.rim);
             }
-            surface.text("Material", [48, 124, 400, 154], 18, 600, p.ink, DT_LEFT);
+            surface.text("Appearance", [48, 108, 400, 138], 18, 600, p.ink, DT_LEFT);
+            for (name, y) in [("Theme", 148), ("Glass", 192)] {
+                surface.text(name, [48, y, 170, y + 34], 14, 400, p.ink, DT_LEFT);
+            }
             surface.text(
-                "Appearance and glass",
-                [48, 334, 450, 356],
-                13,
-                500,
-                p.muted,
+                "Accent colour",
+                [48, 232, 270, 262],
+                14,
+                400,
+                p.ink,
                 DT_LEFT,
             );
+            surface.card([48, 312, 479, 313], 0, p.edge, p.edge);
             surface.text(
                 "Dock behavior",
-                [551, 124, 900, 154],
+                [551, 108, 900, 138],
                 18,
                 600,
                 p.ink,
@@ -1027,9 +1050,9 @@ impl Studio {
             .into_iter()
             .enumerate()
             {
-                let y = 172 + MATERIAL_ROW_GAP * i as i32;
-                surface.text(name, [48, y, 320, y + 36], 14, 400, p.ink, DT_LEFT);
-                surface.text(&value, [369, y, 435, y + 36], 14, 600, p.accent, DT_CENTER);
+                let y = MATERIAL_FIRST_Y + MATERIAL_ROW_GAP * i as i32;
+                surface.text(name, [48, y, 320, y + 34], 14, 400, p.ink, DT_LEFT);
+                surface.text(&value, [369, y, 435, y + 34], 14, 600, p.accent, DT_CENTER);
             }
             for (i, text) in [
                 "Sample dock glass",
@@ -1046,10 +1069,10 @@ impl Studio {
                 let y = BEHAVIOR_FIRST_Y + BEHAVIOR_ROW_GAP * i as i32;
                 surface.text(text, [551, y, 900, y + 27], 14, 400, p.ink, DT_LEFT);
             }
-            surface.card([24, 494, 1006, 495], 0, p.edge, p.edge);
+            surface.card([24, 540, 1006, 541], 0, p.edge, p.edge);
             surface.text(
                 "QUICK ACCESS SHORTCUT",
-                [315, 514, 720, 536],
+                [315, 552, 720, 574],
                 12,
                 500,
                 p.muted,
@@ -1169,7 +1192,9 @@ impl Studio {
             SHORTCUT..=32 => SHORTCUTS[id - SHORTCUT] == v.shortcut,
             WIDGET..=WIDGET_END => !v.widgets[id - WIDGET],
             DISPLAY => false,
-            APPEARANCE | FINISH => true,
+            THEME..=THEME_END => APPEARANCES[id - THEME] == v.appearance,
+            GLASS..=GLASS_END => FINISHES[id - GLASS] == v.finish,
+            ACCENT..=ACCENT_END => crate::accent::CHOICES[id - ACCENT] == v.accent,
             _ => false,
         };
         self.draw_shell_button(item, &v, &p, selected);
@@ -1233,9 +1258,31 @@ impl Studio {
             theme::round(item.hDC, knob, size, color, color, 1);
             return;
         }
+        if (ACCENT + 2..=ACCENT_END).contains(&id) {
+            let choice = crate::accent::CHOICES[id - ACCENT];
+            let [red, green, blue] = crate::accent::resolve(choice);
+            let color = rgb(red.into(), green.into(), blue.into());
+            let side = (r.right - r.left).min(r.bottom - r.top);
+            if selected || focused {
+                let ring = if selected {
+                    palette.ink
+                } else {
+                    palette.accent
+                };
+                theme::round(item.hDC, r, side, palette.card, ring, self.px(2));
+            }
+            let inset = self.px(4);
+            let dot = RECT {
+                left: r.left + inset,
+                top: r.top + inset,
+                right: r.right - inset,
+                bottom: r.bottom - inset,
+            };
+            theme::round(item.hDC, dot, side - inset * 2, color, color, 1);
+            return;
+        }
         let disabled = item.itemState.0 & ODS_DISABLED.0 != 0;
         let fill = match (selected, pressed, view.high_contrast) {
-            (true, true, false) => rgb(0, 63, 125),
             (true, _, _) => palette.selected,
             (false, true, _) => palette.preview,
             (false, false, _) => palette.control,
@@ -1725,8 +1772,13 @@ fn label(id: usize, v: &View) -> String {
         WALLPAPER => "Photo wallpaper",
         AUTO_WIDTH => "Fit width to apps",
         DISPLAY if v.display == "all" => "Display: All screens",
-        APPEARANCE => return format!("Theme: {:?}", v.appearance),
-        FINISH => return format!("Glass: {:?}", v.finish),
+        THEME..=THEME_END => ["System", "Light", "Dark"][id - THEME],
+        GLASS..=GLASS_END => ["Liquid", "Frosted", "Solid"][id - GLASS],
+        ACCENT..=ACCENT_END => match crate::accent::CHOICES[id - ACCENT] {
+            "" => "Auto",
+            "windows" => "Windows",
+            hex => return format!("Accent {hex}"),
+        },
         DISPLAY if v.display == "primary" => "Display: Primary screen",
         DISPLAY => return format!("Display: {}", v.display.trim_start_matches("monitor:")),
         CALENDAR => "Open calendar",
@@ -2135,6 +2187,154 @@ mod widget_render_tests {
     use crate::ai_usage::Metric;
     use crate::local_metrics::ResourceUsage;
     use std::io::BufWriter;
+
+    unsafe extern "system" fn inert(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+    }
+
+    /// Lays the settings window out without showing it, checks that no two
+    /// controls overlap, and writes a picture when GLASSDRIFT_PREVIEWS is set.
+    #[test]
+    fn settings_controls_never_overlap() {
+        theme::register_fonts();
+        let instance = unsafe { windows::Win32::System::LibraryLoader::GetModuleHandleW(None) };
+        let studio = Studio::new(instance.unwrap().into(), HWND::default(), Some(inert)).unwrap();
+        let widgets = Widgets::default();
+        let values =
+            Widget::ALL.map(|kind| widgets.view(kind, Visualizer::Off, Default::default()));
+        let settings = Settings::default();
+        studio.sync(&settings, values, false, false);
+        studio.layout();
+
+        let mut window = RECT::default();
+        unsafe { GetWindowRect(studio.hwnd, &mut window) }.unwrap();
+        let shown: Vec<(usize, HWND, RECT)> = studio
+            .controls
+            .iter()
+            .filter(|(_, control)| unsafe {
+                GetWindowLongW(*control, GWL_STYLE) as u32 & WS_VISIBLE.0 != 0
+            })
+            .map(|&(id, control)| {
+                let mut r = RECT::default();
+                unsafe { GetWindowRect(control, &mut r) }.unwrap();
+                r.left -= window.left;
+                r.right -= window.left;
+                r.top -= window.top;
+                r.bottom -= window.top;
+                (id, control, r)
+            })
+            .collect();
+        assert!(!shown.is_empty());
+        for (i, (id, _, a)) in shown.iter().enumerate() {
+            assert!(a.bottom <= CONTENT_HEIGHT, "control {id} leaves the window");
+            for (other, _, b) in &shown[i + 1..] {
+                assert!(
+                    a.right <= b.left
+                        || b.right <= a.left
+                        || a.bottom <= b.top
+                        || b.bottom <= a.top,
+                    "controls {id} and {other} overlap"
+                );
+            }
+        }
+
+        if let Some(folder) = std::env::var_os("GLASSDRIFT_PREVIEWS") {
+            picture(&studio, &std::path::Path::new(&folder).join("settings.png"));
+        }
+        unsafe {
+            let _ = DestroyWindow(studio.hwnd);
+        }
+    }
+
+    /// Paints the hidden settings window and its buttons into a PNG.
+    fn picture(studio: &Studio, path: &std::path::Path) {
+        let mut window = RECT::default();
+        unsafe { GetWindowRect(studio.hwnd, &mut window) }.unwrap();
+        let (width, height) = (CONTENT_WIDTH + SIDEBAR, CONTENT_HEIGHT);
+        let mut page = Dib::new(width, height).unwrap();
+        studio.paint(page.dc);
+        let mut chrome = Dib::new(width, height).unwrap();
+        unsafe {
+            let _ = GdiFlush();
+        }
+        chrome.pixels().copy_from_slice(page.pixels());
+        studio.chrome.replace(Some(chrome));
+        for &(id, control) in &studio.controls {
+            let mut r = RECT::default();
+            unsafe {
+                if GetWindowLongW(control, GWL_STYLE) as u32 & WS_VISIBLE.0 == 0 {
+                    continue;
+                }
+                GetWindowRect(control, &mut r).unwrap();
+                let _ = SetViewportOrgEx(page.dc, r.left - window.left, r.top - window.top, None);
+            }
+            studio.draw_button(&DRAWITEMSTRUCT {
+                CtlID: id as u32,
+                hwndItem: control,
+                hDC: page.dc,
+                rcItem: RECT {
+                    left: 0,
+                    top: 0,
+                    right: r.right - r.left,
+                    bottom: r.bottom - r.top,
+                },
+                ..Default::default()
+            });
+        }
+        unsafe {
+            let _ = SetViewportOrgEx(page.dc, 0, 0, None);
+            let _ = GdiFlush();
+        }
+        let rgb: Vec<u8> = page
+            .pixels()
+            .iter()
+            .flat_map(|p| crate::glass::rgb(*p))
+            .collect();
+        let file = std::fs::File::create(path).unwrap();
+        let mut encoder = png::Encoder::new(BufWriter::new(file), width as u32, height as u32);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder
+            .write_header()
+            .unwrap()
+            .write_image_data(&rgb)
+            .unwrap();
+    }
+
+    #[test]
+    #[ignore = "renders README frames from default settings; run with --test-threads=1"]
+    fn render_readme_frames() {
+        use crate::settings::Appearance::{Dark, Light};
+        theme::register_fonts();
+        let folder = std::path::PathBuf::from(std::env::var_os("GLASSDRIFT_PREVIEWS").unwrap());
+        let instance = unsafe { windows::Win32::System::LibraryLoader::GetModuleHandleW(None) };
+        let studio = Studio::new(instance.unwrap().into(), HWND::default(), Some(inert)).unwrap();
+        let widgets = Widgets::default();
+        let looks = [
+            (Dark, "#7aa2f7"),
+            (Dark, "#a78bfa"),
+            (Dark, "#f472b6"),
+            (Dark, "#4ade80"),
+            (Light, "#fb923c"),
+            (Light, "#2dd4bf"),
+        ];
+        for (i, (appearance, accent)) in looks.into_iter().enumerate() {
+            let settings = Settings {
+                appearance,
+                accent: accent.to_owned(),
+                ..Default::default()
+            };
+            theme::set_accent(accent);
+            theme::configure(appearance, settings.glass_finish);
+            let values =
+                Widget::ALL.map(|kind| widgets.view(kind, Visualizer::Off, Default::default()));
+            studio.sync(&settings, values, false, false);
+            studio.layout();
+            picture(&studio, &folder.join(format!("readme-theme-{i}.png")));
+        }
+        unsafe {
+            let _ = DestroyWindow(studio.hwnd);
+        }
+    }
 
     #[test]
     fn every_widget_draws_in_both_appearance_modes() {

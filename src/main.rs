@@ -2,6 +2,7 @@
 
 const DATA_DIR: &str = "GlassDrift OSS";
 
+mod accent;
 mod agenda;
 mod ai_usage;
 mod apps;
@@ -23,12 +24,14 @@ mod panel;
 mod perf;
 mod pixabay;
 mod preview;
+mod quick_panel;
 mod resource_data;
 mod resource_monitor;
 mod settings;
 mod social;
 mod status;
 mod studio;
+mod system_control;
 mod theme;
 mod tooltips;
 mod tray;

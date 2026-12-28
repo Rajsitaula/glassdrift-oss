@@ -1,6 +1,6 @@
 use crate::dock::Dib;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::time::Instant;
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Dwm::DwmFlush;
@@ -17,6 +17,27 @@ static GLASS_FINISH: AtomicU8 = AtomicU8::new(0);
 
 pub fn set_finish(finish: u8) {
     GLASS_FINISH.store(finish.min(2), Ordering::Relaxed);
+}
+
+/// The theme's glass body and card colours, and whether it is dark, held here so
+/// painting a pixel costs one load. Starts as the light theme.
+static TINT: AtomicU64 = AtomicU64::new(0x00fc_f8f6_00f4_e8e4);
+
+pub fn set_tint(dark: bool, [sr, sg, sb]: [u8; 3], [cr, cg, cb]: [u8; 3]) {
+    let surface = u32::from_be_bytes([u8::from(dark), sr, sg, sb]);
+    let card = u32::from_be_bytes([0, cr, cg, cb]);
+    TINT.store(
+        u64::from(card) << 32 | u64::from(surface),
+        Ordering::Relaxed,
+    );
+}
+
+#[inline]
+fn current_tint() -> (bool, [u8; 3], [u8; 3]) {
+    let held = TINT.load(Ordering::Relaxed);
+    let [dark, sr, sg, sb] = (held as u32).to_be_bytes();
+    let [_, cr, cg, cb] = ((held >> 32) as u32).to_be_bytes();
+    (dark != 0, [sr, sg, sb], [cr, cg, cb])
 }
 
 struct DragSource {
@@ -978,16 +999,22 @@ impl Material {
         bounds: [f32; 4],
         radius: f32,
     ) -> [u8; 3] {
-        let color = liquid_at(self.scale, frame.as_view(), point, bounds, radius);
-        if crate::theme::is_dark() {
-            crate::theme::dark_glass(color)
-        } else {
-            color
-        }
+        liquid_at(self.scale, frame.as_view(), point, bounds, radius)
     }
 
     pub fn shade(
         self,
+        frame: Option<&Snapshot>,
+        point: [f32; 2],
+        bounds: [f32; 4],
+        radius: f32,
+    ) -> ([u8; 3], u8, f32) {
+        self.shade_for(crate::theme::is_dark(), frame, point, bounds, radius)
+    }
+
+    fn shade_for(
+        self,
+        dark: bool,
         frame: Option<&Snapshot>,
         [x, y]: [f32; 2],
         bounds: [f32; 4],
@@ -1003,8 +1030,14 @@ impl Material {
             return (mix([0, 0, 0], [255; 3], line), 255, d);
         }
         let tint = f32::from(self.tint) / 100.0;
-        let ink = mix([17, 23, 32], [19, 36, 43], tint * 0.50);
+        let skin = crate::theme::skin_for(dark);
+        let neutral = if dark { [19, 21, 27] } else { [244, 245, 248] };
+        let ink = mix(neutral, skin.surface, tint);
         let opacity = f32::from(self.opacity) / 100.0;
+        if GLASS_FINISH.load(Ordering::Relaxed) == 2 {
+            let fill = mix(ink, [255; 3], line * (0.34 - 0.18 * depth));
+            return (fill, 255, d);
+        }
         if let Some(frame) = frame {
             let rim = (1.0 - ((d + 2.8).abs() / 3.8)).clamp(0.0, 1.0);
             let softened = frame.color(x * self.scale, y * self.scale, false);
@@ -1024,7 +1057,7 @@ impl Material {
             } else {
                 softened
             };
-            let center = mix(source, ink, (0.10 + 0.26 * opacity) * (1.0 - rim * 0.78));
+            let center = mix(source, ink, (0.24 + 0.50 * opacity) * (1.0 - rim * 0.78));
             let highlight = line * (0.30 - depth * 0.18);
             (mix(center, [235, 247, 255], highlight), 255, d)
         } else {
@@ -1063,20 +1096,16 @@ pub fn distance([x, y]: [f32; 2], [l, t, r, b]: [f32; 4], radius: f32) -> f32 {
 /// How far in from the edge the glass bends and splits colour.
 const BEVEL: f32 = 30.0;
 
-/// Light liquid glass for panels: the desktop shows through gently magnified
-/// and still recognisable, under a thin veil that thickens only over dark
-/// backdrops. It bends and splits colour at the rim and catches a sheen from
-/// the upper left.
+/// Liquid glass for panels: the desktop shows through gently magnified and still
+/// recognisable, under a veil of the theme's colour that thickens only where the
+/// backdrop would fight the text. It bends and splits colour at the rim and
+/// catches a sheen from the upper left.
 #[inline]
 fn glass_pixel(source: [u8; 3], bevel: f32, t: f32) -> [u8; 3] {
     let finish = GLASS_FINISH.load(Ordering::Relaxed);
+    let (dark, surface, card) = current_tint();
     if finish == 2 {
-        let (a, b) = if crate::theme::is_dark() {
-            ([27, 32, 49], [44, 50, 70])
-        } else {
-            ([248, 247, 252], [225, 229, 242])
-        };
-        return mix(a, b, t * 0.72);
+        return mix(surface, card, t * 0.72);
     }
     let luma =
         (u32::from(source[0]) * 54 + u32::from(source[1]) * 183 + u32::from(source[2]) * 19) / 256;
@@ -1084,15 +1113,20 @@ fn glass_pixel(source: [u8; 3], bevel: f32, t: f32) -> [u8; 3] {
         (luma as f32 + (f32::from(channel) - luma as f32) * if finish == 1 { 1.35 } else { 1.55 })
             .clamp(0.0, 255.0) as u8
     });
-    // Dark backdrops get a thicker veil so dark text on top stays readable.
-    let dark = 1.0 - luma as f32 / 255.0;
+    // Dark text needs help over dark backdrops, light text over bright ones.
+    let against = if dark {
+        luma as f32 / 255.0
+    } else {
+        1.0 - luma as f32 / 255.0
+    };
     let veil =
-        ((if finish == 1 { 0.52 } else { 0.36 }) + 0.30 * dark) * (1.0 - 0.55 * bevel * bevel);
-    let glass = mix(vivid, [246, 248, 255], veil);
+        ((if finish == 1 { 0.46 } else { 0.30 }) + 0.30 * against) * (1.0 - 0.55 * bevel * bevel);
+    let glass = mix(vivid, surface, veil);
     // The far corner sinks slightly, which gives the slab its depth.
-    let sheen = 0.20 * (1.0 - (t / 0.55).min(1.0)).powi(2);
+    let sheen = if dark { 0.08 } else { 0.20 } * (1.0 - (t / 0.55).min(1.0)).powi(2);
     let depth = 0.07 * ((t - 0.55) / 0.45).clamp(0.0, 1.0);
-    mix(mix(glass, [255; 3], sheen), [150, 165, 200], depth)
+    let shade = if dark { [0, 0, 0] } else { card };
+    mix(mix(glass, [255; 3], sheen), shade, depth)
 }
 
 /// A thick lens: the whole pane magnifies, more towards the edges.
@@ -1215,18 +1249,10 @@ fn render_liquid_view(
             _ => glass,
         }
     };
-    let tint_glass = |color| {
-        if dark {
-            crate::theme::dark_glass(color)
-        } else {
-            color
-        }
-    };
-
     let paint_pixel = |col: usize, y: f32, vertical: f32| -> u32 {
         let x = col as f32 * inv_scale;
         let glass = match frame {
-            Some(view) => tint_glass(liquid_at(sample_scale, view, [x, y], bounds, radius)),
+            Some(view) => liquid_at(sample_scale, view, [x, y], bounds, radius),
             None => crate::theme::frost(None, x / bounds[2].max(1.0), vertical),
         };
         packed(tint_sidebar(col, glass))
@@ -1247,7 +1273,7 @@ fn render_liquid_view(
             for (offset, dst) in row[safe_x..interior_end].iter_mut().enumerate() {
                 let col = safe_x + offset;
                 let glass = interior_at(sample_scale, view, [col as f32 * inv_scale, y], bounds);
-                *dst = packed(tint_sidebar(col, tint_glass(glass)));
+                *dst = packed(tint_sidebar(col, glass));
             }
             for (offset, pixel) in row[interior_end..].iter_mut().enumerate() {
                 *pixel = paint_pixel(interior_end + offset, y, vertical);
@@ -1494,20 +1520,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn window_backed_glass_keeps_its_tint_over_light_app_content() {
+    fn glass_follows_the_theme_over_contrasting_app_content() {
         let material = Material {
             scale: 1.0,
             contrast: false,
             opacity: 65,
             tint: 100,
         };
-        let (color, alpha, _) = material.shade(None, [40.0, 20.0], [0.0, 0.0, 80.0, 40.0], 10.0);
-        let blended = rgb(crate::dock::over(0xffffffff, color, alpha.into()));
-        assert!(
-            blended.into_iter().all(|channel| channel < 115),
-            "{blended:?}"
-        );
-        assert!(alpha < 255);
+        let over = |dark, behind: u32| {
+            let (color, alpha, _) =
+                material.shade_for(dark, None, [40.0, 20.0], [0.0, 0.0, 80.0, 40.0], 10.0);
+            assert!(alpha < 255);
+            rgb(crate::dock::over(behind, color, alpha.into()))
+        };
+        let dark = over(true, 0xffffffff);
+        assert!(dark.into_iter().all(|channel| channel < 130), "{dark:?}");
+        let light = over(false, 0xff000000);
+        assert!(light.into_iter().all(|channel| channel > 130), "{light:?}");
     }
 
     #[test]

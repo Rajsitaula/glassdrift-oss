@@ -37,6 +37,8 @@ pub struct Settings {
     pub version: u32,
     pub appearance: Appearance,
     pub glass_finish: GlassFinish,
+    /// Empty follows the wallpaper, `windows` the system accent, else `#rrggbb`.
+    pub accent: String,
     pub pins: Vec<App>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub widget_sizes: BTreeMap<String, WidgetSize>,
@@ -103,6 +105,7 @@ impl Default for Settings {
             version: VERSION,
             appearance: Appearance::System,
             glass_finish: GlassFinish::Liquid,
+            accent: String::new(),
             pins: crate::apps::default_pins(),
             widget_sizes: BTreeMap::new(),
             media_visualizer: Visualizer::default(),

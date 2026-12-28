@@ -817,7 +817,7 @@ fn draw_flip_clock(tile: &mut Content<'_>, view: &WidgetView, rect: [i32; 4], co
     let digits = [h12 / 10, h12 % 10, view.minute / 10, view.minute % 10];
     if compact {
         let sq = tile.squircle_box(rect);
-        let card_bg = if tile.dark_mode { [46, 58, 74] } else { WHITE };
+        let card_bg = if tile.dark_mode { tile.track } else { WHITE };
         tile.draw
             .fill([sq[0] + 6, sq[1] + 14, sq[2] - 6, sq[3] - 14], 8, card_bg);
         tile.draw.stroke(
@@ -841,7 +841,7 @@ fn draw_flip_clock(tile: &mut Content<'_>, view: &WidgetView, rect: [i32; 4], co
     let mut x = (l + r - total_w) / 2;
     let cy = (t + b) / 2;
     let y0 = cy - card_h / 2;
-    let card_bg = if tile.dark_mode { [44, 56, 72] } else { WHITE };
+    let card_bg = if tile.dark_mode { tile.track } else { WHITE };
     for (i, d) in digits.into_iter().enumerate() {
         let cr = [x, y0, x + card_w, y0 + card_h];
         tile.draw.fill(cr, 9, card_bg);

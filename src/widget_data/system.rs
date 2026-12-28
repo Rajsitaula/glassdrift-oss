@@ -397,6 +397,7 @@ pub struct QuickTogglesState {
 }
 
 pub fn read_quick_toggles() -> QuickTogglesState {
+    use windows::Devices::Radios::{Radio, RadioKind, RadioState};
     let read_hklm_dword = |subkey: windows::core::PCWSTR, name: windows::core::PCWSTR| {
         let mut value = 0u32;
         let mut size = std::mem::size_of::<u32>() as u32;
@@ -419,18 +420,18 @@ pub fn read_quick_toggles() -> QuickTogglesState {
         w!(""),
     )
     .is_some_and(|v| v != 0);
-    let wifi = !airplane
-        && read_hklm_dword(
-            w!("SYSTEM\\CurrentControlSet\\Services\\WlanSvc"),
-            w!("Start"),
-        )
-        .is_some_and(|v| v <= 3);
-    let bluetooth = !airplane
-        && read_hklm_dword(
-            w!("SYSTEM\\CurrentControlSet\\Services\\bthserv"),
-            w!("Start"),
-        )
-        .is_some_and(|v| v <= 3);
+    let radio_on = |kind| {
+        Radio::GetRadiosAsync()
+            .and_then(|radios| radios.get())
+            .is_ok_and(|radios| {
+                radios.into_iter().any(|radio| {
+                    radio.Kind().is_ok_and(|k| k == kind)
+                        && radio.State().is_ok_and(|s| s == RadioState::On)
+                })
+            })
+    };
+    let wifi = !airplane && radio_on(RadioKind::WiFi);
+    let bluetooth = !airplane && radio_on(RadioKind::Bluetooth);
     let hotspot = !airplane
         && read_hklm_dword(
             w!("SYSTEM\\CurrentControlSet\\Services\\icssvc\\Settings"),
@@ -608,11 +609,6 @@ pub fn open_windows_start() {
 /// Opens the native Windows Quick Link / Power User menu (`Win+X`).
 pub fn open_windows_quick_menu() {
     send_win_chord(Some(b'X'));
-}
-
-/// Opens the native Windows 11 Quick Settings flyout (`Win+A`).
-pub fn open_windows_quick_settings() {
-    send_win_chord(Some(b'A'));
 }
 
 pub fn toggle_show_desktop() {

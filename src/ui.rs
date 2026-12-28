@@ -5,6 +5,7 @@ use crate::dock::{
 use crate::media_panel::{Action as MediaAction, MediaPanel, Selection as MediaSelection};
 use crate::panel::{Panel, QUERY, RESULTS, Row};
 use crate::preview::Preview;
+use crate::quick_panel::{self, QuickPanel};
 use crate::resource_monitor::{self, Monitor as ResourceMonitor};
 use crate::settings::{DOCK_SIZE_RANGE, MAX_PINS, Settings, Shortcut};
 use crate::studio::{self, Page, Studio};
@@ -422,6 +423,8 @@ struct Ui {
     started_showing: Cell<bool>,
     tray_flyout: TrayFlyout,
     media_panel: MediaPanel,
+    quick_panel: QuickPanel,
+    quick_dock: Cell<Option<HWND>>,
     panel: Panel,
     studio: Studio,
     calendar: Calendar,
@@ -635,7 +638,7 @@ pub fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
             None,
         )?;
         let panel = Panel::new(panel_window, instance, Some(panel_keys))?;
-        panel.set_floating(settings.quick_access_position);
+        theme::set_accent(&settings.accent);
         theme::configure(settings.appearance, settings.glass_finish);
         let studio = Studio::new(instance, dock, Some(studio_proc))?;
         theme::set_high_contrast(settings.high_contrast || system_high_contrast());
@@ -674,6 +677,8 @@ pub fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
             started_showing: Cell::new(false),
             tray_flyout,
             media_panel: MediaPanel::new(instance, dock, Some(media_panel_proc))?,
+            quick_panel: QuickPanel::new(instance, dock, Some(quick_panel_proc))?,
+            quick_dock: Cell::new(None),
             panel,
             studio,
             calendar,
@@ -873,6 +878,7 @@ pub fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
         app.studio.hide();
         app.calendar.hide();
         app.media_panel.hide();
+        app.quick_panel.hide();
         app.resource_monitor.hide();
         app.tray_flyout.hide();
         app.wallpaper_browser.hide();
@@ -882,6 +888,7 @@ pub fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
         let _ = DestroyWindow(app.calendar.hwnd);
         let _ = DestroyWindow(app.tray_flyout.hwnd);
         let _ = DestroyWindow(app.media_panel.hwnd);
+        let _ = DestroyWindow(app.quick_panel.hwnd);
         let _ = DestroyWindow(app.wallpaper_browser.hwnd);
         let _ = DestroyWindow(app.dock);
         STATE.with(|slot| slot.replace(None));
@@ -1622,6 +1629,21 @@ impl Ui {
         }
     }
 
+    fn popup_on_screen(&self) -> bool {
+        let shown = |hwnd| unsafe { IsWindowVisible(hwnd).as_bool() };
+        self.panel.open.get()
+            || [
+                self.panel.hwnd,
+                self.quick_panel.hwnd,
+                self.media_panel.hwnd,
+                self.tray_flyout.hwnd,
+                self.calendar.hwnd,
+                self.resource_monitor.hwnd,
+            ]
+            .into_iter()
+            .any(shown)
+    }
+
     fn capture_dock_backdrop(&self, dock: &DockWindow, active: bool) -> (bool, bool) {
         let layout = dock.layout.get();
         let dock_visible = unsafe { IsWindowVisible(dock.hwnd).as_bool() };
@@ -1632,7 +1654,9 @@ impl Ui {
             // Keep the actual background under the dock visible through its tint.
             // The adjacent sampling strip may contain a different window or its text.
             sampler.clear()
-        } else if self.panel.open.get() {
+        } else if self.popup_on_screen() {
+            // A sample taken now would bake the popup into the dock's glass, where it
+            // stays after closing. The last clean one holds until the popup is gone.
             false
         } else {
             let monitor = unsafe { MonitorFromPoint(layout.origin, MONITOR_DEFAULTTONEAREST) };
@@ -1820,7 +1844,6 @@ impl Ui {
         let tint = settings.tint;
         let icon_size = settings.icon_size;
         let icon_cache_rev = self.icon_cache_rev.get();
-        let floating_panel = settings.quick_access_position.is_some();
         let panel_open = self.panel.open.get();
         let panel_dock = self.panel_dock.get();
         let editing = self.editing.get();
@@ -1829,8 +1852,8 @@ impl Ui {
             let sampler = dock.sampler.borrow();
             let visual = dock.visual.borrow();
             let reading = status::Reading::new(battery, wave, weather_text, weather_condition);
-            let dock_panel_open = panel_open
-                && (floating_panel || panel_dock.is_none_or(|opened_on| opened_on == dock.hwnd));
+            let dock_panel_open =
+                panel_open && panel_dock.is_none_or(|opened_on| opened_on == dock.hwnd);
             let frame_hash = {
                 use std::hash::{Hash, Hasher};
                 let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -1840,6 +1863,7 @@ impl Ui {
                 sampler.frame().is_some().hash(&mut hasher);
                 icon_cache_rev.hash(&mut hasher);
                 contrast.hash(&mut hasher);
+                crate::theme::revision().hash(&mut hasher);
                 opacity.hash(&mut hasher);
                 tint.hash(&mut hasher);
                 icon_size.hash(&mut hasher);
@@ -1954,17 +1978,7 @@ impl Ui {
         self.hide_preview();
         self.resource_monitor.hide();
         if self.panel.open.get() {
-            let floating = self.settings.borrow().quick_access_position.is_some();
-            if keyboard || floating || self.panel_dock.get() == Some(target.hwnd) {
-                self.dismiss_panel(true, true);
-                return;
-            }
-            self.panel.open.set(false);
-            self.panel_dock.set(Some(target.hwnd));
-            self.position_panel();
-            self.panel.show(false);
-            self.capture_backdrops(false);
-            self.render_soon();
+            self.dismiss_panel(true, true);
             return;
         }
         self.panel_dock.set(Some(target.hwnd));
@@ -1977,6 +1991,8 @@ impl Ui {
             });
         }
         self.panel.reset_query();
+        // Spotlight's place, however it was opened.
+        self.panel.set_centered(Some(cursor()));
         self.refresh_rows(false);
         self.refresh_documents();
         self.position_panel();
@@ -1997,17 +2013,9 @@ impl Ui {
     }
 
     fn finish_panel_drag(&self) {
-        if let Some(position) = self.panel.finish_drag() {
-            let changed = self
-                .settings
-                .borrow_mut()
-                .quick_access_position
-                .replace(position)
-                != Some(position);
+        // Where it was dragged holds until it closes; it opens centred again.
+        if self.panel.finish_drag() {
             self.position_panel();
-            if changed {
-                self.defer_save();
-            }
             self.capture_backdrops(false);
         }
     }
@@ -2031,7 +2039,39 @@ impl Ui {
     }
 
     fn refresh_rows(&self, keep_selection: bool) {
+        self.fill_rows(keep_selection);
+        // The bar opens into results, and closes back, with what is typed.
+        if self.panel.open.get() {
+            self.position_panel();
+        }
+    }
+
+    fn browse(&self, index: usize) {
+        let Some(&(prefix, _)) = crate::panel::BROWSE.get(index) else {
+            return;
+        };
+        self.panel.set_query(prefix);
+        self.refresh_rows(false);
+        match index {
+            1 => self.refresh_documents(),
+            2 => self.refresh_windows(),
+            _ => {}
+        }
+        unsafe {
+            let _ = SetFocus(Some(self.panel.edit));
+            let _ = InvalidateRect(Some(self.panel.hwnd), None, false);
+        }
+    }
+
+    fn fill_rows(&self, keep_selection: bool) {
         let raw = self.panel.query();
+        // Nothing is listed until something is asked for, as in Spotlight.
+        if raw.trim().is_empty() {
+            self.queue_file_search(None);
+            self.last_query.replace(raw);
+            self.panel.update_rows(Vec::new(), String::new(), false);
+            return;
+        }
         if let Some(query) = crate::clipboard::query(&raw) {
             let needle = query.to_lowercase();
             let rows = self
@@ -2060,6 +2100,47 @@ impl Ui {
                 "No open windows match. Ctrl+Tab returns to apps."
             } else {
                 "↑ ↓ Select    Enter Switch    Ctrl+Tab Apps"
+            };
+            self.last_query.replace(raw);
+            self.panel.update_rows(rows, status.into(), keep_selection);
+            return;
+        }
+        if let Some(needle) = raw.trim().strip_prefix("apps:") {
+            self.queue_file_search(None);
+            let settings = self.settings.borrow();
+            let index = self.index.borrow();
+            let mut all = settings
+                .pins
+                .iter()
+                .chain(&settings.recent_apps)
+                .chain(index.iter())
+                .filter(|app| app.is_app())
+                .cloned()
+                .collect::<Vec<_>>();
+            if !needle.trim().is_empty() {
+                all = apps::search(needle.trim(), &index, &all, &[], &settings.recent);
+                all.retain(App::is_app);
+            }
+            let mut rows: Vec<Row> = Vec::new();
+            for app in all {
+                if rows.len() == 9 {
+                    break;
+                }
+                if !rows
+                    .iter()
+                    .any(|row| row.app().is_some_and(|item| item.same_destination(&app)))
+                {
+                    rows.push(Row::App {
+                        app,
+                        category: "App",
+                    });
+                }
+            }
+            drop((settings, index));
+            let status = if rows.is_empty() {
+                "No app matches."
+            } else {
+                "↑ ↓ Select    Enter Open    Ctrl+P Pin"
             };
             self.last_query.replace(raw);
             self.panel.update_rows(rows, status.into(), keep_selection);
@@ -2096,14 +2177,8 @@ impl Ui {
                 }
             }
         };
-        if query.is_empty() && !files_only {
-            if let Some(documents) = &self.documents {
-                add(std::slice::from_ref(documents), "Pinned", 1);
-            }
-            add(&settings.destinations, "Pinned", 2);
-            add(&recent_docs, "Recent document", 3);
-            add(&settings.recent_apps, "Recent app", 3);
-            add(&settings.pins, "Dock pin", 3);
+        if query.is_empty() && files_only {
+            add(&recent_docs, "Recent document", 9);
         } else if !query.is_empty() {
             let mut destinations = self
                 .documents
@@ -2220,7 +2295,9 @@ impl Ui {
             file_search::Results::Unavailable => {
                 "File index unavailable. Check Windows Search settings."
             }
-            _ if files_only && query.is_empty() => "Type a file name or words from the file.",
+            _ if files_only && query.is_empty() && rows.is_empty() => {
+                "Type a file name or words from the file."
+            }
             _ if files_only && !file_search::can_search(query) && rows.is_empty() => {
                 "Type at least two characters."
             }
@@ -2544,7 +2621,7 @@ impl Ui {
         }
     }
 
-    fn clicked(&self, item: Item) {
+    fn clicked(&self, item: Item, press_x: Option<i32>) {
         self.hide_preview();
         let opens_monitor = matches!(item, Item::Pin(index) if self.entries.borrow().get(index).and_then(Widget::of) == Some(Widget::SystemMonitor));
         if !opens_monitor && self.resource_monitor.visible() {
@@ -2577,7 +2654,11 @@ impl Ui {
                 let app = self.entries.borrow().get(index).cloned();
                 if let Some(app) = app {
                     if let Some(widget) = Widget::of(&app) {
-                        self.activate_widget(widget);
+                        if widget == Widget::QuickToggles {
+                            self.quick_tile_clicked(index, press_x);
+                        } else {
+                            self.activate_widget(widget);
+                        }
                     } else {
                         self.open_item(app, true);
                     }
@@ -2827,7 +2908,7 @@ impl Ui {
             visual.insertion = None;
             visual.pressed.take()
         };
-        let Some((pressed_hwnd, _)) = self.pointer.take() else {
+        let Some((pressed_hwnd, start)) = self.pointer.take() else {
             return;
         };
         unsafe {
@@ -2848,7 +2929,7 @@ impl Ui {
         }
         if let Some(item) = hit.filter(|item| Some(*item) == pressed) {
             if !self.editing.get() || !matches!(item, Item::Pin(_)) {
-                self.clicked(item);
+                self.clicked(item, Some(start.x));
             }
             if !self.editing.get() && matches!(item, Item::Pin(_)) {
                 unsafe {
@@ -3093,7 +3174,7 @@ impl Ui {
                 {
                     self.remove_entry(index);
                 } else if let Some(item) = focus {
-                    self.clicked(item);
+                    self.clicked(item, None);
                 }
             }
             x if x == VK_DELETE.0 && self.editing.get() => {
@@ -3443,29 +3524,14 @@ impl Ui {
                         *value = (i16::from(*value) + step).clamp(low, high) as u8;
                     }
                     studio::SAMPLE => settings.sample_backdrop = !settings.sample_backdrop,
-                    studio::APPEARANCE => {
-                        settings.appearance = match settings.appearance {
-                            crate::settings::Appearance::System => {
-                                crate::settings::Appearance::Light
-                            }
-                            crate::settings::Appearance::Light => crate::settings::Appearance::Dark,
-                            crate::settings::Appearance::Dark => {
-                                crate::settings::Appearance::System
-                            }
-                        }
+                    studio::THEME..=studio::THEME_END => {
+                        settings.appearance = studio::APPEARANCES[id - studio::THEME];
                     }
-                    studio::FINISH => {
-                        settings.glass_finish = match settings.glass_finish {
-                            crate::settings::GlassFinish::Liquid => {
-                                crate::settings::GlassFinish::Frosted
-                            }
-                            crate::settings::GlassFinish::Frosted => {
-                                crate::settings::GlassFinish::Solid
-                            }
-                            crate::settings::GlassFinish::Solid => {
-                                crate::settings::GlassFinish::Liquid
-                            }
-                        }
+                    studio::GLASS..=studio::GLASS_END => {
+                        settings.glass_finish = studio::FINISHES[id - studio::GLASS];
+                    }
+                    studio::ACCENT..=studio::ACCENT_END => {
+                        settings.accent = crate::accent::CHOICES[id - studio::ACCENT].to_owned();
                     }
                     studio::MOTION => settings.reduced_motion = !settings.reduced_motion,
                     studio::CONTRAST => settings.high_contrast = !settings.high_contrast,
@@ -3501,6 +3567,7 @@ impl Ui {
         }
         {
             let settings = self.settings.borrow();
+            theme::set_accent(&settings.accent);
             theme::configure(settings.appearance, settings.glass_finish);
         }
         self.update_studio();
@@ -3822,7 +3889,14 @@ impl Ui {
                 self.launch(apps::action("Task Manager", "taskmgr.exe"));
             }
             Widget::QuickToggles => {
-                crate::widget_data::system::open_windows_quick_settings();
+                let index = self
+                    .entries
+                    .borrow()
+                    .iter()
+                    .position(|app| Widget::of(app) == Some(widget));
+                if let Some(index) = index {
+                    self.show_quick_panel(index, quick_panel::Page::Main);
+                }
             }
             Widget::DoNotDisturb | Widget::Notifications => {
                 self.launch(apps::action("Notifications", "ms-settings:notifications"));
@@ -4591,6 +4665,95 @@ impl Ui {
         }
     }
 
+    /// The split pills of the wide tile switch their radio or open their page.
+    fn quick_tile_clicked(&self, index: usize, press_x: Option<i32>) {
+        use crate::widget_tiles::QuickSpot;
+        let layout = self.active_dock().layout.get();
+        let icon_size = self.settings.borrow().icon_size;
+        let toggles = self.widgets.borrow().local.probe.quick_toggles;
+        let x = press_x.map(|px| px as f32 / layout.scale - layout.center(Item::Pin(index)));
+        let spot = x.and_then(|x| {
+            crate::widget_tiles::quick_toggle_at(layout.slot_width(index), icon_size, x)
+        });
+        match spot {
+            Some(QuickSpot::WifiSwitch) => {
+                self.quick_panel
+                    .toggle_radio(quick_panel::Page::Wifi, !toggles.wifi);
+            }
+            Some(QuickSpot::BluetoothSwitch) => {
+                self.quick_panel
+                    .toggle_radio(quick_panel::Page::Bluetooth, !toggles.bluetooth);
+            }
+            Some(QuickSpot::WifiPage) => self.show_quick_panel(index, quick_panel::Page::Wifi),
+            Some(QuickSpot::BluetoothPage) => {
+                self.show_quick_panel(index, quick_panel::Page::Bluetooth)
+            }
+            None => self.show_quick_panel(index, quick_panel::Page::Main),
+        }
+    }
+
+    fn show_quick_panel(&self, index: usize, page: quick_panel::Page) {
+        // A second click on the tile closes what the first one opened.
+        if self.quick_panel.just_closed() && self.quick_panel.page() == page {
+            return;
+        }
+        if self.quick_panel.visible() && self.quick_panel.page() == page {
+            self.quick_panel.hide();
+            return;
+        }
+        self.hide_preview();
+        self.dismiss_panel(false, false);
+        self.studio.hide();
+        self.tray_flyout.hide();
+        self.media_panel.hide();
+        let dock = self.active_dock();
+        self.quick_dock.set(Some(dock.hwnd));
+        let layout = dock.layout.get();
+        let material = {
+            let settings = self.settings.borrow();
+            crate::glass::Material {
+                scale: layout.scale,
+                contrast: settings.high_contrast || self.system_contrast.get(),
+                opacity: settings.opacity,
+                tint: settings.tint,
+            }
+        };
+        let monitor = unsafe { MonitorFromWindow(dock.hwnd, MONITOR_DEFAULTTONEAREST) };
+        let work = monitor_info(monitor).map_or(dock.area.get(), |info| info.rcWork);
+        self.quick_panel.show(
+            page,
+            layout,
+            layout.center(Item::Pin(index)),
+            work,
+            material,
+            monitor.0 as isize,
+            !self.reduced_motion(),
+        );
+    }
+
+    fn quick_command(&self, command: quick_panel::Command) {
+        match command {
+            quick_panel::Command::Launch(name, target) => {
+                self.launch(apps::action(name, target));
+            }
+            quick_panel::Command::ToggleTheme => self.toggle_theme(),
+        }
+    }
+
+    /// Keeps the dock tile in step with the radios the flyout knows about.
+    fn quick_news(&self) {
+        let Some((wifi, bluetooth)) = self.quick_panel.news() else {
+            return;
+        };
+        {
+            let mut widgets = self.widgets.borrow_mut();
+            let toggles = &mut widgets.local.probe.quick_toggles;
+            toggles.wifi = wifi == Some(true);
+            toggles.bluetooth = bluetooth == Some(true);
+        }
+        self.draw_or_report();
+    }
+
     fn show_media_panel(&self, index: usize) {
         self.hide_preview();
         self.dismiss_panel(false, false);
@@ -5058,6 +5221,7 @@ impl Ui {
         freed |= self.calendar.trim_if_hidden(now);
         freed |= self.resource_monitor.trim_if_hidden(now);
         freed |= self.media_panel.trim_if_hidden(now);
+        freed |= self.quick_panel.trim_if_hidden(now);
         freed |= self.panel.trim_if_hidden(now);
         freed |= self.tray_flyout.trim_if_hidden(now);
         freed |= self.wallpaper_browser.trim_if_hidden(now);
@@ -5066,6 +5230,7 @@ impl Ui {
         }
         let any_popup_visible = self.panel.open.get()
             || self.media_panel.visible()
+            || self.quick_panel.visible()
             || self.resource_monitor.visible()
             || self.tray_flyout.visible()
             || self.wallpaper_browser.visible()
@@ -5324,10 +5489,18 @@ impl Ui {
                 let Some(name) = agenda::PROVIDERS.get(provider) else {
                     return;
                 };
+                // The link lives on the provider's site, so open that page first.
+                let hint = match agenda::FEED_PAGES[provider] {
+                    Some((page, hint)) => {
+                        self.open_app(apps::action(&format!("{name} calendar settings"), page));
+                        format!("{hint} Paste it here.")
+                    }
+                    None => "Paste the private HTTPS or webcal iCalendar address.".to_owned(),
+                };
                 let Some(url) = self.prompt(
                     self.calendar.hwnd,
                     &format!("Connect {name} calendar"),
-                    "Paste the private HTTPS or webcal iCalendar subscription address.",
+                    &hint,
                     "",
                 ) else {
                     return;
@@ -5547,6 +5720,9 @@ impl Ui {
         if !visible && self.media_dock.get() == Some(dock.hwnd) {
             self.media_panel.hide();
         }
+        if !visible && self.quick_dock.get() == Some(dock.hwnd) {
+            self.quick_panel.hide();
+        }
         if visible == unsafe { IsWindowVisible(dock.hwnd).as_bool() } {
             return;
         }
@@ -5620,6 +5796,7 @@ impl Ui {
                     || (self.panel.open.get() && self.panel_dock.get() == Some(dock.hwnd))
                     || (self.tray_flyout.visible() && self.tray_dock.get() == Some(dock.hwnd))
                     || (self.media_panel.visible() && self.media_dock.get() == Some(dock.hwnd))
+                    || (self.quick_panel.visible() && self.quick_dock.get() == Some(dock.hwnd))
                     || (self.hover_dock.get() == Some(dock.hwnd)
                         && self
                             .preview
@@ -6572,6 +6749,67 @@ unsafe extern "system" fn media_panel_proc(
     unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
 }
 
+unsafe extern "system" fn quick_panel_proc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+) -> LRESULT {
+    if let Some(app) = state() {
+        let panel = &app.quick_panel;
+        match msg {
+            quick_panel::NEWS => app.quick_news(),
+            WM_ACTIVATE if wp.0 & 0xffff == WA_INACTIVE as usize => panel.hide(),
+            WM_CLOSE => panel.hide(),
+            WM_TIMER if wp.0 == quick_panel::GLASS_TIMER => panel.refresh_glass(),
+            WM_TIMER if wp.0 == quick_panel::ANIMATE_TIMER => panel.animation_frame(),
+            WM_MOUSEMOVE => {
+                let mut track = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                unsafe {
+                    let _ = TrackMouseEvent(&mut track);
+                }
+                panel.hover(Some(point(lp)));
+            }
+            WM_MOUSELEAVE => panel.hover(None),
+            WM_LBUTTONDOWN => {
+                if panel.press(point(lp)) {
+                    unsafe {
+                        SetCapture(hwnd);
+                    }
+                }
+            }
+            WM_LBUTTONUP => {
+                let command = panel.release(point(lp));
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+                if let Some(command) = command {
+                    app.quick_command(command);
+                }
+            }
+            WM_CAPTURECHANGED => panel.cancel_drag(),
+            WM_MOUSEWHEEL => panel.wheel((wp.0 >> 16) as u16 as i16),
+            WM_KEYDOWN => {
+                let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+                if let Some(command) = panel.key(wp.0 as u16, shift) {
+                    app.quick_command(command);
+                }
+            }
+            WM_CHAR => panel.character(wp.0 as u16),
+            WM_PAINT => panel.paint(),
+            WM_ERASEBKGND => return LRESULT(1),
+            _ => return unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+        }
+        return LRESULT(0);
+    }
+    unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+}
+
 unsafe extern "system" fn tray_flyout_proc(
     hwnd: HWND,
     message: u32,
@@ -6830,6 +7068,11 @@ unsafe extern "system" fn panel_proc(
     if let Some(app) = state() {
         match message {
             WM_CLOSE => app.dismiss_panel(true, true),
+            WM_LBUTTONUP if app.panel.button_at(point(lparam)).is_some() => {
+                if let Some(index) = app.panel.button_at(point(lparam)) {
+                    app.browse(index);
+                }
+            }
             WM_LBUTTONDOWN if app.panel.drag_header(point(lparam)) => unsafe {
                 app.panel.begin_drag(cursor());
                 SetCapture(hwnd);
@@ -6868,6 +7111,8 @@ unsafe extern "system" fn panel_proc(
                 let reason = (wparam.0 >> 16) as u32;
                 if id == QUERY && reason == EN_CHANGE {
                     unsafe {
+                        // Over glass the edit draws no background of its own.
+                        let _ = InvalidateRect(Some(app.panel.edit), None, true);
                         let _ = PostMessageW(Some(hwnd), UPDATE_ROWS, WPARAM(0), LPARAM(0));
                     }
                 } else if id == RESULTS && reason == LBN_DBLCLK {
@@ -6964,6 +7209,11 @@ unsafe extern "system" fn panel_keys(
                 x if x == VK_RETURN.0 => app.open_selection(),
                 x if x == VK_UP.0 => app.panel.navigate(-1),
                 x if x == VK_DOWN.0 => app.panel.navigate(1),
+                x if (u16::from(b'1')..=u16::from(b'4')).contains(&x)
+                    && unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0 =>
+                {
+                    app.browse(usize::from(x - u16::from(b'1')));
+                }
                 x if x == VK_TAB.0 && unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0 => {
                     app.toggle_window_switcher();
                     unsafe {

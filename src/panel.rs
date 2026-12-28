@@ -19,8 +19,26 @@ use windows::core::{Result, w};
 pub const QUERY: usize = 101;
 pub const RESULTS: usize = 102;
 pub const DRAG_FRAME: usize = 1;
-const WIDTH: f32 = 490.0;
-const HEIGHT: f32 = 452.0;
+const WIDTH: f32 = 600.0;
+/// Height with results; before anything is typed only the bar shows.
+const HEIGHT: f32 = 418.0;
+const BAR: f32 = 68.0;
+/// The search field's right edge and the round buttons after it.
+const FIELD_RIGHT: f32 = 408.0;
+const BUTTON: f32 = 38.0;
+
+/// The ways to browse without typing: what each puts in the search field, and its icon.
+pub const BROWSE: [(&str, WidgetIcon); 4] = [
+    ("apps: ", WidgetIcon::Grid),
+    ("files: ", WidgetIcon::FolderClock),
+    ("windows: ", WidgetIcon::AppWindow),
+    ("clips: ", WidgetIcon::ListChecks),
+];
+
+/// The left edge of a browse button, in logical pixels.
+fn button_left(index: usize) -> f32 {
+    420.0 + 44.0 * index as f32
+}
 
 #[derive(Clone)]
 pub enum Row {
@@ -107,12 +125,15 @@ pub struct Panel {
     palette: RefCell<Palette>,
     geometry: Cell<Geometry>,
     floating: Cell<Option<[i32; 2]>>,
+    /// Set for a keyboard opening: the pointer, naming the screen to centre on.
+    centered: Cell<Option<POINT>>,
     drag: Cell<Option<Drag>>,
     animation: Cell<Animation>,
     region: Cell<Option<[i32; 4]>>,
     opacity: Cell<u8>,
     applied_alpha: Cell<Option<u8>>,
     status: RefCell<String>,
+    edit_glass: Cell<HBRUSH>,
     refreshing: Cell<bool>,
     idle: Cell<crate::perf::BufferIdleTracker>,
 }
@@ -261,6 +282,7 @@ impl Panel {
                     monitor: RECT::default(),
                 }),
                 floating: Cell::new(None),
+                centered: Cell::new(None),
                 drag: Cell::new(None),
                 animation: Cell::new(Animation::default()),
                 region: Cell::new(None),
@@ -277,18 +299,34 @@ impl Panel {
                 results_buffer: RefCell::new(None),
                 current_clip: Cell::new([0; 4]),
                 status: RefCell::new(String::new()),
+                edit_glass: Cell::new(HBRUSH::default()),
                 refreshing: Cell::new(false),
                 idle: Cell::new(crate::perf::BufferIdleTracker::new()),
             })
         }
     }
 
-    pub fn set_floating(&self, position: Option<[i32; 2]>) {
-        self.floating.set(position);
+    /// Spotlight-style placement in the middle of the screen under `pointer`;
+    /// `None` returns to the dock's search button or the dragged position.
+    pub fn set_centered(&self, pointer: Option<POINT>) {
+        self.centered.set(pointer);
     }
 
     pub fn drag_header(&self, point: POINT) -> bool {
-        self.open.get() && (0..(55.0 * self.geometry.get().scale) as i32).contains(&point.y)
+        self.open.get()
+            && (0..(BAR * self.geometry.get().scale) as i32).contains(&point.y)
+            && self.button_at(point).is_none()
+    }
+
+    /// The browse button under a client point.
+    pub fn button_at(&self, point: POINT) -> Option<usize> {
+        let scale = self.geometry.get().scale.max(0.01);
+        let (x, y) = (point.x as f32 / scale, point.y as f32 / scale);
+        let top = (BAR - BUTTON) / 2.0;
+        (0..BROWSE.len()).find(|&index| {
+            let left = button_left(index);
+            (left..left + BUTTON).contains(&x) && (top..top + BUTTON).contains(&y)
+        })
     }
 
     pub fn begin_drag(&self, pointer: POINT) {
@@ -365,16 +403,18 @@ impl Panel {
         }
     }
 
-    pub fn finish_drag(&self) -> Option<[i32; 2]> {
-        let drag = self.drag.take()?;
+    /// Ends a drag; true when the panel was actually moved.
+    pub fn finish_drag(&self) -> bool {
+        let Some(drag) = self.drag.take() else {
+            return false;
+        };
         self.stop_drag_frames();
-        if !drag.moved {
-            return None;
+        if drag.moved {
+            let geometry = self.geometry.get();
+            self.floating.set(Some([geometry.x, geometry.y]));
+            self.centered.set(None);
         }
-        let geometry = self.geometry.get();
-        let position = [geometry.x, geometry.y];
-        self.floating.set(Some(position));
-        Some(position)
+        drag.moved
     }
 
     fn stop_drag_frames(&self) {
@@ -396,7 +436,11 @@ impl Panel {
             geometry.bounds(),
             material.contrast,
             geometry.scale,
-            24.0,
+            if geometry.height <= (BAR * geometry.scale).ceil() as i32 {
+                BAR / 2.0
+            } else {
+                24.0
+            },
             None,
         );
         let has_image = self.glass.borrow().has_image();
@@ -412,15 +456,19 @@ impl Panel {
         if self.drag.get().is_some() {
             return;
         }
-        let floating = self.floating.get();
+        let centered = self.centered.get();
+        let floating = self.floating.get().filter(|_| centered.is_none());
         let current = self.geometry.get();
-        let anchored_open = self.open.get() && floating.is_none();
+        let anchored_open = self.open.get() && floating.is_none() && centered.is_none();
         let search = if anchored_open {
             current.anchor
         } else {
             layout.search_anchor()
         };
-        let reference = floating.map_or(search, |[x, y]| POINT { x, y });
+        let reference =
+            centered.unwrap_or_else(|| floating.map_or(search, |[x, y]| POINT { x, y }));
+        // A dragged or centred panel belongs to the screen it is on, not the dock's.
+        let free = floating.is_some() || centered.is_some();
         let monitor = unsafe { MonitorFromPoint(reference, MONITOR_DEFAULTTONEAREST) };
         let mut info = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
@@ -428,7 +476,7 @@ impl Panel {
         };
         let mut display_scale = layout.dpi_scale;
         let has_monitor = unsafe { GetMonitorInfoW(monitor, &mut info).as_bool() };
-        let work = if floating.is_some() && has_monitor {
+        let work = if free && has_monitor {
             let (mut x, mut y) = (96, 96);
             if unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y).is_ok() } {
                 display_scale = x as f32 / 96.0;
@@ -440,8 +488,18 @@ impl Panel {
         let scale = display_scale.min((work.bottom - work.top).max(1) as f32 / (HEIGHT + 86.0));
         let px = |value: f32| (scale * value).round() as i32;
         let width = px(WIDTH).min(work.right - work.left);
-        let height = px(HEIGHT);
-        let [x, y] = floating.unwrap_or(if anchored_open {
+        // The bar keeps its place when the results open below it.
+        let expanded = !self.query().trim().is_empty();
+        let full_height = px(HEIGHT);
+        let height = if expanded { full_height } else { px(BAR) };
+        let middle = centered.map(|_| {
+            [
+                work.left + (work.right - work.left - width) / 2,
+                // A little above the middle, where the eyes are.
+                work.top + (work.bottom - work.top - full_height) * 35 / 100,
+            ]
+        });
+        let [x, y] = middle.or(floating).unwrap_or(if anchored_open {
             [current.x, current.y]
         } else {
             [
@@ -451,7 +509,7 @@ impl Panel {
         });
         let x = x.clamp(work.left, work.right - width);
         let y = y.clamp(work.top, work.bottom - height);
-        let anchor = if floating.is_some() {
+        let anchor = if free {
             POINT {
                 x: x + width / 2,
                 y: y + height,
@@ -499,17 +557,17 @@ impl Panel {
                 }
                 let _ = MoveWindow(
                     self.edit,
-                    px(34.0),
-                    px(71.0),
-                    (width - px(68.0)).max(1),
+                    px(52.0),
+                    px(23.0),
+                    px(FIELD_RIGHT - 66.0),
                     px(22.0),
                     true,
                 );
                 let _ = MoveWindow(
                     self.list,
-                    px(20.0),
-                    px(110.0),
-                    (width - px(40.0)).max(1),
+                    px(16.0),
+                    px(76.0),
+                    (width - px(32.0)).max(1),
                     px(306.0),
                     true,
                 );
@@ -520,6 +578,7 @@ impl Panel {
                     Some(LPARAM(px(34.0) as isize)),
                 );
             }
+            let _ = ShowWindow(self.list, if expanded { SW_SHOWNA } else { SW_HIDE });
             let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
         if self.open.get() {
@@ -787,8 +846,21 @@ impl Panel {
         let right =
             (right_start as f32 + (geometry.width - right_start) as f32 * eased).round() as i32;
         let top = ((geometry.height - seed).max(0) as f32 * (1.0 - eased)).round() as i32;
-        let radius = ((12.0 + 26.0 * eased) * geometry.scale).round() as i32;
-        let clip = [left, top, right.max(left + 1) + 1, geometry.height + 1];
+        // The bare bar is a pill.
+        let resting = if geometry.height <= (BAR * geometry.scale).ceil() as i32 {
+            BAR
+        } else {
+            38.0
+        };
+        let radius = ((12.0 + (resting - 12.0) * eased) * geometry.scale).round() as i32;
+        let clip = if self.centered.get().is_some() {
+            // In the middle of the screen it grows from its own centre.
+            let inset = |side: i32| ((1.0 - eased) * side as f32 * 0.04).round() as i32;
+            let (x, y) = (inset(geometry.width), inset(geometry.height));
+            [x, y, geometry.width - x + 1, geometry.height - y + 1]
+        } else {
+            [left, top, right.max(left + 1) + 1, geometry.height + 1]
+        };
         self.current_clip.set(clip);
         let resting_alpha = if self.glass.borrow().has_image() {
             255
@@ -866,7 +938,11 @@ impl Panel {
             geometry.bounds(),
             false,
             geometry.scale,
-            24.0,
+            if geometry.height <= (BAR * geometry.scale).ceil() as i32 {
+                BAR / 2.0
+            } else {
+                24.0
+            },
             None,
         );
         let has_image = self.glass.borrow().has_image();
@@ -881,7 +957,8 @@ impl Panel {
 
     fn repaint_glass(&self, urgent: bool) {
         unsafe {
-            // The edit has its own opaque background and stays untouched by glass frames.
+            // The edit paints its own piece of the glass, so it follows new frames.
+            let _ = InvalidateRect(Some(self.edit), None, true);
             let _ = InvalidateRect(Some(self.hwnd), None, false);
             let _ = InvalidateRect(Some(self.list), None, false);
             if urgent {
@@ -902,6 +979,8 @@ impl Panel {
         let scale = self.geometry.get().scale;
         unsafe {
             let _ = GetClientRect(self.list, &mut rect);
+            // Under the glass too: a sample taken while collapsed is shorter.
+            FillRect(dc, &rect, self.palette.borrow().background_brush);
             if let Some(dib) = self.glass.borrow().image() {
                 let _ = BitBlt(
                     dc,
@@ -910,12 +989,10 @@ impl Panel {
                     rect.right,
                     rect.bottom,
                     Some(dib.dc),
-                    (20.0 * scale).round() as i32,
-                    (110.0 * scale).round() as i32,
+                    (16.0 * scale).round() as i32,
+                    (76.0 * scale).round() as i32,
                     SRCCOPY,
                 );
-            } else {
-                FillRect(dc, &rect, self.palette.borrow().background_brush);
             }
             let first = SendMessageW(self.list, LB_GETTOPINDEX, None, None).0.max(0) as usize;
             let selected = SendMessageW(self.list, LB_GETCURSEL, None, None).0 as usize;
@@ -947,6 +1024,17 @@ impl Panel {
 
     pub fn control_color(&self, dc: HDC, edit: bool) -> isize {
         let palette = self.palette.borrow();
+        if edit
+            && !palette.contrast
+            && self.glass.borrow().image().is_some()
+            && let Some(brush) = self.glass_behind_edit()
+        {
+            unsafe {
+                SetTextColor(dc, palette.ink);
+                SetBkMode(dc, TRANSPARENT);
+            }
+            return brush.0 as isize;
+        }
         let (color, brush) = if edit {
             (palette.input, palette.input_brush)
         } else {
@@ -957,6 +1045,46 @@ impl Panel {
             SetBkColor(dc, color);
         }
         brush.0 as isize
+    }
+
+    /// A brush showing the piece of glass the search field sits on, which is as
+    /// close to a transparent edit control as Windows gets.
+    fn glass_behind_edit(&self) -> Option<HBRUSH> {
+        let mut at = RECT::default();
+        unsafe {
+            GetWindowRect(self.edit, &mut at).ok()?;
+            let mut origin = POINT {
+                x: at.left,
+                y: at.top,
+            };
+            ScreenToClient(self.hwnd, &mut origin).ok().ok()?;
+            let (width, height) = (at.right - at.left, at.bottom - at.top);
+            let crop = Dib::new(width.max(1), height.max(1)).ok()?;
+            let glass = self.glass.borrow();
+            BitBlt(
+                crop.dc,
+                0,
+                0,
+                width,
+                height,
+                Some(glass.image()?.dc),
+                origin.x,
+                origin.y,
+                SRCCOPY,
+            )
+            .ok()?;
+            let bitmap = GetCurrentObject(crop.dc, OBJ_BITMAP);
+            // The brush keeps its own copy of the pixels.
+            let brush = CreatePatternBrush(HBITMAP(bitmap.0));
+            if brush.is_invalid() {
+                return None;
+            }
+            let old = self.edit_glass.replace(brush);
+            if !old.is_invalid() {
+                let _ = DeleteObject(old.into());
+            }
+            Some(brush)
+        }
     }
 
     pub fn paint(&self) {
@@ -970,6 +1098,7 @@ impl Panel {
         unsafe {
             let mut bounds = RECT::default();
             let _ = GetClientRect(self.hwnd, &mut bounds);
+            FillRect(dc, &bounds, palette.background_brush);
             if let Some(dib) = self.glass.borrow().image() {
                 let _ = BitBlt(
                     dc,
@@ -982,71 +1111,72 @@ impl Panel {
                     0,
                     SRCCOPY,
                 );
-            } else {
-                FillRect(dc, &bounds, palette.background_brush);
             }
             let px = |value: f32| (geometry.scale * value).round() as i32;
+            let shell = theme::Palette::new(palette.contrast);
             let border = RECT {
-                left: px(20.0),
-                right: bounds.right - px(20.0),
-                top: px(62.0),
-                bottom: px(101.0),
+                left: px(16.0),
+                right: px(FIELD_RIGHT),
+                top: px(14.0),
+                bottom: px(54.0),
             };
-            theme::field(
-                dc,
-                border,
-                self.edit,
-                &theme::Palette::new(palette.contrast),
-                geometry.scale,
-            );
-
-            text(
-                dc,
-                fonts.title,
-                palette.ink,
-                if crate::window_search::query(&self.query()).is_some() {
-                    "Switch windows"
-                } else {
-                    "Quick access"
-                },
-                RECT {
-                    left: px(21.0),
-                    top: px(16.0),
-                    right: bounds.right - px(21.0),
-                    bottom: px(53.0),
-                },
-                DT_LEFT,
-            );
-            let grip = CreateSolidBrush(palette.muted);
-            for x in [bounds.right - px(39.0), bounds.right - px(32.0)] {
-                for y in [px(24.0), px(31.0), px(38.0)] {
-                    FillRect(
-                        dc,
-                        &RECT {
-                            left: x,
-                            top: y,
-                            right: x + px(3.0),
-                            bottom: y + px(3.0),
-                        },
-                        grip,
-                    );
-                }
+            // Glass needs no box around the field; high contrast and no-glass do.
+            if palette.contrast || self.glass.borrow().image().is_none() {
+                theme::field(dc, border, self.edit, &shell, geometry.scale);
             }
-            let _ = DeleteObject(grip.into());
-            let status = self.status.borrow();
-            text(
+            icon(
                 dc,
-                fonts.small,
+                WidgetIcon::Search,
+                [px(28.0), px(25.0)],
+                px(18.0),
                 palette.muted,
-                &status,
-                RECT {
-                    left: px(22.0),
-                    top: px(421.0),
-                    right: bounds.right - px(22.0),
-                    bottom: px(443.0),
-                },
-                DT_LEFT,
             );
+            let query = self.query();
+            for (index, (prefix, glyph)) in BROWSE.iter().enumerate() {
+                let active = query.starts_with(prefix.trim_end());
+                let left = px(button_left(index));
+                let top = px((BAR - BUTTON) / 2.0);
+                let circle = RECT {
+                    left,
+                    top,
+                    right: left + px(BUTTON),
+                    bottom: top + px(BUTTON),
+                };
+                let fill = if active {
+                    shell.selected
+                } else {
+                    shell.control
+                };
+                theme::round(dc, circle, px(BUTTON), fill, shell.rim, 1);
+                let inset = (px(BUTTON) - px(18.0)) / 2;
+                icon(
+                    dc,
+                    *glyph,
+                    [left + inset, top + inset],
+                    px(18.0),
+                    if active {
+                        COLORREF(0x00ff_ffff)
+                    } else {
+                        palette.ink
+                    },
+                );
+            }
+            if bounds.bottom > px(BAR) {
+                let status = self.status.borrow();
+                text(
+                    dc,
+                    fonts.small,
+                    palette.muted,
+                    &status,
+                    RECT {
+                        left: px(20.0),
+                        top: px(388.0),
+                        right: bounds.right - px(20.0),
+                        bottom: px(410.0),
+                    },
+                    DT_LEFT,
+                );
+            }
         }
     }
 
@@ -1080,33 +1210,9 @@ impl Panel {
             };
             if let Some(icon) = custom_icon {
                 let size = (26.0 * scale).round().max(18.0) as i32;
-                if let Some(pixels) =
-                    crate::widget_icons::pixels(icon, size, crate::theme::channels(palette.accent))
-                    && let Ok(mut image) = Dib::new(size, size)
-                {
-                    image.pixels().copy_from_slice(&pixels);
-                    let top = bounds.top + ((bounds.bottom - bounds.top - size) / 2);
-                    let _ = GdiFlush();
-                    let _ = AlphaBlend(
-                        dc,
-                        bounds.left,
-                        top,
-                        size,
-                        size,
-                        image.dc,
-                        0,
-                        0,
-                        size,
-                        size,
-                        BLENDFUNCTION {
-                            BlendOp: AC_SRC_OVER as u8,
-                            SourceConstantAlpha: 255,
-                            AlphaFormat: AC_SRC_ALPHA as u8,
-                            ..Default::default()
-                        },
-                    );
-                    bounds.left += size + (9.0 * scale).round() as i32;
-                }
+                let top = bounds.top + ((bounds.bottom - bounds.top - size) / 2);
+                self::icon(dc, icon, [bounds.left, top], size, palette.accent);
+                bounds.left += size + (9.0 * scale).round() as i32;
             }
             let category = RECT {
                 left: bounds.right - (114.0 * scale).round() as i32,
@@ -1152,6 +1258,38 @@ impl Panel {
     }
 }
 
+/// Draws a tinted icon with its top left corner at `at`.
+fn icon(dc: HDC, glyph: WidgetIcon, [x, y]: [i32; 2], size: i32, color: COLORREF) {
+    let Some(pixels) = crate::widget_icons::pixels(glyph, size, theme::channels(color)) else {
+        return;
+    };
+    let Ok(mut image) = Dib::new(size, size) else {
+        return;
+    };
+    image.pixels().copy_from_slice(&pixels);
+    unsafe {
+        let _ = GdiFlush();
+        let _ = AlphaBlend(
+            dc,
+            x,
+            y,
+            size,
+            size,
+            image.dc,
+            0,
+            0,
+            size,
+            size,
+            BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+                ..Default::default()
+            },
+        );
+    }
+}
+
 unsafe fn text(
     dc: HDC,
     font: HFONT,
@@ -1185,7 +1323,6 @@ unsafe fn text(
 }
 
 struct Fonts {
-    title: HFONT,
     body: HFONT,
     small: HFONT,
 }
@@ -1194,7 +1331,6 @@ impl Fonts {
     fn new(scale: f32) -> Self {
         let px = |value: f32| -(value * scale).round() as i32;
         Self {
-            title: theme::font(px(theme::TITLE as f32), 600),
             body: theme::font(px(theme::BODY as f32), 400),
             small: theme::font(px(theme::CAPTION as f32), 400),
         }
@@ -1204,7 +1340,7 @@ impl Fonts {
 impl Drop for Fonts {
     fn drop(&mut self) {
         unsafe {
-            for font in [self.title, self.body, self.small] {
+            for font in [self.body, self.small] {
                 let _ = DeleteObject(font.into());
             }
         }
@@ -1250,6 +1386,168 @@ impl Drop for Palette {
             for brush in [self.background_brush, self.input_brush] {
                 let _ = DeleteObject(brush.into());
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    unsafe extern "system" fn inert(
+        hwnd: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        _: usize,
+        _: usize,
+    ) -> windows::Win32::Foundation::LRESULT {
+        unsafe { windows::Win32::UI::Shell::DefSubclassProc(hwnd, message, wparam, lparam) }
+    }
+
+    #[test]
+    #[ignore = "renders README frames from synthetic data; run with --test-threads=1"]
+    fn render_readme_frames() {
+        theme::register_fonts();
+        let folder = std::path::PathBuf::from(std::env::var_os("GLASSDRIFT_PREVIEWS").unwrap());
+        theme::set_accent("#7aa2f7");
+        theme::configure(
+            crate::settings::Appearance::Dark,
+            crate::settings::GlassFinish::Solid,
+        );
+        let instance = unsafe { windows::Win32::System::LibraryLoader::GetModuleHandleW(None) };
+        let instance: HINSTANCE = instance.unwrap().into();
+        let window = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!("search preview"),
+                WS_POPUP,
+                0,
+                0,
+                WIDTH as i32,
+                HEIGHT as i32,
+                None,
+                None,
+                Some(instance),
+                None,
+            )
+        }
+        .unwrap();
+        let panel = Panel::new(window, instance, Some(inert)).unwrap();
+        for (frame, typed) in ["", "c", "ca", "12*(3+4)"].into_iter().enumerate() {
+            panel.set_query(typed);
+            let height = if typed.is_empty() { BAR } else { HEIGHT } as i32;
+            panel.geometry.set(Geometry {
+                x: 0,
+                y: 0,
+                width: WIDTH as i32,
+                height,
+                scale: 1.0,
+                anchor: POINT::default(),
+                monitor: RECT::default(),
+            });
+            panel.font.replace(Fonts::new(1.0));
+            panel.palette.replace(Palette::new(false));
+            let rows = match typed {
+                "" => Vec::new(),
+                "12*(3+4)" => vec![Row::Calculation {
+                    expression: typed.into(),
+                    value: "84".into(),
+                }],
+                _ => ["Calculator", "Calendar", "Camera"]
+                    .into_iter()
+                    .filter(|name| name.to_lowercase().starts_with(typed))
+                    .map(|name| Row::App {
+                        app: crate::apps::action(name, "glassdrift:preview"),
+                        category: "App",
+                    })
+                    .collect(),
+            };
+            let status = if rows.is_empty() {
+                String::new()
+            } else {
+                "\u{2191} \u{2193} Select    Enter Open".into()
+            };
+            panel.update_rows(rows, status, false);
+            let width = WIDTH as i32;
+            let mut page = Dib::new(width, HEIGHT as i32).unwrap();
+            unsafe {
+                let _ = MoveWindow(window, 0, 0, width, height, false);
+                let _ = MoveWindow(panel.edit, 52, 23, FIELD_RIGHT as i32 - 66, 22, false);
+                let _ = MoveWindow(panel.list, 16, 76, width - 32, 306, false);
+                let font = panel.font.borrow().body.0 as usize;
+                for child in [panel.edit, panel.list] {
+                    SendMessageW(child, WM_SETFONT, Some(WPARAM(font)), Some(LPARAM(0)));
+                }
+                SendMessageW(panel.list, LB_SETITEMHEIGHT, None, Some(LPARAM(34)));
+            }
+            panel.paint_contents(page.dc);
+            unsafe {
+                // The child controls paint themselves over the chrome.
+                let _ = SetViewportOrgEx(page.dc, 52, 23, None);
+                let text = if typed.is_empty() {
+                    "Search apps and files"
+                } else {
+                    typed
+                };
+                let color = if typed.is_empty() {
+                    panel.palette.borrow().muted
+                } else {
+                    panel.palette.borrow().ink
+                };
+                super::text(
+                    page.dc,
+                    panel.font.borrow().body,
+                    color,
+                    text,
+                    RECT {
+                        left: 2,
+                        top: 0,
+                        right: 320,
+                        bottom: 22,
+                    },
+                    DT_LEFT,
+                );
+                if !typed.is_empty() {
+                    let _ = SetViewportOrgEx(page.dc, 16, 76, None);
+                    let row_height = 34;
+                    for (index, row) in panel.rows.borrow().iter().enumerate() {
+                        let top = index as i32 * row_height;
+                        panel.draw_row(
+                            page.dc,
+                            RECT {
+                                left: 0,
+                                top,
+                                right: width - 32,
+                                bottom: top + row_height,
+                            },
+                            row,
+                            index == 0,
+                        );
+                    }
+                }
+                let _ = SetViewportOrgEx(page.dc, 0, 0, None);
+                let _ = GdiFlush();
+            }
+            let rgb: Vec<u8> = page
+                .pixels()
+                .iter()
+                .take((width * height) as usize)
+                .flat_map(|p| glass::rgb(*p))
+                .collect();
+            let file =
+                std::fs::File::create(folder.join(format!("readme-search-{frame}.png"))).unwrap();
+            let mut encoder = png::Encoder::new(file, width as u32, height as u32);
+            encoder.set_color(png::ColorType::Rgb);
+            encoder
+                .write_header()
+                .unwrap()
+                .write_image_data(&rgb)
+                .unwrap();
+        }
+        unsafe {
+            let _ = DestroyWindow(window);
         }
     }
 }

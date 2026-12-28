@@ -163,8 +163,8 @@ impl Layout {
             Item::Search => self.count,
             Item::Battery => return self.status_start() - 25.0,
             Item::Hidden => return self.status_start() + 19.0,
-            Item::Date => return self.status_start() + 68.0,
-            Item::Weather => return self.status_start() + 130.0,
+            Item::Date => return self.status_start() + 73.0,
+            Item::Weather => return self.status_start() + 137.0,
         };
         self.slot_centers[index]
     }
@@ -178,11 +178,15 @@ impl Layout {
             Item::Brand => BRAND_WIDTH * 0.48,
             Item::Battery => 23.0,
             Item::Hidden => 16.0,
-            Item::Date => 28.0,
-            Item::Weather => 38.0,
+            Item::Date => 35.0,
+            Item::Weather => 27.0,
             Item::Pin(index) => self.slot_widths[index] * 0.48,
             Item::Search => self.slot_widths[self.count] * 0.48,
         }
+    }
+
+    pub fn slot_width(&self, index: usize) -> f32 {
+        self.slot_widths[index]
     }
 
     pub fn has_same_slots(self, other: Self) -> bool {
@@ -471,20 +475,21 @@ impl Renderer {
         });
         let date = layout.center(Item::Date);
         let weather = layout.center(Item::Weather);
-        let clock_face = [date - 28.0, 13.0, weather + 38.0, 55.0];
+        let clock_face = [date - 35.0, 13.0, weather + 27.0, 55.0];
+        let skin = crate::theme::skin();
         canvas.round(
             clock_face,
             9.0,
-            [16, 27, 38],
+            skin.card,
             if frame.material.contrast { 255 } else { 94 },
         );
-        let seam = (date + weather) * 0.5;
-        canvas.round([seam, 21.0, seam + 0.6, 47.0], 0.3, [200, 226, 239], 68);
+        let seam = date + 36.5;
+        canvas.round([seam, 21.0, seam + 0.6, 47.0], 0.3, skin.line, 68);
         let brand_divider = LEFT + BRAND_WIDTH + 3.5;
         canvas.round(
             [brand_divider - 0.45, 18.0, brand_divider + 0.45, 52.0],
             0.45,
-            [230, 245, 250],
+            skin.line,
             108,
         );
         let mut previous = 0;
@@ -494,12 +499,7 @@ impl Renderer {
             }
             let x = layout.marker_x(boundary) + 3.5;
             let opacity = if boundary == layout.count { 108 } else { 58 };
-            canvas.round(
-                [x - 0.45, 18.0, x + 0.45, 52.0],
-                0.45,
-                [230, 245, 250],
-                opacity,
-            );
+            canvas.round([x - 0.45, 18.0, x + 0.45, 52.0], 0.45, skin.line, opacity);
             previous = boundary;
         }
 
@@ -515,17 +515,12 @@ impl Renderer {
         }
         if let Some(insertion) = frame.visual.insertion {
             let x = layout.marker_x(insertion);
-            canvas.round([x - 1.2, 11.0, x + 1.2, 57.0], 1.2, [204, 245, 255], 245);
+            canvas.round([x - 1.2, 11.0, x + 1.2, 57.0], 1.2, skin.accent, 245);
         }
         let grip = width * 0.5;
-        canvas.round(
-            [grip - 13.0, 4.5, grip + 13.0, 7.5],
-            1.5,
-            [218, 240, 251],
-            140,
-        );
+        canvas.round([grip - 13.0, 4.5, grip + 13.0, 7.5], 1.5, skin.line, 140);
         for x in [5.5, width - 5.5] {
-            canvas.round([x - 1.5, 25.0, x + 1.5, 44.0], 1.5, [218, 240, 251], 140);
+            canvas.round([x - 1.5, 25.0, x + 1.5, 44.0], 1.5, skin.line, 140);
         }
         if frame.editing {
             for index in 0..frame.items.len() {
@@ -697,7 +692,7 @@ impl Canvas<'_> {
                 // scale smoothly via bilinear sampling without churning the SVG raster cache.
                 let base_px = ((BRAND_WIDTH - 2.0) * self.layout.scale).round().max(32.0) as i32;
                 if let Some(pixels) =
-                    widget_icons::pixels(WidgetIcon::GlassDrift, base_px, [255, 255, 255])
+                    widget_icons::pixels(WidgetIcon::GlassDrift, base_px, crate::theme::skin().ink)
                 {
                     let side = base_px as usize;
                     if !frame.material.contrast {
@@ -765,13 +760,13 @@ impl Canvas<'_> {
                         self.round(
                             [center_x - 8.5, 59.0, center_x + 8.5, 62.0],
                             1.5,
-                            [14, 22, 31],
+                            crate::theme::skin().surface,
                             240,
                         );
                         self.round(
                             [center_x - 7.0, 59.7, center_x + 7.0, 61.3],
                             0.8,
-                            [206, 244, 255],
+                            crate::theme::skin().accent,
                             255,
                         );
                     }
@@ -779,13 +774,13 @@ impl Canvas<'_> {
                         self.round(
                             [center_x - 2.4, 58.3, center_x + 2.4, 63.1],
                             2.4,
-                            [21, 28, 39],
+                            crate::theme::skin().surface,
                             230,
                         );
                         self.round(
                             [center_x - 1.45, 59.25, center_x + 1.45, 62.15],
                             1.45,
-                            [245, 248, 254],
+                            crate::theme::skin().ink,
                             255,
                         );
                     }
@@ -802,7 +797,7 @@ impl Canvas<'_> {
                     self.round(
                         [center_x - 6.0, 59.0, center_x + 6.0, 61.0],
                         1.0,
-                        [214, 245, 255],
+                        crate::theme::skin().accent,
                         255,
                     );
                 }
@@ -813,7 +808,7 @@ impl Canvas<'_> {
             let outline = [center_x - width, 7.0, center_x + width, 54.0];
             self.shape(outline, |p| {
                 (
-                    [244, 250, 255],
+                    crate::theme::skin().ink,
                     220,
                     glass::distance(p, outline, 11.0).abs() - 0.65,
                 )
@@ -826,24 +821,23 @@ impl Canvas<'_> {
         let half = self.layout.item_half_width(item) - 1.0;
         let bounds = [x - half, 13.0, x + half, 55.0];
         let hover = frame.visual.hover == Some(item) || frame.visual.focus == Some(item);
+        let skin = crate::theme::skin();
         if matches!(item, Item::Battery | Item::Hidden) {
             self.round(
                 bounds,
                 10.0,
-                if hover { [47, 91, 109] } else { [17, 30, 42] },
+                if hover { skin.hover } else { skin.card },
                 if frame.material.contrast { 255 } else { 190 },
             );
         } else if hover {
             self.round(
                 [bounds[0] + 2.0, 15.0, bounds[2] - 2.0, 53.0],
                 9.0,
-                [62, 107, 131],
-                92,
+                skin.hover,
+                150,
             );
         }
-        let ink = [244, 249, 252];
-        let dim = [177, 213, 228];
-        let accent = [255, 103, 92];
+        let (ink, dim) = (skin.ink, skin.dim);
         match item {
             Item::Battery => {
                 if let Some(level) = reading.battery.level {
@@ -851,7 +845,8 @@ impl Canvas<'_> {
                     let liquid = if level <= 15 {
                         [181, 67, 82]
                     } else {
-                        [29, 104, 160]
+                        // Behind the percentage, so it stays close to the surface.
+                        glass::mix(skin.card, skin.accent, 0.45)
                     };
                     self.shape(bounds, |[px, py]| {
                         let wave = ((px - x) * 0.22 + reading.wave).sin() * 1.8;
@@ -866,26 +861,21 @@ impl Canvas<'_> {
                 self.line([x - 6.0, 35.0], [x, 29.0]);
                 self.line([x, 29.0], [x + 6.0, 35.0]);
             }
+            // Time over date, the way the two are read; weather stands beside them.
             Item::Date => {
-                self.label_sized(
-                    x,
-                    19.0,
-                    &reading.weekday.to_ascii_uppercase(),
-                    8.5,
-                    accent,
-                    66.0,
-                    14.0,
-                );
-                self.label_sized(x, 32.0, &reading.date, 16.0, ink, 62.0, 21.0);
+                let time = format!("{} {}", reading.time, reading.meridiem);
+                self.label_sized(x, 16.0, &time, 15.0, ink, 70.0, 21.0);
+                let date = format!("{}, {}", short_weekday(reading.weekday), reading.date);
+                self.label_sized(x, 37.0, &date, 9.5, dim, 70.0, 15.0);
             }
             Item::Weather => {
-                self.label_sized(x - 9.0, 15.0, &reading.time, 16.0, ink, 47.0, 22.0);
-                self.label_sized(x + 27.0, 20.0, reading.meridiem, 8.0, dim, 23.0, 15.0);
                 if let Some(condition) = reading.condition {
-                    self.weather_icon(x - 22.0, 43.0, condition);
-                    self.label_sized(x + 4.0, 36.0, reading.weather, 11.0, dim, 58.0, 18.0);
+                    self.weather_icon(x, 25.0, condition);
+                    self.label_sized(x, 34.0, reading.weather, 11.0, ink, 52.0, 18.0);
                 } else {
-                    self.label_sized(x, 37.0, reading.weather, 10.0, dim, 76.0, 17.0);
+                    // Nothing set up yet, or no answer yet: a quiet cloud, not a sentence.
+                    self.weather_icon(x, 27.0, "Cloudy");
+                    self.label_sized(x, 37.0, "Weather", 9.0, dim, 52.0, 15.0);
                 }
             }
             _ => {}
@@ -914,7 +904,7 @@ impl Canvas<'_> {
                 );
             }
         } else {
-            let cloud = [177, 213, 228];
+            let cloud = crate::theme::skin().dim;
             self.round([x - 5.4, y - 1.5, x + 5.4, y + 2.4], 1.9, cloud, 255);
             self.round([x - 3.0, y - 4.1, x + 2.6, y + 1.6], 2.7, cloud, 255);
             if matches!(condition, "Rain" | "Snow" | "Storm") {
@@ -1037,9 +1027,10 @@ impl Canvas<'_> {
         let half = available * 0.5;
         let vertical = card_height * 0.5;
         let bounds = [x - half, y - vertical, x + half, y + vertical];
+        let skin = crate::theme::skin();
         self.shape(bounds, |p| {
             let (color, alpha, d) = frame.material.shade(frame.backdrop, p, bounds, 11.0);
-            (glass::mix(color, [11, 21, 31], 0.44), alpha, d)
+            (glass::mix(color, skin.card, 0.55), alpha, d)
         });
         let mut media_view;
         let widget = if widget.kind == Widget::NowPlaying
@@ -1181,11 +1172,15 @@ impl Canvas<'_> {
         self.shape(bounds, |[px, py]| {
             let d = (px - x).hypot(py - y) - radius;
             let d = if ring { d.abs() - 0.75 } else { d };
-            ([21, 30, 39], 235, d - 0.8)
+            (crate::theme::skin().surface, 235, d - 0.8)
         });
         self.shape(bounds, |[px, py]| {
             let d = (px - x).hypot(py - y) - radius;
-            ([242, 249, 253], 255, if ring { d.abs() - 0.8 } else { d })
+            (
+                crate::theme::skin().ink,
+                255,
+                if ring { d.abs() - 0.8 } else { d },
+            )
         });
     }
 
@@ -1196,7 +1191,8 @@ impl Canvas<'_> {
             x.max(u) + 2.0,
             y.max(v) + 2.0,
         ];
-        for (color, radius) in [([21, 30, 39], 1.55), ([242, 249, 253], 0.8)] {
+        let skin = crate::theme::skin();
+        for (color, radius) in [(skin.surface, 1.55), (skin.ink, 0.8)] {
             self.shape(bounds, |[px, py]| {
                 let (dx, dy) = (u - x, v - y);
                 let t = (((px - x) * dx + (py - y) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
@@ -1409,6 +1405,11 @@ pub fn over(background: u32, [r, g, b]: Rgb, alpha: u32) -> u32 {
         | channel(u32::from(b), 0)
 }
 
+/// "Monday" as "Mon".
+fn short_weekday(weekday: &str) -> &str {
+    weekday.get(..3).unwrap_or(weekday)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1424,6 +1425,10 @@ mod tests {
         use std::io::BufWriter;
 
         crate::theme::register_fonts();
+        crate::theme::configure(
+            crate::settings::Appearance::Dark,
+            crate::settings::GlassFinish::Liquid,
+        );
         let output =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/previews/dock-demo");
         std::fs::create_dir_all(&output).unwrap();
@@ -1451,16 +1456,23 @@ mod tests {
             true,
         );
         let widgets = Widgets::default();
+        // Real icons of programs every Windows install has, so the picture is
+        // what a dock looks like and still shows nothing of anyone's own.
+        let _ = unsafe {
+            windows::Win32::System::Com::CoInitializeEx(
+                None,
+                windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+            )
+        };
         let icons = [
-            widget_demo_icon(WidgetIcon::Grid, 40, [224, 237, 255]),
-            widget_demo_icon(WidgetIcon::Calendar, 40, [255, 255, 255]),
-            widget_demo_icon(WidgetIcon::SlidersHorizontal, 40, [255, 255, 255]),
-            widget_demo_icon(WidgetIcon::Cpu, 40, [255, 255, 255]),
-            widget_demo_icon(WidgetIcon::Sparkles, 40, [255, 255, 255]),
-            widget_demo_icon(WidgetIcon::Media, 40, [255, 255, 255]),
-            widget_demo_icon(WidgetIcon::CloudSun, 40, [255, 255, 255]),
-            widget_demo_icon(WidgetIcon::ListChecks, 40, [255, 255, 255]),
-        ];
+            r"C:\Windows\explorer.exe",
+            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+            r"C:\Windows\System32\notepad.exe",
+        ]
+        .map(|path| {
+            let app = crate::apps::App::parse_path(path).expect("a Windows program");
+            crate::icons::load(&app, 64, None).expect("its icon")
+        });
         let mut renderer = Renderer::new();
         for frame_index in 0..4usize {
             let mut views =
@@ -1497,7 +1509,7 @@ mod tests {
             views[4].todos_next = "Review the project plan".into();
             let entries = (0..widths.len())
                 .map(|index| EntryFrame {
-                    icon: Some(&icons[index]),
+                    icon: icons.get(index),
                     indicator: match index {
                         0 => Indicator::Running,
                         1 => Indicator::Active,
@@ -1616,15 +1628,6 @@ mod tests {
                 })
                 .collect::<Vec<_>>();
             writer.write_image_data(&rgba).unwrap();
-        }
-    }
-
-    fn widget_demo_icon(icon: WidgetIcon, size: i32, ink: [u8; 3]) -> crate::icons::Icon {
-        let pixels = widget_icons::pixels(icon, size, ink).unwrap();
-        crate::icons::Icon {
-            width: size as usize,
-            height: size as usize,
-            pixels: pixels.to_vec(),
         }
     }
 

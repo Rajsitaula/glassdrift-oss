@@ -931,10 +931,25 @@ pub fn decode_thumbnail_bgra(bytes: &[u8], target_w: usize, target_h: usize) -> 
     if target_w == 0 || target_h == 0 || target_w > 1024 || target_h > 1024 {
         return None;
     }
+    if bytes.len() > MAX_THUMB_BYTES {
+        return None;
+    }
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         return decode_png_thumbnail(bytes, target_w, target_h);
     }
     decode_ole_thumbnail(bytes, target_w as i32, target_h as i32)
+}
+
+/// Like `decode_thumbnail_bgra`, for the user's own wallpaper, which is often
+/// larger than a downloaded thumbnail may be.
+pub fn decode_wallpaper_sample(bytes: &[u8], width: usize, height: usize) -> Option<Vec<u32>> {
+    if bytes.len() > 40 * 1024 * 1024 {
+        return None;
+    }
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return decode_png_thumbnail(bytes, width, height);
+    }
+    decode_ole_thumbnail(bytes, width as i32, height as i32)
 }
 
 fn decode_png_thumbnail(bytes: &[u8], target_w: usize, target_h: usize) -> Option<Vec<u32>> {
@@ -994,7 +1009,7 @@ fn decode_png_thumbnail(bytes: &[u8], target_w: usize, target_h: usize) -> Optio
 
 fn decode_ole_thumbnail(bytes: &[u8], target_w: i32, target_h: i32) -> Option<Vec<u32>> {
     let size = bytes.len();
-    if size == 0 || size > MAX_THUMB_BYTES {
+    if size == 0 {
         return None;
     }
     unsafe {

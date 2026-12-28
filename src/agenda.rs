@@ -15,6 +15,22 @@ use windows::Win32::UI::{Controls::*, WindowsAndMessaging::*};
 use windows::core::{PCWSTR, Result, w};
 
 pub const PROVIDERS: [&str; 4] = ["Google", "Outlook", "iCloud", "Other"];
+/// Where each provider shows the subscription link, and what to look for there.
+pub const FEED_PAGES: [Option<(&str, &str)>; 4] = [
+    Some((
+        "https://calendar.google.com/calendar/u/0/r/settings",
+        "Pick your calendar on the left, then copy \"Secret address in iCal format\".",
+    )),
+    Some((
+        "https://outlook.live.com/calendar/0/options/calendar/SharedCalendars",
+        "Under \"Publish a calendar\", publish it and copy the ICS link.",
+    )),
+    Some((
+        "https://www.icloud.com/calendar/",
+        "Share your calendar as \"Public Calendar\" and copy its link.",
+    )),
+    None,
+];
 pub const KINDS: [&str; 5] = ["Event", "Renewal", "Payout", "AI limit reset", "Due date"];
 pub const ADD: usize = 52;
 pub const REMOVE: usize = 53;
@@ -1053,7 +1069,7 @@ impl Calendar {
 
             paint.heading("Calendar feeds", 40, 500, 18, rgb(31, 44, 62));
             paint.heading(
-                "Subscribe using a private iCalendar feed address.",
+                "Connect opens your provider's page; copy the calendar link from there and paste it.",
                 40,
                 525,
                 12,
@@ -1068,7 +1084,7 @@ impl Calendar {
                 false,
             );
             paint.text(
-                "Dock weather",
+                "Weather",
                 [42, 653, 165, 691],
                 18,
                 600,
@@ -1413,14 +1429,29 @@ impl Calendar {
                 active || item.itemState.0 & ODS_SELECTED.0 != 0,
             );
             if item.itemState.0 & ODS_FOCUS.0 != 0 {
-                let focus = RECT {
-                    left: r.left + 4,
-                    top: r.top + 4,
-                    right: r.right - 4,
-                    bottom: r.bottom - 4,
+                // A ring that follows the pill; the system's dotted box does not.
+                let color = if active {
+                    rgb(255, 255, 255)
+                } else {
+                    rgb(0, 78, 153)
                 };
                 unsafe {
-                    let _ = DrawFocusRect(dc, &focus);
+                    let pen = CreatePen(PS_SOLID, 1, COLORREF(color));
+                    let old_pen = SelectObject(dc, pen.into());
+                    let old_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+                    let round = (r.bottom - r.top - 6).max(2);
+                    let _ = RoundRect(
+                        dc,
+                        r.left + 3,
+                        r.top + 3,
+                        r.right - 3,
+                        r.bottom - 3,
+                        round,
+                        round,
+                    );
+                    SelectObject(dc, old_brush);
+                    SelectObject(dc, old_pen);
+                    let _ = DeleteObject(pen.into());
                 }
             }
             return true;

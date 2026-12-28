@@ -261,11 +261,7 @@ impl Content<'_> {
             .collect();
 
         if show_fill {
-            let base = if self.dark_mode {
-                [24, 34, 46]
-            } else {
-                self.surface
-            };
+            let base = self.surface;
             let steps = ((r - l) / 3).clamp(8, 64);
             for s in 0..steps {
                 let x0 = l + s * (r - l) / steps;
@@ -854,29 +850,31 @@ pub(crate) fn percent(value: Option<u8>) -> String {
 }
 
 fn make_content(draw: &mut dyn TileCanvas, dark_mode: bool) -> Content<'_> {
+    use crate::theme::tone;
+    let (ink, muted, track, surface, edge) = if dark_mode {
+        (
+            WHITE,
+            tone(0.28, 0.80),
+            tone(0.24, 0.30),
+            tone(0.24, 0.22),
+            tone(0.24, 0.36),
+        )
+    } else {
+        (
+            [24, 28, 36],
+            tone(0.16, 0.40),
+            tone(0.28, 0.83),
+            tone(0.40, 0.945),
+            tone(0.30, 0.86),
+        )
+    };
     Content {
         draw,
-        ink: if dark_mode { WHITE } else { [24, 28, 36] },
-        muted: if dark_mode {
-            [196, 208, 222]
-        } else {
-            [102, 112, 126]
-        },
-        track: if dark_mode {
-            [52, 66, 84]
-        } else {
-            [212, 218, 226]
-        },
-        surface: if dark_mode {
-            [34, 46, 60]
-        } else {
-            [239, 242, 246]
-        },
-        edge: if dark_mode {
-            [68, 84, 102]
-        } else {
-            [216, 222, 230]
-        },
+        ink,
+        muted,
+        track,
+        surface,
+        edge,
         dark_mode,
     }
 }
@@ -887,17 +885,52 @@ pub fn preview(draw: &mut dyn TileCanvas, view: &WidgetView, contrast: bool) {
 }
 
 pub fn detailed(draw: &mut dyn TileCanvas, view: &WidgetView) {
-    let mut tile = make_content(draw, true);
+    let mut tile = make_content(draw, crate::theme::is_dark());
     render_wide_or_medium(&mut tile, view, [0, 0, PREVIEW_SIZE[0], PREVIEW_SIZE[1]]);
 }
 
 pub fn medium(draw: &mut dyn TileCanvas, view: &WidgetView) {
-    let mut tile = make_content(draw, true);
+    let mut tile = make_content(draw, crate::theme::is_dark());
     render_wide_or_medium(&mut tile, view, [0, 0, MEDIUM_SIZE[0], MEDIUM_SIZE[1]]);
 }
 
+/// A part of the wide Quick Toggles tile that does something of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuickSpot {
+    WifiSwitch,
+    WifiPage,
+    BluetoothSwitch,
+    BluetoothPage,
+}
+
+/// What lies `x` dock units right of the centre of a Quick Toggles slot. Mirrors the
+/// sizing in `Canvas::widget`; `None` means the tile as a whole.
+pub fn quick_toggle_at(slot: f32, icon_size: u8, x: f32) -> Option<QuickSpot> {
+    use QuickSpot::*;
+    let available = (slot - 6.0).max(1.0);
+    let [width, height] = if available >= 185.0 {
+        PREVIEW_SIZE
+    } else if available >= 105.0 {
+        MEDIUM_SIZE
+    } else {
+        return None;
+    };
+    let card = (f32::from(icon_size) + 20.0).clamp(43.0, 54.0);
+    let scale = (available / width as f32).min(card / height as f32);
+    let x = (x / scale + width as f32 / 2.0) as i32;
+    let (gap, _, _, split) = system::toggle_columns(width, height);
+    let mut left = 10;
+    for (switch, page) in [(WifiSwitch, WifiPage), (BluetoothSwitch, BluetoothPage)] {
+        if (left..left + split).contains(&x) {
+            return Some(if x < left + split / 2 { switch } else { page });
+        }
+        left += split + gap;
+    }
+    None
+}
+
 pub fn compact(draw: &mut dyn TileCanvas, view: &WidgetView) {
-    let mut tile = make_content(draw, true);
+    let mut tile = make_content(draw, crate::theme::is_dark());
     render_compact(&mut tile, view, [0, 0, COMPACT_SIZE[0], COMPACT_SIZE[1]]);
 }
 

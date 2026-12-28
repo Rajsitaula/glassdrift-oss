@@ -1,6 +1,7 @@
 //! The one set of colours, glass treatment and text-field behaviour shared by
 //! every GlassDrift window.
 
+use crate::accent;
 use crate::dock::Dib;
 use crate::glass::{self, Sampler};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -46,12 +47,95 @@ pub fn register_fonts() {
 }
 
 /// The type scale, in logical pixels.
-pub const TITLE: i32 = 24;
 pub const SECTION: i32 = 18;
 pub const BODY: i32 = 14;
 pub const CAPTION: i32 = 12;
 
 static DARK: AtomicBool = AtomicBool::new(false);
+/// The accent as 0x00BBGGRR, and the setting it came from.
+static ACCENT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x00f7_a27a);
+static ACCENT_CHOICE: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+pub fn set_accent(choice: &str) {
+    if let Ok(mut held) = ACCENT_CHOICE.lock() {
+        choice.clone_into(&mut held);
+    }
+    apply_accent();
+}
+
+fn apply_accent() {
+    let choice = ACCENT_CHOICE.lock().map(|c| c.clone()).unwrap_or_default();
+    let [r, g, b] = accent::resolve(&choice);
+    ACCENT.store(u32::from_le_bytes([r, g, b, 0]), Ordering::Relaxed);
+    let skin = skin();
+    glass::set_tint(is_dark(), skin.surface, skin.card);
+}
+
+pub fn accent_color() -> [u8; 3] {
+    let [r, g, b, _] = ACCENT.load(Ordering::Relaxed).to_le_bytes();
+    [r, g, b]
+}
+
+/// A colour of the accent's hue: how every surface takes on the theme.
+pub fn tone(saturation: f32, lightness: f32) -> [u8; 3] {
+    let color = accent_color();
+    // A grey accent keeps everything grey.
+    let scale = (accent::saturation(color) * 2.0).min(1.0);
+    accent::from_hsl(accent::hue(color), saturation * scale, lightness)
+}
+/// The colours of the dock and of every glass surface, so all of them change
+/// together with the theme and the accent.
+#[derive(Clone, Copy)]
+pub struct Skin {
+    /// The body of the glass.
+    pub surface: [u8; 3],
+    /// Widget cards and status chips resting on it.
+    pub card: [u8; 3],
+    pub hover: [u8; 3],
+    pub ink: [u8; 3],
+    pub dim: [u8; 3],
+    /// Dividers, grips and markers.
+    pub line: [u8; 3],
+    /// The accent, readable on `surface`.
+    pub accent: [u8; 3],
+}
+
+pub fn skin() -> Skin {
+    skin_for(is_dark())
+}
+
+pub fn skin_for(dark: bool) -> Skin {
+    let accent = accent::vivid(accent_color());
+    if dark {
+        Skin {
+            surface: tone(0.24, 0.13),
+            card: tone(0.22, 0.19),
+            hover: tone(0.34, 0.32),
+            ink: [246, 247, 250],
+            dim: tone(0.28, 0.77),
+            line: tone(0.35, 0.82),
+            accent,
+        }
+    } else {
+        Skin {
+            surface: tone(0.48, 0.91),
+            card: tone(0.50, 0.975),
+            hover: tone(0.45, 0.82),
+            ink: [24, 26, 32],
+            dim: tone(0.20, 0.34),
+            line: tone(0.30, 0.38),
+            accent: accent::deep(accent),
+        }
+    }
+}
+
+/// Changes whenever anything that colours a surface does.
+pub fn revision() -> u64 {
+    let [r, g, b] = accent_color();
+    u64::from(u32::from_le_bytes([r, g, b, u8::from(is_dark())]))
+        | u64::from(FINISH.load(Ordering::Relaxed)) << 32
+}
+
 static APPEARANCE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 static FINISH: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
@@ -83,6 +167,7 @@ pub fn refresh_system_appearance() {
         _ => crate::widget_data::system::read_light_theme() == Some(false),
     };
     DARK.store(dark, Ordering::Relaxed);
+    apply_accent();
 }
 
 pub fn is_dark() -> bool {
@@ -131,7 +216,7 @@ impl Palette {
         Self::for_appearance(high, is_dark())
     }
 
-    pub const fn for_appearance(high: bool, dark: bool) -> Self {
+    pub fn for_appearance(high: bool, dark: bool) -> Self {
         if high {
             let black = rgb(0, 0, 0);
             let white = rgb(255, 255, 255);
@@ -156,42 +241,47 @@ impl Palette {
                 danger: rgb(255, 150, 160),
             };
         }
+        let color = |[r, g, b]: [u8; 3]| rgb(r.into(), g.into(), b.into());
+        let shade = |s, l| color(tone(s, l));
+        let base = accent_color();
         if dark {
+            let accent = accent::vivid(base);
             return Self {
                 high,
-                background: rgb(25, 33, 47),
-                header: rgb(32, 42, 58),
-                card: rgb(34, 45, 62),
-                control: rgb(35, 48, 65),
-                edge: rgb(81, 99, 121),
-                rim: rgb(105, 127, 153),
-                ink: rgb(240, 246, 255),
-                muted: rgb(180, 201, 221),
-                accent: rgb(150, 214, 255),
-                selected: rgb(24, 91, 143),
-                selection: rgb(40, 71, 105),
-                preview: rgb(31, 48, 69),
-                track: rgb(54, 71, 94),
+                background: shade(0.16, 0.11),
+                header: shade(0.18, 0.14),
+                card: shade(0.15, 0.165),
+                control: shade(0.14, 0.19),
+                edge: shade(0.14, 0.29),
+                rim: shade(0.16, 0.40),
+                ink: rgb(246, 246, 248),
+                muted: shade(0.14, 0.74),
+                accent: color(accent),
+                selected: color(accent::deep(accent)),
+                selection: color(glass::mix(tone(0.15, 0.165), accent, 0.26)),
+                preview: shade(0.20, 0.15),
+                track: shade(0.14, 0.26),
                 positive: rgb(120, 229, 174),
                 warning: rgb(255, 208, 132),
                 danger: rgb(255, 169, 179),
             };
         }
+        let accent = accent::deep(accent::vivid(base));
         Self {
             high,
-            background: rgb(232, 244, 252),
-            header: rgb(246, 250, 255),
-            card: rgb(250, 252, 255),
+            background: shade(0.34, 0.945),
+            header: shade(0.36, 0.968),
+            card: shade(0.40, 0.982),
             control: rgb(255, 255, 255),
-            edge: rgb(214, 224, 238),
-            rim: rgb(255, 255, 255),
-            ink: rgb(25, 28, 33),
-            muted: rgb(73, 84, 98),
-            accent: rgb(0, 78, 153),
-            selected: rgb(0, 78, 153),
-            selection: rgb(215, 233, 252),
-            preview: rgb(232, 240, 251),
-            track: rgb(205, 216, 232),
+            edge: shade(0.22, 0.86),
+            rim: shade(0.24, 0.87),
+            ink: rgb(22, 22, 26),
+            muted: shade(0.10, 0.33),
+            accent: color(accent),
+            selected: color(accent),
+            selection: color(glass::mix([255; 3], accent, 0.16)),
+            preview: shade(0.36, 0.93),
+            track: shade(0.18, 0.84),
             positive: rgb(17, 122, 82),
             warning: rgb(166, 90, 0),
             danger: rgb(180, 35, 52),
@@ -206,8 +296,8 @@ impl Palette {
 /// Creates the app font using the bundled Poppins family.
 pub fn font(height: i32, weight: i32) -> HFONT {
     let weight = match weight {
-        ..500 => 400,
-        500..700 => 600,
+        ..600 => 400,
+        600..700 => 600,
         _ => 700,
     };
     unsafe {
@@ -223,7 +313,8 @@ pub fn font(height: i32, weight: i32) -> HFONT {
             DEFAULT_CHARSET,
             OUT_DEFAULT_PRECIS,
             CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY,
+            // Natural widths: the GDI-compatible ones space Poppins unevenly.
+            FONT_QUALITY(CLEARTYPE_NATURAL_QUALITY as u8),
             0,
             FONT_FACE,
         )
@@ -249,7 +340,7 @@ pub fn dark_glass(color: [u8; 3]) -> [u8; 3] {
     if veil == 0.0 {
         color
     } else {
-        glass::mix([13, 23, 38], color, veil)
+        glass::mix(tone(0.45, 0.10), color, veil)
     }
 }
 

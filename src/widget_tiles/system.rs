@@ -408,26 +408,24 @@ fn draw_battery_gauge(tile: &mut Content<'_>, view: &WidgetView, rect: [i32; 4])
         .fill([x1 - 15, y1 - 16, x1 - 9, y1 - 10], 3, dot_col);
 }
 
+/// Gap, pill height, circle width and split pill width of the wide Quick Toggles tile.
+pub(crate) fn toggle_columns(w: i32, h: i32) -> (i32, i32, i32, i32) {
+    let gap = if w >= 260 { 8 } else { 5 };
+    let inner_w = (w - 20 - gap * 3).max(80);
+    let pill_h = (h - 24).clamp(36, 48);
+    let circle_w = pill_h.min(inner_w / 5);
+    let split_w = ((inner_w - circle_w * 2) / 2).max(46);
+    (gap, pill_h, circle_w, split_w)
+}
+
 /// 6. Quick Toggles: Wi-Fi split pill, Bluetooth split pill, Hotspot circle, Airplane circle.
 fn draw_quick_toggles(tile: &mut Content<'_>, view: &WidgetView, rect: [i32; 4], compact: bool) {
     let [l, t, r, b] = rect;
     let tgl = view.toggles;
-    let active_fill = if tile.dark_mode {
-        [27, 63, 108]
-    } else {
-        [204, 228, 255]
-    };
-    let active_edge = [37, 131, 246];
-    let active_ink = if tile.dark_mode {
-        [147, 206, 255]
-    } else {
-        [14, 106, 224]
-    };
-    let off_fill = if tile.dark_mode {
-        [44, 56, 72]
-    } else {
-        [224, 228, 234]
-    };
+    let accent = crate::theme::skin().accent;
+    let active_fill = crate::glass::mix(tile.surface, accent, 0.32);
+    let (active_edge, active_ink) = (accent, accent);
+    let off_fill = tile.track;
 
     if compact {
         let sq = tile.squircle_box(rect);
@@ -468,15 +466,10 @@ fn draw_quick_toggles(tile: &mut Content<'_>, view: &WidgetView, rect: [i32; 4],
         return;
     }
 
-    let w = r - l;
     let h = b - t;
     let pad = 10;
-    let gap = if w >= 260 { 8 } else { 5 };
-    let inner_w = (w - pad * 2 - gap * 3).max(80);
-    let pill_h = (h - 24).clamp(36, 48);
+    let (gap, pill_h, circle_w, split_w) = toggle_columns(r - l, h);
     let py = t + (h - pill_h) / 2;
-    let circle_w = pill_h.min(inner_w / 5);
-    let split_w = ((inner_w - circle_w * 2) / 2).max(46);
 
     let mut x = l + pad;
     for (icon, on) in [(Icon::Wifi, tgl.wifi), (Icon::Bluetooth, tgl.bluetooth)] {
@@ -844,11 +837,7 @@ fn draw_theme_toggle(tile: &mut Content<'_>, view: &WidgetView, rect: [i32; 4]) 
     let pw = 50;
     let ph = 28;
     let track = [cx - pw / 2, cy - ph / 2, cx + pw / 2, cy + ph / 2];
-    let track_col = if tile.dark_mode {
-        [52, 64, 80]
-    } else {
-        [216, 220, 226]
-    };
+    let track_col = tile.track;
     tile.draw.fill(track, ph / 2, track_col);
 
     let is_light = view.light_theme != Some(false);
@@ -888,13 +877,7 @@ fn draw_circle_action(
     let cx = (sq[0] + sq[2]) / 2;
     let cy = (sq[1] + sq[3]) / 2;
     let r = 22;
-    let disc = if active {
-        accent
-    } else if tile.dark_mode {
-        [48, 60, 76]
-    } else {
-        [224, 228, 234]
-    };
+    let disc = if active { accent } else { tile.track };
     tile.draw.fill([cx - r, cy - r, cx + r, cy + r], r, disc);
     tile.draw.icon(
         icon,
@@ -1027,11 +1010,7 @@ fn draw_now_playing(tile: &mut Content<'_>, view: &WidgetView, rect: [i32; 4], c
             false,
         );
         tile.music_idle(view, [l + 74, t + 50, btn_x - 8, b - 4]);
-        let btn_bg = if tile.dark_mode {
-            [52, 66, 84]
-        } else {
-            [222, 226, 232]
-        };
+        let btn_bg = tile.track;
         let cy = (t + b) / 2;
         tile.draw
             .fill([btn_x, cy - 16, btn_x + 32, cy + 16], 16, btn_bg);
@@ -1076,11 +1055,7 @@ fn draw_audio_output(tile: &mut Content<'_>, view: &WidgetView, rect: [i32; 4], 
         return;
     }
 
-    let disc = if tile.dark_mode {
-        [48, 60, 76]
-    } else {
-        [224, 228, 234]
-    };
+    let disc = tile.track;
     tile.draw.fill([l + 14, t + 7, l + 36, t + 29], 11, disc);
     tile.draw.icon(
         icon,
@@ -1102,11 +1077,7 @@ fn draw_microphone(tile: &mut Content<'_>, view: &WidgetView, rect: [i32; 4], co
     let [l, t, r, b] = rect;
     let cx = (l + r) / 2;
     let cy = (t + b) / 2;
-    let neutral = if tile.dark_mode {
-        [48, 60, 76]
-    } else {
-        [224, 228, 234]
-    };
+    let neutral = tile.track;
     let mic_icon = if view.mic_muted {
         Icon::MicOff
     } else {
@@ -1241,11 +1212,7 @@ fn draw_now_playing_compact(
         tile.muted,
         false,
     );
-    let btn_bg = if tile.dark_mode {
-        [52, 66, 84]
-    } else {
-        [222, 226, 232]
-    };
+    let btn_bg = tile.track;
     let cy = (t + b) / 2;
     tile.draw
         .fill([btn_x, cy - 16, btn_x + 32, cy + 16], 16, btn_bg);
@@ -1324,11 +1291,7 @@ fn draw_now_playing_bar(tile: &mut Content<'_>, view: &WidgetView, rect: [i32; 4
     );
 
     let cy = (t + b) / 2;
-    let btn_bg = if tile.dark_mode {
-        [52, 66, 84]
-    } else {
-        [222, 226, 232]
-    };
+    let btn_bg = tile.track;
     tile.draw
         .fill([controls_l, cy - 14, controls_l + 28, cy + 14], 14, btn_bg);
     let play_icon = if view.active {

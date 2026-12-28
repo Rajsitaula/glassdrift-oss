@@ -888,7 +888,7 @@ fn draw_calendar(tile: &mut Content<'_>, view: &WidgetView, rect: [i32; 4], comp
     }
 
     let badge_bg = if tile.dark_mode {
-        [44, 56, 72]
+        tile.track
     } else {
         [226, 230, 236]
     };
@@ -998,7 +998,7 @@ fn draw_currency(tile: &mut Content<'_>, view: &WidgetView, rect: [i32; 4], comp
     );
 
     let pill_bg = if tile.dark_mode {
-        [46, 58, 74]
+        tile.track
     } else {
         [230, 234, 240]
     };
