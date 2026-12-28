@@ -288,7 +288,7 @@ impl DockWindow {
                 DragAcceptFiles(hwnd, true);
             }
         }
-        let tooltips = Tooltips::new(hwnd, instance).ok();
+        let tooltips = Tooltips::new(hwnd, instance, display.dpi).ok();
         Rc::new(Self {
             hwnd,
             owns_hwnd,
@@ -569,6 +569,16 @@ pub fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
         });
         let class_dock = w!("GlassDrift.OpenSource.Dock");
         let settings = Settings::load(&settings_file)?;
+        let system_dpi = GetDpiForSystem().max(96);
+        let fallback = fallback_display(system_dpi);
+        let initial_displays = select_dock_displays(
+            &settings.dock_display,
+            &enumerate_display_infos(system_dpi),
+            &fallback,
+        );
+        let initial_display = initial_displays.first().unwrap_or(&fallback);
+        let origin_x = initial_display.work.left;
+        let origin_y = (initial_display.work.bottom - 1).max(initial_display.work.top);
         let class_panel = w!("GlassDrift.OpenSource.QuickAccess");
         let classes: [(PCWSTR, WNDPROC); 2] = [
             (class_dock, Some(dock_proc)),
@@ -592,8 +602,8 @@ pub fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
             class_dock,
             w!("GlassDrift dock"),
             WS_POPUP,
-            0,
-            0,
+            origin_x,
+            origin_y,
             1,
             1,
             None,
@@ -606,8 +616,8 @@ pub fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
             class_panel,
             w!("GlassDrift Quick Access"),
             WS_POPUP | WS_CLIPCHILDREN,
-            0,
-            0,
+            origin_x,
+            origin_y,
             1,
             1,
             None,
@@ -627,14 +637,6 @@ pub fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
         let wallpaper_browser =
             WallpaperBrowser::new(instance, dock, Some(wallpaper_browser_proc))?;
 
-        let system_dpi = GetDpiForSystem().max(96);
-        let fallback = fallback_display(system_dpi);
-        let initial_displays = select_dock_displays(
-            &settings.dock_display,
-            &enumerate_display_infos(system_dpi),
-            &fallback,
-        );
-        let initial_display = initial_displays.first().unwrap_or(&fallback);
         let battery = Battery::read();
         let initial_layout = Layout::new(
             initial_display.work,
@@ -1523,7 +1525,7 @@ impl Ui {
         for (dock, dpi_changed) in tooltip_updates {
             if dpi_changed {
                 dock.tooltips
-                    .replace(Tooltips::new(dock.hwnd, self.instance).ok());
+                    .replace(Tooltips::new(dock.hwnd, self.instance, dock.dpi.get()).ok());
             }
             self.update_dock_tooltips(&dock);
         }

@@ -8,7 +8,6 @@ use windows::Win32::UI::Controls::{
     TTM_ADDTOOLW, TTM_DELTOOLW, TTM_SETDELAYTIME, TTM_SETTIPBKCOLOR, TTM_SETTIPTEXTCOLOR,
     TTM_TRACKACTIVATE, TTM_TRACKPOSITION, TTS_ALWAYSTIP, TTS_NOPREFIX, TTTOOLINFOW,
 };
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::WM_SETFONT;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PWSTR, Result, w};
@@ -24,7 +23,7 @@ pub struct Tooltips {
 const KEYBOARD_TOOL: usize = 100;
 
 impl Tooltips {
-    pub fn new(dock: HWND, instance: HINSTANCE) -> Result<Self> {
+    pub fn new(dock: HWND, instance: HINSTANCE, dpi: u32) -> Result<Self> {
         // The owner and tooltip are on the same UI thread as the dock.
         let hwnd = unsafe {
             CreateWindowExW(
@@ -51,9 +50,9 @@ impl Tooltips {
                 Some(LPARAM(450)),
             );
         }
-        // Tooltips use the app font instead of the system's.
-        let dpi = unsafe { GetDpiForWindow(dock) }.max(96) as i32;
-        let font = theme::font(-(theme::CAPTION * dpi / 96), 400);
+        // A layered dock's HWND can retain its old DPI after a live scale change.
+        // Match the monitor DPI used by its layout.
+        let font = theme::font(-(theme::CAPTION * dpi as i32 / 96), 400);
         unsafe {
             SendMessageW(hwnd, WM_SETFONT, Some(WPARAM(font.0 as usize)), None);
         }

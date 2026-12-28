@@ -1,38 +1,35 @@
-<img src="assets/widget-icons/glass/glassdrift.svg" width="72" alt="GlassDrift logo">
+<p align="center"><img src="assets/widget-icons/glass/glassdrift.svg" width="66" alt=""></p>
+<h1 align="center">GlassDrift</h1>
+<p align="center">A liquid-glass dock and keyboard launcher for Windows 11.</p>
+<p align="center">
+  <a href="https://github.com/Rajsitaula/glassdrift-oss/releases/latest"><strong>Download for Windows</strong></a>
+  · <a href="docs/RELEASING.md">Build from source</a>
+  · <a href="CONTRIBUTING.md">Contribute</a>
+</p>
 
-# GlassDrift
+<p align="center"><img src="docs/previews/dock-in-motion.gif" width="800" alt="GlassDrift dock icons lift on hover. A middle-click launches Calculator and its running indicator appears."></p>
 
-A native Windows 11 dock with liquid glass, live window previews and a keyboard-first launcher.
+## From search to dock
 
-[Download for Windows](https://github.com/Rajsitaula/glassdrift-oss/releases/latest) · [Build and release guide](docs/RELEASING.md) · [Contributing](CONTRIBUTING.md)
+Press **Ctrl+Alt+Space**, type an app name, and press **Enter** to open it or **Ctrl+P** to pin it.
 
-![GlassDrift dock running on Windows 11](docs/screenshots/dock.png)
+<p align="center"><img src="docs/previews/quick-access-in-motion.gif" width="680" alt="Quick Access searches for Calculator, selects the app, and pins it to the dock."></p>
 
-<details>
-<summary>Quick Access preview</summary>
+- **Switch windows** by hovering over a running app and selecting its live preview.
+- **Make it yours** with widgets, per-display docks, fullscreen auto-hide, and light, dark, and high-contrast appearance.
+- **Keep the Windows taskbar** alongside GlassDrift. Use the GlassDrift tray icon to open settings or quit.
 
-<img src="docs/screenshots/quick-access.png" width="420" alt="Quick Access launcher running on Windows 11">
-</details>
+## Install on Windows 11
 
-- Pin and reorder apps, folders and widgets. See running apps and switch between their windows from live previews.
-- Press **Ctrl+Alt+Space** for Quick Access. Search apps, system actions, recent files and Windows Search.
-- Use one display or every display. Enable fullscreen auto-hide to reveal the dock when you touch the bottom edge.
-- Follow the Windows app theme. Use the Settings Studio to tune opacity, scale, reduced motion and high contrast.
-- Add media controls, a calendar, system metrics, timers and optional network-connected widgets.
+Run the **Windows x64 Setup** from the latest release, or extract the portable ZIP and open `glassdrift.exe`. Uninstall from **Settings → Apps → Installed apps**. The installer is unsigned.
 
-## Install
-
-Download and run **GlassDrift-0.1.0-Windows-x64-Setup.exe**. Alternatively, extract the portable ZIP and run `glassdrift.exe`. GlassDrift needs Windows 11 and has been tested on x64. The unsigned first release can trigger Microsoft SmartScreen.
-
-Use the notification-area icon to open Quick Access, open Settings or quit. Uninstall from **Settings → Apps → Installed apps**. GlassDrift runs alongside the Windows taskbar.
-
-## Build
-
-Install [Rust](https://rustup.rs/) and Visual Studio Build Tools with **Desktop development with C++** and the Windows SDK. From the project directory:
+To build the app, install [Rust](https://rustup.rs/) and Visual Studio Build Tools with **Desktop development with C++** and the Windows SDK.
 
 ```powershell
 cargo run --release --locked
 cargo test --locked
 ```
 
-GlassDrift is licensed under [GPLv3](LICENSE). It incorporates selected window-detection behavior from Smooth by fursonek and contributors. [Upstream credits and asset licenses](THIRD_PARTY_NOTICES.md) · [Privacy](docs/PRIVACY.md)
+## License and Smooth credits
+
+GlassDrift is [GPLv3](LICENSE). Smooth by fursonek and contributors inspired middle-click launch and supplied the rules used to filter click-through overlays and windows removed from the Windows task list. The animations above were captured from GlassDrift. [Upstream sources and notices](THIRD_PARTY_NOTICES.md) · [Privacy](docs/PRIVACY.md)

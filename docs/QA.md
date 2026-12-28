@@ -2,7 +2,9 @@
 
 Use a Windows 11 desktop with Explorer running. Close any existing GlassDrift session before the installer check.
 
-The 0.1.0 baseline passed on Windows 11 Pro build 26300 with three 100% DPI displays. The mixed-DPI layout tests cover 100%, 125%, and 150% scaling. Live tests checked duplicate launch, stable Explorer work areas through a forced exit, and per-user install, reinstall, and uninstall. An idle sample across 12 seconds measured about 0.03% of total CPU capacity and a 57.5 MiB working set with desktop sampling disabled. This single sample is not a cross-device benchmark.
+On Windows 11 Pro build 26300, v0.1.1 was verified on three physical displays at 100%, 125%, and 150% scaling. The dock and tooltip font sizes were checked in all-display mode, on each scaled display individually, and during a live return to 100%. Live WASAPI capture detected a test tone. The Codex usage reader extracted a current limit from the signed-in session log without displaying account data. Quick Access pinned Calculator, and middle-click launched a real Calculator window.
+
+Earlier checks covered duplicate launch, stable Explorer work areas through a forced exit, and per-user install, reinstall, and uninstall. A 12-second sample on the same machine measured about 0.03% of total CPU capacity and a 57.5 MiB working set with desktop sampling disabled.
 
 - Start a build and confirm a second launch exits. Quit from the tray, then restart the app.
 - Open Quick Access with Ctrl+Alt+Space. Search for Notepad, navigate with the arrow keys and open it. Pin it, close and reopen the dock, then unpin it.
