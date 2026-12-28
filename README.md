@@ -1,4 +1,4 @@
-<p align="center"><img src="docs/previews/dock-complete-in-motion.gif" width="100%" alt="The GlassDrift dock with app launchers, system monitor, AI limits, music, weather, to-dos, search, battery, clock and date, showing synthetic readings"></p>
+<p align="center"><img src="docs/previews/dock-complete-in-motion.gif" width="100%" alt="The GlassDrift dock with app icons and widgets that change between pictures: system monitor, AI limits, music, weather, stocks, to-dos, revenue, visitors, calendar, GitHub, timer, crypto, notes and YouTube, with sample readings"></p>
 <h1 align="center">GlassDrift</h1>
 <p align="center">A liquid-glass dock, widget shelf, quick settings and keyboard launcher for Windows 11.</p>
 <p align="center">
@@ -10,13 +10,18 @@
 
 GlassDrift is one native program written in Rust. No browser engine, no account, no telemetry.
 
-> The pictures on this page are drawn by GlassDrift's own renderer with sample readings, so they show no real account, network or device.
+> The pictures on this page are drawn by GlassDrift's own renderer with sample readings, so they show no real account, network or device. The app icons are those of programs installed on the PC that drew them.
 
 ## What it does
 
 ### The dock
 
-Pins apps and widgets, shows which apps are running with live window previews, and lets you drag to reorder. Middle-click opens a new window. It can follow a chosen display or appear on all of them, and can hide itself in full-screen apps or when a window covers it. The time, date, weather and battery sit at the right end.
+- **Apps and widgets** side by side. Drag to reorder, right-click for options, middle-click for a new window.
+- **Running apps** are marked, and pointing at one shows live previews of its windows.
+- **Displays:** follow one you choose or appear on all of them.
+- **Out of the way:** it can hide in full-screen apps or when a window covers it.
+- **Left end:** the GlassDrift button opens Windows Start; right-click it for the Windows quick menu.
+- **Right end:** search, battery, tray icons, clock, date and weather. Clicking the date opens the calendar, the weather opens its city setting and the battery opens Windows power settings.
 
 ### Quick settings
 
@@ -55,19 +60,143 @@ The accent colour follows your wallpaper, follows Windows, or is one you pick, a
 
 ### Widgets
 
-<p align="center"><img src="docs/previews/widgets-in-motion.gif" width="820" alt="GlassDrift widget tiles cycling through all categories with sample data"></p>
+115 widgets in 13 categories. Add them from **All Widgets**, drag them to reorder, and right-click one for its size and options. System Monitor and AI Limits are pinned on a fresh install.
 
-115 widgets in 13 categories: AI limits, productivity, finance, system, media and audio, analytics, developer, online and mail, social, apps and files, weather, stocks and clocks. System Monitor and AI Limits are pinned on a fresh install.
+**Sample readings.** A widget with nothing real to show displays made-up figures, in the dock as well as in the library. That includes revenue and follower counts. Real readings replace them as soon as Windows, a public source or your connected account provides them. A connected account that fails shows its error instead.
 
-### Media, clipboard and daily tools
+### Clocks
 
-Now Playing with audio visualizers, timers, Pomodoro, stopwatch, to-dos, notes and calendar. Clipboard history is optional, stays in memory, is never written to disk, and leaves out content that apps mark as sensitive.
+<p align="center"><img src="docs/previews/widgets/clocks.png" width="820" alt="Clocks widgets with sample readings"></p>
+
+Clicking a clock or date opens the calendar, where you can add your own events. World Clocks shows Kathmandu, London and Tokyo. World Time shows UTC.
+
+#### Your calendar
+
+Pick Google, Outlook, iCloud or Other and press **Connect**. Your provider's page opens with numbered steps on top for copying the calendar link:
+
+<p align="center"><img src="docs/previews/calendar-connect.png" width="420" alt="The numbered steps for connecting a Google calendar"></p>
+
+### Weather
+
+<p align="center"><img src="docs/previews/widgets/weather.png" width="820" alt="Weather widgets with sample readings"></p>
+
+Save a city in the calendar window to get real forecasts from [Open-Meteo](https://open-meteo.com/). Until then, clicking a weather widget opens that setting.
+
+### Stocks
+
+<p align="center"><img src="docs/previews/widgets/stocks.png" width="820" alt="Stocks widgets with sample readings"></p>
+
+Today's prices and line come from Yahoo Finance's public chart data, refreshed while the widget is on the dock. It is not an official API and may stop working. Right-click a widget and choose **Set symbols** to pick your own.
+
+### System
+
+<p align="center"><img src="docs/previews/widgets/system.png" width="820" alt="System widgets with sample readings"></p>
+
+| Widget | Click |
+|---|---|
+| Quick Toggles, Brightness | quick settings |
+| Battery styles | power page of quick settings |
+| System Monitor, CPU, RAM, Temperature | resource details |
+| Top CPU, Top RAM | Task Manager |
+| Language | next keyboard layout |
+| Theme Toggle | switch Windows between light and dark |
+| Do Not Disturb, Notifications | Windows notification settings |
+| Network | Windows network settings |
+| Show Desktop, Keyboard, Tray | show the desktop, the on-screen keyboard, tray icons |
+
+Many PCs do not report a CPU temperature to apps, and desktops have no battery. Those widgets keep their sample reading there.
+
+### Media and audio
+
+<p align="center"><img src="docs/previews/widgets/media-audio.png" width="820" alt="Media and audio widgets with sample readings"></p>
+
+Now Playing follows whatever Windows says is playing: click to play or pause, and use the skip button on Now Playing Bar. Audio Output opens the sound page. On Microphone, the left button mutes your microphone and the right one mutes your speakers.
+
+### Productivity
+
+<p align="center"><img src="docs/previews/widgets/productivity.png" width="820" alt="Productivity widgets with sample readings"></p>
+
+Pomodoro, Timer and Stopwatch start and pause on click. Calendar opens your events. Screen Time and Day Timeline count from the moment they are pinned. Currency uses public exchange rates.
+
+#### To-do and notes
+
+<p align="center"><img src="docs/previews/todos-notes.gif" width="380" alt="Typing a to-do, adding it, ticking another one off, then the notes list"></p>
+
+**To-do** opens your list: type and press Enter to add, click a task to tick it off, ✕ deletes it and **Clear done** removes the finished ones. **Notes** works the same way, and clicking a note edits it. Both are saved on this PC. You do not need the widgets on the dock: press <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>T</kbd> or <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>N</kbd>, or use the two buttons at the bottom of quick settings.
+
+WhatsApp opens the app. Its unread count only comes from a [local feed](#connecting-your-accounts).
+
+### Apps and files
+
+<p align="center"><img src="docs/previews/widgets/apps-files.png" width="820" alt="Apps and files widgets with sample readings"></p>
+
+Apps opens search, Recently Opened opens your recent files, Recycle Bin opens the bin, Storage opens Windows storage settings and Screenshot Capture opens Snipping Tool. Search and Commands open the search bar.
+
+### AI limits
+
+<p align="center"><img src="docs/previews/widgets/ai.png" width="820" alt="AI limits widgets with sample readings"></p>
+
+Readings come from the AI tools on this PC or from a key you add (DeepSeek, GLM). Claude needs its status-line bridge and Codex needs one finished turn before limits appear.
+
+### Finance
+
+<p align="center"><img src="docs/previews/widgets/finance.png" width="820" alt="Finance widgets with sample readings"></p>
+
+Click a widget to add a read-only key for Stripe, Polar, Dodo Payments, Shopify, Lemon Squeezy, Paddle or Gumroad.
+
+### Analytics
+
+<p align="center"><img src="docs/previews/widgets/analytics.png" width="820" alt="Analytics widgets with sample readings"></p>
+
+Search Console, DataFast, Plausible and Dub each take your own key or token.
+
+### Developer
+
+<p align="center"><img src="docs/previews/widgets/developer.png" width="820" alt="Developer widgets with sample readings"></p>
+
+Resend, Linear and Supabase each take your own key.
+
+### Online and mail
+
+<p align="center"><img src="docs/previews/widgets/online-mail.png" width="820" alt="Online and mail widgets with sample readings"></p>
+
+GitHub widgets take a username or token, LeetCode takes a username, and Wallpaper Gallery opens a wallpaper browser. Gmail opens your inbox. Its unread count only comes from a [local feed](#connecting-your-accounts).
+
+### Social
+
+<p align="center"><img src="docs/previews/widgets/social.png" width="820" alt="Social widgets with sample readings"></p>
+
+X, YouTube, Instagram and Facebook take an account and, where the service requires it, your own API key or token. You can also type a follower count yourself. TikTok has no automatic source, so its count is manual or from a local feed.
+
+### Connecting your accounts
+
+Click a widget, or right-click it and choose **Connect** or **Set account**. Keys are kept in Windows Credential Manager. For anything without a direct connection, GlassDrift reads `%LOCALAPPDATA%\GlassDrift OSS\ai-usage.json`.
+
+### Clipboard
+
+Clipboard history is optional, stays in memory, is never written to disk, and leaves out content that apps mark as sensitive.
+
+### Dock settings and widget library
+
+<p align="center"><img src="docs/previews/widget-library.gif" width="820" alt="The widget library showing clocks, stocks, social, finance and productivity widgets with sample readings"></p>
+
+**All Widgets** shows every widget with a preview. Search or pick a category, then press **Add** or drag a tile onto the dock. **Dock Settings** holds appearance, size, display and behavior.
+
+### More
+
+- **System monitor:** click it for CPU, GPU, memory, disk and network details.
+- **Now Playing:** its panel has the playback buttons and the visualizer's style, color and size.
+- **Wallpaper:** choose your own picture to fill or fit the screen, or search Pixabay from the Wallpaper Gallery widget.
+- **Menus:** right-click anything on the dock for what it can do.
+- **Start with Windows:** tick the option in the installer.
 
 ## Keys
 
 | Keys | |
 |---|---|
 | <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Space</kbd> | search (changeable in settings) |
+| <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>T</kbd> | to-do list |
+| <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>N</kbd> | notes |
 | <kbd>Enter</kbd> | open the selected result |
 | <kbd>Ctrl</kbd>+<kbd>1</kbd> to <kbd>4</kbd> | browse apps, files, windows, clipboard |
 | <kbd>Ctrl</kbd>+<kbd>P</kbd> | pin the selected app |
@@ -87,10 +216,16 @@ cargo run --release --locked
 cargo test --locked
 ```
 
+To redraw the widget pictures:
+
+```powershell
+cargo test render_readme_widget_sheets -- --ignored
+```
+
 To rebuild the GIFs on this page (needs Python):
 
 ```powershell
-$env:GLASSDRIFT_PREVIEWS = "$PWD\target\previews"; New-Item -ItemType Directory -Force $env:GLASSDRIFT_PREVIEWS; cargo test render_readme -- --ignored --test-threads=1; python scripts/readme-gifs.py
+$env:GLASSDRIFT_PREVIEWS = "$PWD\target\previews"; New-Item -ItemType Directory -Force $env:GLASSDRIFT_PREVIEWS; cargo test render_full_dock_demo_frames -- --ignored; cargo test render_readme -- --ignored --test-threads=1; python scripts/readme-gifs.py
 ```
 
 ## Known limits

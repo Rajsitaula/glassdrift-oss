@@ -11,3 +11,5 @@ Optional widgets and wallpaper searches contact their providers directly. Locati
 Preferences, recent items, optional encrypted credentials and downloaded wallpapers are stored under `%LOCALAPPDATA%\GlassDrift OSS`. Secret values saved in the app use per-user Windows DPAPI. Uninstalling leaves this directory in place so reinstalling recovers your preferences. Delete the directory yourself to remove the profile.
 
 Report a security issue privately using [GitHub vulnerability reporting](https://github.com/Rajsitaula/glassdrift-oss/security/advisories/new). Include reproduction conditions with credentials and user data removed.
+
+The Stock Chart, Stock Watchlist and Crypto widgets ask Yahoo Finance for the prices of the symbols you chose (or a few well-known ones) while the widget is on the dock. Only the symbol is sent.

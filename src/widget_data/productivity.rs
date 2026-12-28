@@ -200,7 +200,6 @@ impl TodoList {
         true
     }
 
-    #[allow(dead_code)] // Covered by tests; the dock has no per-item UI yet.
     pub fn toggle(&mut self, index: usize) -> bool {
         if let Some(item) = self.items.get_mut(index) {
             item.done = !item.done;
@@ -210,7 +209,6 @@ impl TodoList {
         }
     }
 
-    #[allow(dead_code)] // Covered by tests; the dock has no per-item UI yet.
     pub fn remove(&mut self, index: usize) -> bool {
         if index < self.items.len() {
             self.items.remove(index);
@@ -293,7 +291,6 @@ impl NotesState {
         }
     }
 
-    #[allow(dead_code)] // Covered by tests; the dock has no per-item UI yet.
     pub fn remove(&mut self, index: usize) -> bool {
         if index < self.entries.len() {
             self.entries.remove(index);

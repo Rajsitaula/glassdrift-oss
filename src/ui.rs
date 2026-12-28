@@ -49,6 +49,9 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, Ref, Result, implement, w};
 
 const HOTKEY: i32 = 1;
+/// Ctrl+Alt+T and Ctrl+Alt+N. The search shortcut uses 1 and 2.
+const TODO_HOTKEY: i32 = 3;
+const NOTES_HOTKEY: i32 = 4;
 const ANIMATION: usize = 1;
 const WINDOW_REFRESH: usize = 2;
 const SAVE_RECENT: usize = 3;
@@ -763,6 +766,15 @@ pub fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
         app.schedule_widgets();
         app.request_weather();
         let shortcut = app.settings.borrow().shortcut;
+        for (id, key) in [(TODO_HOTKEY, b'T'), (NOTES_HOTKEY, b'N')] {
+            // Another program may own the combination; the tiles still work.
+            let _ = RegisterHotKey(
+                Some(app.dock),
+                id,
+                MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+                u32::from(key),
+            );
+        }
         if !app.set_hotkey(shortcut) {
             app.message("Shortcut unavailable", &format!("{} is already in use or unavailable. Open the GlassDrift menu and choose a different shortcut.", shortcut.label()));
         }
@@ -2657,7 +2669,7 @@ impl Ui {
                         if widget == Widget::QuickToggles {
                             self.quick_tile_clicked(index, press_x);
                         } else {
-                            self.activate_widget(widget);
+                            self.widget_clicked(index, widget, press_x);
                         }
                     } else {
                         self.open_item(app, true);
@@ -3803,7 +3815,93 @@ impl Ui {
         }
     }
 
+    /// Tiles with two buttons act on the one that was pressed.
+    fn widget_clicked(&self, index: usize, widget: Widget, press_x: Option<i32>) {
+        let layout = self.active_dock().layout.get();
+        // Where the press fell, from -0.5 at the slot's left edge to 0.5.
+        let at = press_x.map_or(0.0, |px| {
+            (px as f32 / layout.scale - layout.center(Item::Pin(index)))
+                / layout.slot_width(index).max(1.0)
+        });
+        match widget {
+            Widget::Microphone => self.toggle_mute(at < 0.0),
+            Widget::NowPlayingBar if at > 0.34 => crate::media::send(crate::media::Command::Next),
+            _ => self.activate_widget(widget),
+        }
+    }
+
+    fn toggle_mute(&self, microphone: bool) {
+        use crate::widget_data::{media, sample_local_probe};
+        let previous = self.widgets.borrow().local.probe.clone();
+        self.work(move || {
+            let done = media::toggle_mute(microphone);
+            Event::LocalProbe(
+                sample_local_probe(&previous, true, false, false),
+                (!done).then(|| "No audio device to mute.".to_owned()),
+            )
+        });
+    }
+
+    /// Clicks with their own meaning, ahead of the general data dialog.
+    fn widget_shortcut(&self, widget: Widget) -> bool {
+        use quick_panel::Page;
+        let quick = |page| {
+            let index = self
+                .entries
+                .borrow()
+                .iter()
+                .position(|app| Widget::of(app) == Some(widget));
+            if let Some(index) = index {
+                self.show_quick_panel(index, page);
+            }
+        };
+        let open = |name: &str, target: &str| self.launch(apps::action(name, target));
+        match widget {
+            Widget::ScreenshotCapture => open("Screenshot", "ms-screenclip:"),
+            Widget::Microphone => self.toggle_mute(true),
+            Widget::Language => unsafe {
+                // The next keyboard layout, for the window you are typing in.
+                let _ = PostMessageW(
+                    Some(GetForegroundWindow()),
+                    WM_INPUTLANGCHANGEREQUEST,
+                    WPARAM(2),
+                    LPARAM(1),
+                );
+            },
+            Widget::AudioOutput => quick(Page::Sound),
+            Widget::Brightness => quick(Page::Main),
+            Widget::Battery
+            | Widget::BatteryRing
+            | Widget::BatteryCore
+            | Widget::BatteryDots
+            | Widget::BatteryGauge => quick(Page::Power),
+            Widget::Cpu | Widget::Ram | Widget::Temperature => self.toggle_resource_monitor(),
+            Widget::Network => open("Network", "ms-settings:network-status"),
+            Widget::Storage => open("Storage", "ms-settings:storagesense"),
+            Widget::WhatsApp => open("WhatsApp", "whatsapp:"),
+            Widget::Gmail => open("Gmail", "https://mail.google.com/"),
+            Widget::RecentlyOpened => open("Recent files", "shell:Recent"),
+            Widget::Apps => self.open_panel(true),
+            Widget::Date
+            | Widget::WorldTime
+            | Widget::SegmentClock
+            | Widget::ClockAndWeather
+            | Widget::Calendar => self.show_calendar(false),
+            // Until a city is saved there is nothing to detail.
+            _ if crate::widget_data::is_weather_extra(widget)
+                && self.widgets.borrow().local.weather.is_none() =>
+            {
+                self.show_calendar(true)
+            }
+            _ => return false,
+        }
+        true
+    }
+
     fn activate_widget(&self, widget: Widget) {
+        if self.widget_shortcut(widget) {
+            return;
+        }
         if widget == Widget::WallpaperGallery {
             self.open_wallpaper_browser();
             return;
@@ -3920,8 +4018,8 @@ impl Ui {
             }
             Widget::ShowDesktop => crate::widget_data::system::toggle_show_desktop(),
             Widget::ThemeToggle => self.toggle_theme(),
-            Widget::Todos => self.add_todo(),
-            Widget::Notes => self.edit_note(),
+            Widget::Todos => self.show_list(widget, quick_panel::Page::Todos),
+            Widget::Notes => self.show_list(widget, quick_panel::Page::Notes),
             _ => {
                 if self.widgets.borrow().report(widget).is_some() {
                     self.show_widget_metrics(widget);
@@ -3941,59 +4039,6 @@ impl Ui {
         self.refresh_local_inputs(true);
         self.update_studio();
         self.render_soon();
-    }
-
-    fn add_todo(&self) {
-        if self.settings.borrow().todos.items.len() >= 100 {
-            self.message(
-                Widget::Todos.name(),
-                "The todo list is full. Clear completed todos first.",
-            );
-            return;
-        }
-        let Some(input) = self.prompt(
-            self.active_dock().hwnd,
-            Widget::Todos.name(),
-            "What needs doing?",
-            "",
-        ) else {
-            return;
-        };
-        if self.settings.borrow_mut().todos.add(&input) {
-            self.save();
-            self.local_inputs_changed();
-        }
-    }
-
-    fn edit_note(&self) {
-        let current = self
-            .settings
-            .borrow()
-            .notes
-            .entries
-            .first()
-            .cloned()
-            .unwrap_or_default();
-        let Some(input) = self.prompt(
-            self.active_dock().hwnd,
-            Widget::Notes.name(),
-            "Write your note.",
-            &current,
-        ) else {
-            return;
-        };
-        let changed = {
-            let mut settings = self.settings.borrow_mut();
-            if settings.notes.entries.is_empty() {
-                settings.notes.add(&input)
-            } else {
-                settings.notes.update(0, &input)
-            }
-        };
-        if changed {
-            self.save();
-            self.local_inputs_changed();
-        }
     }
 
     fn toggle_theme(&self) {
@@ -4441,6 +4486,42 @@ impl Ui {
         self.work(move || Event::Social(provider, started, provider.fetch(&handle)));
     }
 
+    fn set_symbols(&self, widget: Widget) {
+        let crypto = widget == Widget::Crypto;
+        let current = {
+            let settings = self.settings.borrow();
+            if crypto {
+                settings.crypto_symbols.join(", ")
+            } else {
+                settings.stock_symbols.join(", ")
+            }
+        };
+        let label = if crypto {
+            "Coins, for example BTC or ETH."
+        } else {
+            "Up to three tickers, for example AAPL, MSFT."
+        };
+        let Some(input) = self.prompt(self.active_dock().hwnd, widget.name(), label, &current)
+        else {
+            return;
+        };
+        let symbols: Vec<String> = input
+            .split([',', ' '])
+            .filter_map(crate::widget_data::stocks::normalize_stock_symbol)
+            .take(3)
+            .collect();
+        {
+            let mut settings = self.settings.borrow_mut();
+            if crypto {
+                settings.crypto_symbols = symbols;
+            } else {
+                settings.stock_symbols = symbols;
+            }
+        }
+        self.save();
+        self.request_widget_data(true);
+    }
+
     fn widget_menu(&self, widget: Widget, point: POINT) {
         const FIRST_SIZE: usize = 10;
         let mut choices = Vec::new();
@@ -4473,15 +4554,18 @@ impl Ui {
                 choices.push((2, "Reset", false));
             }
             Widget::Todos => {
-                choices.push((1, "Add todo…", false));
+                choices.push((1, "Open to-do list", false));
                 choices.push((22, "Complete next todo", false));
                 choices.push((21, "Clear completed", false));
             }
-            Widget::Notes => choices.push((1, "Edit note…", false)),
+            Widget::Notes => choices.push((1, "Open notes", false)),
             Widget::ShowDesktop => choices.push((1, "Show or hide desktop", false)),
             Widget::ThemeToggle => choices.push((1, "Switch light/dark theme", false)),
             Widget::WallpaperGallery => {
                 choices.push((25, "Search Pixabay wallpapers…", false));
+            }
+            Widget::StockChart | Widget::StockWatchlist | Widget::Crypto => {
+                choices.push((26, "Set symbols…", false));
             }
             _ => {}
         }
@@ -4638,6 +4722,7 @@ impl Ui {
             23 => self.connect_service(widget),
             24 => self.disconnect_service(widget),
             25 => self.open_wallpaper_browser(),
+            26 => self.set_symbols(widget),
             6 => {
                 if let Some(provider) = widget.social_provider() {
                     self.settings.borrow_mut().social_accounts.remove(&provider);
@@ -4692,7 +4777,22 @@ impl Ui {
         }
     }
 
+    /// Opens the to-do or notes list above its tile, or above the middle of the
+    /// dock when the widget is not on it.
+    fn show_list(&self, widget: Widget, page: quick_panel::Page) {
+        let index = self
+            .entries
+            .borrow()
+            .iter()
+            .position(|app| Widget::of(app) == Some(widget));
+        self.show_quick_panel_at(index, page);
+    }
+
     fn show_quick_panel(&self, index: usize, page: quick_panel::Page) {
+        self.show_quick_panel_at(Some(index), page);
+    }
+
+    fn show_quick_panel_at(&self, index: Option<usize>, page: quick_panel::Page) {
         // A second click on the tile closes what the first one opened.
         if self.quick_panel.just_closed() && self.quick_panel.page() == page {
             return;
@@ -4720,10 +4820,21 @@ impl Ui {
         };
         let monitor = unsafe { MonitorFromWindow(dock.hwnd, MONITOR_DEFAULTTONEAREST) };
         let work = monitor_info(monitor).map_or(dock.area.get(), |info| info.rcWork);
+        {
+            let settings = self.settings.borrow();
+            self.quick_panel
+                .set_lists(settings.todos.clone(), settings.notes.clone());
+        }
         self.quick_panel.show(
             page,
             layout,
-            layout.center(Item::Pin(index)),
+            index.map_or_else(
+                || {
+                    let middle = (work.left + work.right) / 2 - layout.origin.x;
+                    middle as f32 / layout.scale
+                },
+                |index| layout.center(Item::Pin(index)),
+            ),
             work,
             material,
             monitor.0 as isize,
@@ -4737,6 +4848,14 @@ impl Ui {
                 self.launch(apps::action(name, target));
             }
             quick_panel::Command::ToggleTheme => self.toggle_theme(),
+            quick_panel::Command::Lists(todos, notes) => {
+                {
+                    let mut settings = self.settings.borrow_mut();
+                    (settings.todos, settings.notes) = (todos, notes);
+                }
+                self.save();
+                self.local_inputs_changed();
+            }
         }
     }
 
@@ -5493,16 +5612,25 @@ impl Ui {
                 let hint = match agenda::FEED_PAGES[provider] {
                     Some((page, hint)) => {
                         self.open_app(apps::action(&format!("{name} calendar settings"), page));
-                        format!("{hint} Paste it here.")
+                        hint
                     }
-                    None => "Paste the private HTTPS or webcal iCalendar address.".to_owned(),
+                    None => {
+                        "1. Open your calendar in its website or app.\n\
+                         2. Find its share, publish or export settings.\n\
+                         3. Look for an ICS, iCal or \"subscribe\" link.\n\
+                         4. Copy it (starts with https:// or webcal://).\n\
+                         5. Paste it below and press Save.\n\
+                         A downloaded .ics file will not work, only a link."
+                    }
                 };
-                let Some(url) = self.prompt(
+                let was_menu_open = self.panel.menu_open.replace(true);
+                let url = studio::prompt_on_top(
                     self.calendar.hwnd,
                     &format!("Connect {name} calendar"),
-                    &hint,
-                    "",
-                ) else {
+                    hint,
+                );
+                self.panel.menu_open.set(was_menu_open);
+                let Some(url) = url else {
                     return;
                 };
                 let Some(feed) = agenda::Feed::new(provider, url.trim()) else {
@@ -6484,6 +6612,12 @@ unsafe extern "system" fn dock_proc(
                     app.update_dock_focus_tooltip(&dock);
                 }
                 app.render_soon();
+            }
+            WM_HOTKEY if wparam.0 == TODO_HOTKEY as usize => {
+                app.show_list(Widget::Todos, quick_panel::Page::Todos);
+            }
+            WM_HOTKEY if wparam.0 == NOTES_HOTKEY as usize => {
+                app.show_list(Widget::Notes, quick_panel::Page::Notes);
             }
             WM_HOTKEY => {
                 if app

@@ -2,8 +2,8 @@
 //! and Clocks (11) widgets, matching the reference visual catalog.
 
 use super::{
-    BLUE, Color, Content, DARK, DAYS, DEEP_GREEN, GREEN, MONTHS_SHORT, ORANGE, PURPLE, RED, SKY,
-    WHITE,
+    Color, Content, DARK, DAYS, DEEP_GREEN, GREEN, MONTHS_SHORT, ORANGE, PURPLE, RED, SKY, WHITE,
+    accent,
 };
 use crate::{
     widget_icons::Icon,
@@ -35,7 +35,6 @@ const FULL_MONTHS: [&str; 12] = [
 ];
 const BITCOIN_ORANGE: Color = [247, 147, 26];
 const SUN_GOLD: Color = [250, 204, 21];
-const BLOCK_RED: Color = [255, 59, 0];
 
 /// Renders any Apps & Files, Weather, Stocks, or Clocks widget.
 pub(super) fn render(
@@ -111,7 +110,11 @@ fn is_night(hour: u8) -> bool {
 }
 
 fn draw_sky_icon(tile: &mut Content<'_>, rect: [i32; 4], night: bool) {
-    let icon = if night { Icon::Moon } else { Icon::Sun };
+    let icon = if night {
+        Icon::MoonFilled
+    } else {
+        Icon::SunFilled
+    };
     tile.draw.icon(icon, rect, SUN_GOLD);
 }
 
@@ -143,7 +146,7 @@ fn draw_apps(tile: &mut Content<'_>, rect: [i32; 4], compact: bool) {
             tile.draw.fill(
                 [dx - 2, cy + size / 2 + 3, dx + 2, cy + size / 2 + 7],
                 2,
-                BLUE,
+                accent(),
             );
         }
         x += size + gap;
@@ -276,7 +279,7 @@ fn draw_storage(tile: &mut Content<'_>, view: &WidgetView, rect: [i32; 4], compa
     } else if pct >= 70 {
         ORANGE
     } else {
-        BLUE
+        accent()
     };
     if compact {
         let sq = tile.squircle_box(rect);
@@ -289,14 +292,8 @@ fn draw_storage(tile: &mut Content<'_>, view: &WidgetView, rect: [i32; 4], compa
         tile.bar(sq[0] + 10, sq[3] - 13, sq[2] - sq[0] - 20, 6, pct, bar_col);
         return;
     }
-    tile.name(free_txt, [l + 18, t + 10, l + 136, t + 40], 21);
-    tile.draw.left_caption(
-        "free",
-        [l + 104, t + 18, r - 16, t + 38],
-        13,
-        tile.muted,
-        false,
-    );
+    let end = tile.run(free_txt, [l + 18, t + 34], 21, tile.ink, true);
+    tile.run("free", [end + 6, t + 34], 13, tile.muted, false);
     tile.bar(l + 18, b - 20, (r - l - 36).max(40), 7, pct, bar_col);
 }
 
@@ -304,7 +301,7 @@ fn draw_screenshot_capture(tile: &mut Content<'_>, rect: [i32; 4], compact: bool
     let [l, t, r, b] = rect;
     let cy = (t + b) / 2;
     let buttons: [(Icon, Color, Color); 3] = [
-        (Icon::Monitor, [207, 226, 252], BLUE),
+        (Icon::Monitor, [207, 226, 252], accent()),
         (Icon::Crop, [204, 242, 216], DEEP_GREEN),
         (Icon::AppWindow, [221, 210, 252], PURPLE),
     ];
@@ -403,13 +400,29 @@ fn draw_weather_details(tile: &mut Content<'_>, view: &WidgetView, rect: [i32; 4
     );
     tile.draw.stroke([mid, t + 12], [mid, b - 12], 1, tile.edge);
 
-    let r0 = rows.first().map_or("—", |m| m.value.as_str());
-    let r1 = rows.get(1).map_or("—", |m| m.value.as_str());
-    let r2 = rows.get(2).map_or("—", |m| m.value.as_str());
+    let named = |names: &[&str]| {
+        names
+            .iter()
+            .find_map(|name| rows.iter().find(|m| m.label == *name))
+    };
+    fn value(metric: Option<&crate::ai_usage::Metric>) -> &str {
+        metric.map_or("\u{2014}", |m| m.value.as_str())
+    }
+    let range = named(&["H/L", "Feels like"]);
+    let tag = if range.is_some_and(|m| m.label == "H/L") {
+        "H/L"
+    } else {
+        "Feel"
+    };
     let items: [(Option<Icon>, &str, Color, &str); 3] = [
-        (Some(Icon::Wind), "", SKY, r0),
-        (Some(Icon::Droplet), "", BLUE, r1),
-        (None, "H/L", ORANGE, r2),
+        (Some(Icon::Wind), "", SKY, value(named(&["Wind"]))),
+        (
+            Some(Icon::Droplet),
+            "",
+            accent(),
+            value(named(&["Rain", "Humidity"])),
+        ),
+        (None, tag, ORANGE, value(range)),
     ];
     for (i, (icon, tag, col, val)) in items.into_iter().enumerate() {
         let y = t + 9 + i as i32 * 20;
@@ -460,9 +473,18 @@ fn draw_today_forecast(tile: &mut Content<'_>, view: &WidgetView, rect: [i32; 4]
         tile.detail(wday, [x, t + 7, x + col_w, t + 22], 10);
         let cx = x + col_w / 2;
         tile.draw
-            .icon(Icon::Sun, [cx - 9, t + 24, cx + 9, t + 42], SUN_GOLD);
+            .icon(Icon::SunFilled, [cx - 9, t + 24, cx + 9, t + 42], SUN_GOLD);
         let val = rows.get(i).map_or("—", |m| m.value.as_str());
-        tile.text(val, [x, t + 45, x + col_w, b - 6], 10);
+        if let Some((high, low)) = val.split_once(" / ") {
+            let width = crate::theme::text_width(high, 11, 700)
+                + crate::theme::text_width(low, 10, 400)
+                + 3;
+            let left = x + (col_w - width) / 2;
+            let next = tile.run(high, [left, t + 60], 11, tile.ink, true);
+            tile.run(low, [next + 3, t + 60], 10, tile.muted, false);
+        } else {
+            tile.text(val, [x, t + 45, x + col_w, b - 6], 10);
+        }
     }
 }
 
@@ -505,9 +527,21 @@ fn draw_weather_status(tile: &mut Content<'_>, view: &WidgetView, rect: [i32; 4]
     }
 
     let card = [l + 4, t + 4, r - 4, b - 4];
-    tile.draw.fill(card, 18, [37, 131, 246]);
+    let deep = crate::glass::mix(accent(), DARK, 0.12);
+    let light = crate::glass::mix(accent(), WHITE, 0.22);
+    tile.draw.fill(card, 18, deep);
+    let (from, to) = (card[0] + 18, card[2] - 18);
+    for step in 0..24 {
+        let at = |i: i32| from + (to - from) * i / 24;
+        tile.draw.fill(
+            [at(step), card[1], at(step + 1), card[3]],
+            0,
+            crate::glass::mix(deep, light, step as f32 / 23.0),
+        );
+    }
     tile.draw
-        .fill([l + (r - l) / 2, t + 4, r - 4, b - 4], 18, [68, 156, 250]);
+        .fill([to - 18, card[1], card[2], card[3]], 18, light);
+    tile.draw.fill([to - 18, card[1], to, card[3]], 0, light);
     tile.draw
         .left_caption(cond, [l + 18, t + 13, r - 118, t + 37], 15, WHITE, true);
     tile.draw.left_caption(
@@ -520,9 +554,9 @@ fn draw_weather_status(tile: &mut Content<'_>, view: &WidgetView, rect: [i32; 4]
     tile.draw
         .right_caption(temp, [r - 126, t + 14, r - 56, b - 12], 28, WHITE, false);
     tile.draw
-        .icon(Icon::Sun, [r - 48, t + 12, r - 16, t + 44], SUN_GOLD);
+        .icon(Icon::SunFilled, [r - 48, t + 12, r - 16, t + 44], SUN_GOLD);
     tile.draw
-        .icon(Icon::Cloud, [r - 56, t + 28, r - 14, b - 4], WHITE);
+        .icon(Icon::CloudFilled, [r - 56, t + 28, r - 14, b - 4], WHITE);
 }
 
 fn draw_hourly_weather(tile: &mut Content<'_>, view: &WidgetView, rect: [i32; 4], compact: bool) {
@@ -778,7 +812,7 @@ fn draw_crypto(tile: &mut Content<'_>, view: &WidgetView, rect: [i32; 4], compac
 // ======================= Clocks (11 + Upcoming) =======================
 
 fn draw_digital_clock(tile: &mut Content<'_>, view: &WidgetView, rect: [i32; 4], compact: bool) {
-    let [l, t, r, b] = rect;
+    let [l, t, r, _b] = rect;
     let (_, ap, hm) = format_12h(view.hour, view.minute);
     let sec = format!(":{:02}", view.second);
     let date = format!(
@@ -793,22 +827,16 @@ fn draw_digital_clock(tile: &mut Content<'_>, view: &WidgetView, rect: [i32; 4],
         tile.detail(ap, [sq[0] + 4, sq[1] + 41, sq[2] - 4, sq[3] - 6], 11);
         return;
     }
-    tile.name(&hm, [l + 18, t + 6, l + 132, t + 46], 30);
-    tile.draw.left_caption(
-        &sec,
-        [l + 116, t + 14, l + 166, t + 44],
-        20,
-        tile.muted,
-        true,
-    );
-    tile.name(ap, [l + 160, t + 20, r - 12, t + 42], 14);
-    tile.draw.left_caption(
-        &date,
-        [l + 18, t + 47, r - 14, b - 8],
-        13,
-        tile.muted,
-        false,
-    );
+    let width = crate::theme::text_width(&hm, 32, 700)
+        + crate::theme::text_width(&sec, 23, 700)
+        + crate::theme::text_width(ap, 15, 700)
+        + 6;
+    let start = ((l + r - width) / 2).max(l + 8);
+    let base = t + 45;
+    let x = tile.run(&hm, [start, base], 32, tile.ink, true);
+    let x = tile.run(&sec, [x + 1, base], 23, tile.muted, true);
+    tile.run(ap, [x + 5, base], 15, tile.ink, true);
+    tile.run(&date, [start + 1, t + 65], 13, tile.muted, false);
 }
 
 fn draw_flip_clock(tile: &mut Content<'_>, view: &WidgetView, rect: [i32; 4], compact: bool) {
@@ -844,9 +872,13 @@ fn draw_flip_clock(tile: &mut Content<'_>, view: &WidgetView, rect: [i32; 4], co
     let card_bg = if tile.dark_mode { tile.track } else { WHITE };
     for (i, d) in digits.into_iter().enumerate() {
         let cr = [x, y0, x + card_w, y0 + card_h];
-        tile.draw.fill(cr, 9, card_bg);
-        tile.draw.outline(cr, 9, 1, tile.edge);
-        tile.text(&d.to_string(), cr, 28);
+        let lower = crate::glass::mix(card_bg, tile.ink, 0.07);
+        tile.draw
+            .fill([x, y0 + 3, x + card_w, y0 + card_h + 3], 9, tile.edge);
+        tile.draw.fill(cr, 9, lower);
+        tile.draw.fill([x, y0, x + card_w, cy], 9, card_bg);
+        tile.draw.fill([x, cy - 9, x + card_w, cy], 0, card_bg);
+        tile.text(&d.to_string(), cr, 33);
         tile.draw
             .stroke([x + 1, cy], [x + card_w - 1, cy], 1, tile.edge);
         x += card_w + if i == 1 { mid_gap } else { gap };
@@ -945,7 +977,7 @@ fn draw_week_strip(tile: &mut Content<'_>, view: &WidgetView, rect: [i32; 4], co
                 [x, sq[3] - 16, x + 5, sq[3] - 11],
                 2,
                 if i == i32::from(view.weekday) {
-                    BLUE
+                    accent()
                 } else {
                     tile.track
                 },
@@ -965,8 +997,7 @@ fn draw_week_strip(tile: &mut Content<'_>, view: &WidgetView, rect: [i32; 4], co
         let x = l + 10 + i as i32 * step;
         let cell_w = (step - 4).max(20);
         if i == usize::from(view.weekday) {
-            tile.draw
-                .fill([x, t + 25, x + cell_w, b - 6], 8, [10, 132, 255]);
+            tile.draw.fill([x, t + 25, x + cell_w, b - 6], 9, accent());
             tile.draw
                 .caption(day, [x, t + 27, x + cell_w, t + 43], 9, WHITE, true);
             tile.draw.caption(
@@ -994,6 +1025,17 @@ fn draw_world_time(tile: &mut Content<'_>, view: &WidgetView, rect: [i32; 4], co
         Some(m) if m.value != "No data" => (m.label.as_str(), m.value.as_str(), m.detail.as_str()),
         _ => ("UTC", "—", "Today"),
     };
+    let (digits, ap) = time_str
+        .split_once(':')
+        .and_then(|(hour, minute)| Some((hour.parse::<u8>().ok()?, minute.parse::<u8>().ok()?)))
+        .map_or_else(
+            || (time_str.to_owned(), ""),
+            |(hour, minute)| {
+                let (_, ap, digits) = format_12h(hour, minute);
+                (digits, ap)
+            },
+        );
+    let time_str = digits.as_str();
     if compact {
         let sq = tile.squircle_box(rect);
         tile.detail(city, [sq[0] + 4, sq[1] + 10, sq[2] - 4, sq[1] + 26], 10);
@@ -1005,7 +1047,7 @@ fn draw_world_time(tile: &mut Content<'_>, view: &WidgetView, rect: [i32; 4], co
         return;
     }
     tile.draw.icon(
-        Icon::Moon,
+        Icon::MoonFilled,
         [l + 16, t + 16, l + 30, t + 30],
         [129, 140, 248],
     );
@@ -1017,7 +1059,11 @@ fn draw_world_time(tile: &mut Content<'_>, view: &WidgetView, rect: [i32; 4], co
         tile.muted,
         false,
     );
-    tile.right_text(time_str, [l + 120, t + 16, r - 16, b - 14], 24);
+    let ap_width = crate::theme::text_width(ap, 13, 700);
+    let x = r - 16 - ap_width;
+    let start = x - 4 - crate::theme::text_width(time_str, 27, 700);
+    tile.run(time_str, [start, t + 48], 27, tile.ink, true);
+    tile.run(ap, [x, t + 48], 13, tile.ink, true);
 }
 
 fn draw_today_tile(tile: &mut Content<'_>, view: &WidgetView, rect: [i32; 4], compact: bool) {
@@ -1035,7 +1081,7 @@ fn draw_today_tile(tile: &mut Content<'_>, view: &WidgetView, rect: [i32; 4], co
             DAYS[usize::from(view.weekday) % 7],
             [sq[0] + 4, sq[1] + 10, sq[2] - 4, sq[1] + 26],
             11,
-            RED,
+            accent(),
             true,
         );
         tile.text(
@@ -1047,7 +1093,7 @@ fn draw_today_tile(tile: &mut Content<'_>, view: &WidgetView, rect: [i32; 4], co
     }
     let mid = l + (r - l) * 44 / 100;
     tile.draw
-        .left_caption(&wday, [l + 16, t + 14, mid - 6, t + 32], 11, RED, true);
+        .left_caption(&wday, [l + 16, t + 14, mid - 6, t + 32], 11, accent(), true);
     tile.name(&short_date, [l + 16, t + 32, mid - 6, b - 10], 20);
     tile.draw.stroke([mid, t + 14], [mid, b - 14], 1, tile.edge);
 
@@ -1082,7 +1128,7 @@ fn draw_day_number(tile: &mut Content<'_>, view: &WidgetView, rect: [i32; 4]) {
         &wday,
         [sq[0] + 4, sq[1] + 9, sq[2] - 4, sq[1] + 25],
         11,
-        RED,
+        accent(),
         true,
     );
     tile.text(
@@ -1153,7 +1199,7 @@ fn draw_segment_clock(tile: &mut Content<'_>, view: &WidgetView, rect: [i32; 4],
     let (h12, _, _) = format_12h(view.hour, view.minute);
     let digits = [h12 / 10, h12 % 10, view.minute / 10, view.minute % 10];
     let on = tile.ink;
-    let off = tile.track;
+    let off = crate::glass::mix(tile.surface, tile.ink, 0.09);
 
     if compact {
         let sq = tile.squircle_box(rect);
@@ -1176,13 +1222,13 @@ fn draw_segment_clock(tile: &mut Content<'_>, view: &WidgetView, rect: [i32; 4],
         MONTHS_SHORT[usize::from(view.month.saturating_sub(1)) % 12].to_ascii_uppercase()
     );
     tile.draw
-        .outline([l + 14, t + 6, l + 82, t + 21], 7, 1, RED);
+        .outline([l + 14, t + 6, l + 82, t + 21], 7, 1, accent());
     tile.draw
-        .caption(&wday, [l + 15, t + 6, l + 81, t + 21], 8, RED, true);
+        .caption(&wday, [l + 15, t + 6, l + 81, t + 21], 8, accent(), true);
     tile.name(&date, [l + 88, t + 5, r - 14, t + 22], 11);
 
     let dh = (b - t - 32).clamp(32, 42);
-    let dw = if r - l >= 240 { 44 } else { 34 };
+    let dw = if r - l >= 240 { 52 } else { 36 };
     let gap = 10;
     let total_w = dw * 4 + gap * 3;
     let mut x = (l + r - total_w) / 2;
@@ -1218,7 +1264,7 @@ fn draw_seven_segment(
         9 => 0b1101111,
         _ => 0,
     };
-    let th = (w / 10).clamp(2, 4);
+    let th = (w / 7).clamp(3, 7);
     let mid_y = y + h / 2;
     let segs: [[i32; 4]; 7] = [
         [x + th + 1, y, x + w - th - 1, y + th],
@@ -1257,15 +1303,15 @@ fn draw_clock_and_weather(tile: &mut Content<'_>, view: &WidgetView, rect: [i32;
     tile.draw
         .fill([mid_x - rad, mid_y, mid_x, y1], 0, [11, 11, 13]);
     // Top vivid orange-red block
-    tile.draw.fill([x0, y0, x1, mid_y], rad, BLOCK_RED);
-    tile.draw.fill([x0, mid_y - rad, x1, mid_y], 0, BLOCK_RED);
+    tile.draw.fill([x0, y0, x1, mid_y], rad, accent());
+    tile.draw.fill([x0, mid_y - rad, x1, mid_y], 0, accent());
 
     let (_, ap, hm) = format_12h(view.hour, view.minute);
     tile.draw.caption(
         &format!("{hm}{ap}"),
         [x0 + 3, y0 + 6, x1 - 3, mid_y - 2],
-        13,
-        DARK,
+        14,
+        WHITE,
         true,
     );
     tile.draw.caption(
@@ -1297,12 +1343,12 @@ fn draw_upcoming(tile: &mut Content<'_>, view: &WidgetView, rect: [i32; 4], comp
     if compact {
         let sq = tile.squircle_box(rect);
         let cx = (sq[0] + sq[2]) / 2;
-        tile.badge(Icon::Calendar, cx - 14, sq[1] + 8, 28, BLUE);
+        tile.badge(Icon::Calendar, cx - 14, sq[1] + 8, 28, accent());
         let time = view.detail.split_once(" · ").map_or("—", |(t, _)| t);
         tile.text(time, [sq[0] + 4, sq[1] + 40, sq[2] - 4, sq[3] - 6], 11);
         return;
     }
-    tile.badge(Icon::Calendar, l + 12, t + 12, 50, BLUE);
+    tile.badge(Icon::Calendar, l + 12, t + 12, 50, accent());
     tile.name(&view.value, [l + 72, t + 10, r - 12, t + 40], 17);
     tile.draw.left_caption(
         &view.detail,

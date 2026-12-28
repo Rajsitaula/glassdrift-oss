@@ -194,6 +194,10 @@ def main():
     write_gif(OUT / "search.gif", search, 140)
     themes = [read_png(FRAMES / f"readme-theme-{i}.png") for i in range(6)]
     write_gif(OUT / "themes.gif", themes, 150)
+    gallery = [read_png(FRAMES / f"readme-gallery-{i}.png") for i in range(5)]
+    write_gif(OUT / "widget-library.gif", gallery, 180)
+    lists = [on_backdrop(*read_png(FRAMES / f"readme-list-{i}.png")) for i in range(6)]
+    write_gif(OUT / "todos-notes.gif", lists, 110)
     # Only the band the dock sits in; the rest of the frame is empty backdrop.
     dock = [
         (w, 150, p[225 * w * 3 : 375 * w * 3])

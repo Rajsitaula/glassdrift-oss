@@ -7,6 +7,7 @@ pub mod finance;
 pub mod media;
 pub mod online;
 pub mod productivity;
+pub mod sample;
 pub mod social;
 pub mod stocks;
 pub mod system;

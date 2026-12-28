@@ -11,6 +11,7 @@ use crate::{
 use std::cell::{Cell, RefCell};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::{Controls::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*};
 use windows::core::{PCWSTR, Result, w};
 
@@ -89,6 +90,8 @@ const GALLERY_CARD_HEIGHT: i32 = 142;
 const CONTENT_WIDTH: i32 = 1030;
 const CONTENT_HEIGHT: i32 = 640;
 const SIDEBAR: i32 = 290;
+/// How much of the theme's surface covers the glass behind the settings window.
+const VEIL: f32 = 0.78;
 const MOVE_THRESHOLD: i32 = 3;
 const BEHAVIOR_FIRST_Y: i32 = 156;
 const BEHAVIOR_ROW_GAP: i32 = 40;
@@ -351,6 +354,9 @@ impl Studio {
             self.idle.set(tracker);
         }
         self.anchor.set(Some((area, dock_y, scale)));
+        // An open window stays on the screen it is on, wherever the dock is.
+        let here = self.where_it_is();
+        let (area, scale) = here.map_or((area, scale), |(_, area, scale)| (area, scale));
         let (content_width, height) = (CONTENT_WIDTH, CONTENT_HEIGHT);
         let scale = scale
             .min((area.right - area.left - 24) as f32 / (content_width + SIDEBAR) as f32)
@@ -359,7 +365,8 @@ impl Studio {
         self.scale.set(scale);
         let w = self.px(content_width + SIDEBAR);
         let h = self.px(height);
-        let [x, y] = self.floating.get().unwrap_or([
+        let kept = here.map(|(corner, ..)| corner).or(self.floating.get());
+        let [x, y] = kept.unwrap_or([
             (area.left + area.right - w) / 2,
             (dock_y - h - self.px(29)).clamp(area.top, (area.bottom - h).max(area.top)),
         ]);
@@ -435,6 +442,29 @@ impl Studio {
         tracker.mark_released();
         self.idle.set(tracker);
         chrome || glass
+    }
+
+    /// The visible window's top left corner, with the work area and DPI scale of
+    /// the screen it is on.
+    fn where_it_is(&self) -> Option<([i32; 2], RECT, f32)> {
+        let mut window = RECT::default();
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        unsafe {
+            if !IsWindowVisible(self.hwnd).as_bool() {
+                return None;
+            }
+            GetWindowRect(self.hwnd, &mut window).ok()?;
+            let monitor = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
+            if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+                return None;
+            }
+            let (mut x, mut y) = (96, 96);
+            let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y);
+            Some(([window.left, window.top], info.rcWork, x as f32 / 96.0))
+        }
     }
 
     fn capture_background(&self, urgent: bool) {
@@ -975,6 +1005,21 @@ impl Studio {
                     SRCCOPY,
                 );
             }
+            // A window full of small text needs a body of its own: over a white
+            // page the bare glass has no edge and nothing to read against.
+            theme::veil(
+                dc,
+                surface.rect([0, 0, content_width + SIDEBAR, content_height]),
+                theme::skin().surface,
+                VEIL,
+            );
+            theme::outline(
+                dc,
+                surface.rect([0, 0, content_width + SIDEBAR, content_height]),
+                (40.0 * s).round() as i32,
+                theme::skin().line,
+            );
+            surface.card([SIDEBAR, 0, SIDEBAR + 1, content_height], 0, p.edge, p.edge);
         } else {
             surface.card(
                 [0, 0, content_width + SIDEBAR, content_height],
@@ -1426,15 +1471,20 @@ struct GlassDialog {
 }
 
 pub fn show_notice(owner: HWND, title: &str, message: &str) {
-    let _ = show_dialog(owner, title, message, None, false);
+    let _ = show_dialog(owner, title, message, None, false, false);
 }
 
 pub fn prompt(owner: HWND, title: &str, label: &str, current: &str) -> Option<String> {
-    show_dialog(owner, title, label, Some(current), false)
+    show_dialog(owner, title, label, Some(current), false, false)
 }
 
 pub fn prompt_secret(owner: HWND, title: &str, label: &str) -> Option<String> {
-    show_dialog(owner, title, label, Some(""), true)
+    show_dialog(owner, title, label, Some(""), true, false)
+}
+
+/// A prompt that stays above other windows, for steps followed in a browser.
+pub fn prompt_on_top(owner: HWND, title: &str, steps: &str) -> Option<String> {
+    show_dialog(owner, title, steps, Some(""), false, true)
 }
 
 fn show_dialog(
@@ -1443,6 +1493,7 @@ fn show_dialog(
     message: &str,
     input: Option<&str>,
     secret: bool,
+    on_top: bool,
 ) -> Option<String> {
     const TITLE: u16 = 100;
     const BODY: u16 = 101;
@@ -1459,24 +1510,30 @@ fn show_dialog(
             input_style |= ES_PASSWORD as u32;
         }
         controls.extend([
-            (BODY, 0x82, 0, [16, 31, 256, 26], message),
-            (DIALOG_INPUT, 0x81, input_style, [23, 66, 242, 10], current),
+            (BODY, 0x82, 0, [16, 31, 256, body.max(26)], message),
+            (
+                DIALOG_INPUT,
+                0x81,
+                input_style,
+                [23, 40 + body.max(26), 242, 10],
+                current,
+            ),
             (
                 IDCANCEL.0 as u16,
                 0x80,
                 WS_TABSTOP.0 | BS_OWNERDRAW as u32,
-                [150, 90, 60, 18],
+                [150, 64 + body.max(26), 60, 18],
                 "Cancel",
             ),
             (
                 IDOK.0 as u16,
                 0x80,
                 WS_TABSTOP.0 | BS_OWNERDRAW as u32,
-                [216, 90, 60, 18],
+                [216, 64 + body.max(26), 60, 18],
                 "Save",
             ),
         ]);
-        118
+        92 + body.max(26)
     } else {
         controls.extend([
             (
@@ -1496,7 +1553,8 @@ fn show_dialog(
         ]);
         66 + body
     };
-    let style = (DS_CENTER | DS_SETFONT) as u32 | WS_POPUP.0;
+    let topmost = if on_top { DS_SYSMODAL } else { 0 };
+    let style = (DS_CENTER | DS_SETFONT | topmost) as u32 | WS_POPUP.0;
     let mut words = vec![
         style as u16,
         (style >> 16) as u16,
@@ -2116,7 +2174,7 @@ impl TileCanvas for GalleryTile<'_> {
             text,
             self.bounds(rect),
             size,
-            if bold { 650 } else { 400 },
+            if bold { 700 } else { 400 },
             rgb(r.into(), g.into(), b.into()),
             DT_CENTER,
         );
@@ -2134,7 +2192,7 @@ impl TileCanvas for GalleryTile<'_> {
             text,
             self.bounds(rect),
             size,
-            if bold { 650 } else { 400 },
+            if bold { 700 } else { 400 },
             rgb(r.into(), g.into(), b.into()),
             DT_LEFT,
         );
@@ -2152,7 +2210,7 @@ impl TileCanvas for GalleryTile<'_> {
             text,
             self.bounds(rect),
             size,
-            if bold { 650 } else { 400 },
+            if bold { 700 } else { 400 },
             rgb(r.into(), g.into(), b.into()),
             DT_RIGHT,
         );
@@ -2330,6 +2388,24 @@ mod widget_render_tests {
             studio.sync(&settings, values, false, false);
             studio.layout();
             picture(&studio, &folder.join(format!("readme-theme-{i}.png")));
+        }
+        theme::set_accent("#7aa2f7");
+        theme::configure(Dark, Settings::default().glass_finish);
+        let settings = Settings::default();
+        let values =
+            Widget::ALL.map(|kind| widgets.view(kind, Visualizer::Off, Default::default()));
+        studio.sync(&settings, values, false, false);
+        let shown = ["Clocks", "Stocks", "Social", "Finance", "Productivity"];
+        for (i, category) in shown.into_iter().enumerate() {
+            assert!(Widget::ALL.iter().any(|kind| kind.category() == category));
+            {
+                let mut view = studio.view.borrow_mut();
+                view.page = Page::Widgets;
+                view.category = Some(category);
+                view.widget_scroll = 0;
+            }
+            studio.layout();
+            picture(&studio, &folder.join(format!("readme-gallery-{i}.png")));
         }
         unsafe {
             let _ = DestroyWindow(studio.hwnd);

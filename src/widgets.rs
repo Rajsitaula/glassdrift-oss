@@ -1218,7 +1218,20 @@ impl Widgets {
         self.started.is_some()
     }
 
+    /// What a widget shows: the real reading, or a sample until there is one.
     pub fn view(
+        &self,
+        widget: Widget,
+        visualizer: Visualizer,
+        visualizer_appearance: VisualizerAppearance,
+    ) -> WidgetView {
+        let mut view = self.reading(widget, visualizer, visualizer_appearance);
+        crate::widget_data::sample::fill(&mut view);
+        view
+    }
+
+    /// Only what the system and connected accounts actually report.
+    fn reading(
         &self,
         widget: Widget,
         visualizer: Visualizer,
@@ -1560,7 +1573,34 @@ mod calendar_widget_tests {
     }
 
     fn plain_view(widgets: &Widgets, widget: Widget) -> WidgetView {
-        widgets.view(widget, Visualizer::Off, VisualizerAppearance::default())
+        widgets.reading(widget, Visualizer::Off, VisualizerAppearance::default())
+    }
+
+    #[test]
+    fn samples_stand_in_until_there_is_something_real() {
+        use crate::ai_usage::Metric;
+        use crate::widget_data::WidgetData;
+
+        let mut widgets = Widgets::default();
+        let shown = |widgets: &Widgets| {
+            let view = widgets.view(Widget::Stripe, Visualizer::Off, Default::default());
+            view.usage.unwrap()
+        };
+        assert_eq!(shown(&widgets).unwrap()[0].value, "$5,336");
+        widgets.data.insert(
+            Widget::Stripe,
+            Ok(WidgetData::rows(vec![Metric::new(
+                "Revenue",
+                "$1.00".into(),
+                "Today",
+            )])),
+        );
+        assert_eq!(shown(&widgets).unwrap()[0].value, "$1.00");
+        // A failure from a connected account is not papered over.
+        widgets
+            .data
+            .insert(Widget::Stripe, Err("Stripe said no.".into()));
+        assert_eq!(shown(&widgets), Err("Stripe said no.".into()));
     }
 
     #[test]

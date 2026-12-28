@@ -15,19 +15,34 @@ use windows::Win32::UI::{Controls::*, WindowsAndMessaging::*};
 use windows::core::{PCWSTR, Result, w};
 
 pub const PROVIDERS: [&str; 4] = ["Google", "Outlook", "iCloud", "Other"];
-/// Where each provider shows the subscription link, and what to look for there.
+/// Where each provider shows the subscription link, and how to get it from there.
 pub const FEED_PAGES: [Option<(&str, &str)>; 4] = [
     Some((
         "https://calendar.google.com/calendar/u/0/r/settings",
-        "Pick your calendar on the left, then copy \"Secret address in iCal format\".",
+        "1. Sign in, if the page asks.\n\
+         2. Scroll the left side down to \"Settings for my calendars\".\n\
+         3. Click your calendar's name there.\n\
+         4. Click \"Integrate calendar\".\n\
+         5. Copy \"Secret address in iCal format\" (ends in .ics).\n\
+         6. Paste it below and press Save.",
     )),
     Some((
         "https://outlook.live.com/calendar/0/options/calendar/SharedCalendars",
-        "Under \"Publish a calendar\", publish it and copy the ICS link.",
+        "1. Sign in, if the page asks.\n\
+         2. Find \"Publish a calendar\".\n\
+         3. Pick your calendar and \"Can view all details\".\n\
+         4. Press Publish.\n\
+         5. Copy the ICS link (not the HTML one).\n\
+         6. Paste it below and press Save.",
     )),
     Some((
         "https://www.icloud.com/calendar/",
-        "Share your calendar as \"Public Calendar\" and copy its link.",
+        "1. Sign in, if the page asks.\n\
+         2. Click the share icon beside your calendar's name.\n\
+         3. Turn on \"Public Calendar\".\n\
+         4. Click Copy Link (starts with webcal://).\n\
+         5. Paste it below and press Save.\n\
+         Anyone who has this link can read that calendar.",
     )),
     None,
 ];
@@ -125,7 +140,10 @@ impl Feed {
         let body = net::get(&url)?;
         let text = std::str::from_utf8(&body).map_err(|_| "The feed is not a UTF-8 calendar.")?;
         if !text.contains("BEGIN:VCALENDAR") {
-            return Err("The address did not return an iCalendar feed.".into());
+            return Err(
+                "That address is a web page, not a calendar. Copy the link that ends in .ics."
+                    .into(),
+            );
         }
         let now = unsafe { GetLocalTime() };
         let today = Date::new(i32::from(now.wYear), now.wMonth as u8, now.wDay as u8)
@@ -1069,7 +1087,7 @@ impl Calendar {
 
             paint.heading("Calendar feeds", 40, 500, 18, rgb(31, 44, 62));
             paint.heading(
-                "Connect opens your provider's page; copy the calendar link from there and paste it.",
+                "Connect opens your provider's page and shows the steps for copying your calendar link.",
                 40,
                 525,
                 12,

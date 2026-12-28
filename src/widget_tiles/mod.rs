@@ -9,7 +9,10 @@ use crate::{
 };
 
 pub(crate) type Color = [u8; 3];
-pub(crate) const BLUE: Color = [16, 116, 224];
+/// The accent colour chosen in Appearance.
+pub(crate) fn accent() -> Color {
+    crate::theme::skin().accent
+}
 pub(crate) const SKY: Color = [56, 189, 248];
 pub(crate) const GREEN: Color = [34, 197, 94];
 pub(crate) const DEEP_GREEN: Color = [22, 138, 68];
@@ -25,6 +28,40 @@ pub trait TileCanvas {
     fn outline(&mut self, rect: [i32; 4], radius: i32, width: i32, color: Color);
     fn stroke(&mut self, from: [i32; 2], to: [i32; 2], width: i32, color: Color);
     fn icon(&mut self, icon: Icon, rect: [i32; 4], ink: Color);
+    /// A round-capped arc, in degrees clockwise from 3 o'clock. Canvases that can
+    /// only join straight strokes keep this default.
+    fn arc(
+        &mut self,
+        [cx, cy]: [i32; 2],
+        radius: f32,
+        [start, end]: [f32; 2],
+        width: i32,
+        color: Color,
+    ) {
+        let steps = (((end - start).abs() / 8.0).ceil() as i32).clamp(4, 48);
+        let point = |i: i32| {
+            let angle = (start + (end - start) * i as f32 / steps as f32).to_radians();
+            [
+                cx + (radius * angle.cos()).round() as i32,
+                cy + (radius * angle.sin()).round() as i32,
+            ]
+        };
+        for i in 0..steps {
+            self.stroke(point(i), point(i + 1), width, color);
+        }
+    }
+    /// Fills a rounded box with liquid up to `percent`, its surface a wave.
+    fn liquid(
+        &mut self,
+        [left, top, right, bottom]: [i32; 4],
+        radius: i32,
+        percent: u8,
+        _phase: f32,
+        [_, deep]: [Color; 2],
+    ) {
+        let level = bottom - (bottom - top) * i32::from(percent.min(100)) / 100;
+        self.fill([left, level, right, bottom], radius, deep);
+    }
     fn dancer(&mut self, dancer: Dancer, rect: [i32; 4]);
     fn caption(&mut self, text: &str, rect: [i32; 4], size: i32, color: Color, bold: bool);
     fn left_caption(&mut self, text: &str, rect: [i32; 4], size: i32, color: Color, bold: bool);
@@ -48,6 +85,27 @@ pub(crate) struct Content<'a> {
 impl Content<'_> {
     pub(crate) fn name(&mut self, value: &str, bounds: [i32; 4], size: i32) {
         self.draw.left_caption(value, bounds, size, self.ink, true);
+    }
+
+    /// Sets `text` on `baseline` from `x` and returns where it ends.
+    pub(crate) fn run(
+        &mut self,
+        text: &str,
+        [x, baseline]: [i32; 2],
+        size: i32,
+        color: Color,
+        bold: bool,
+    ) -> i32 {
+        let width = crate::theme::text_width(text, size, if bold { 700 } else { 400 });
+        let top = baseline - (size * 13 + 5) / 10;
+        self.draw.left_caption(
+            text,
+            [x, top, x + width + 4, top + (size * 17 + 5) / 10],
+            size,
+            color,
+            bold,
+        );
+        x + width
     }
 
     pub(crate) fn right_text(&mut self, value: &str, bounds: [i32; 4], size: i32) {
@@ -106,24 +164,9 @@ impl Content<'_> {
         width: i32,
         color: Color,
     ) {
-        let span = (end_deg - start_deg).abs();
-        if span < 0.5 {
-            return;
-        }
-        let steps = ((span / 8.0).ceil() as i32).clamp(4, 48);
-        let point = |deg: f32| {
-            let rad = deg.to_radians();
-            [
-                cx + (radius * rad.cos()).round() as i32,
-                cy + (radius * rad.sin()).round() as i32,
-            ]
-        };
-        let mut prev = point(start_deg);
-        for i in 1..=steps {
-            let deg = start_deg + (end_deg - start_deg) * (i as f32 / steps as f32);
-            let next = point(deg);
-            self.draw.stroke(prev, next, width, color);
-            prev = next;
+        if (end_deg - start_deg).abs() >= 0.5 {
+            self.draw
+                .arc([cx, cy], radius, [start_deg, end_deg], width, color);
         }
     }
 
@@ -725,7 +768,7 @@ impl Content<'_> {
                 2,
                 self.ink,
             ),
-            (f32::from(minute), 60.0, 0.76, 2, BLUE),
+            (f32::from(minute), 60.0, 0.76, 2, accent()),
         ] {
             let angle = value / steps * std::f32::consts::TAU;
             let length = radius as f32 * reach;
@@ -880,7 +923,8 @@ fn make_content(draw: &mut dyn TileCanvas, dark_mode: bool) -> Content<'_> {
 }
 
 pub fn preview(draw: &mut dyn TileCanvas, view: &WidgetView, contrast: bool) {
-    let mut tile = make_content(draw, contrast);
+    // High contrast keeps its dark palette whatever the theme.
+    let mut tile = make_content(draw, contrast || crate::theme::is_dark());
     render_wide_or_medium(&mut tile, view, [0, 0, PREVIEW_SIZE[0], PREVIEW_SIZE[1]]);
 }
 
@@ -1043,7 +1087,7 @@ fn render_wide_or_medium(tile: &mut Content<'_>, view: &WidgetView, rect: [i32; 
             }
         }
         ScreenTime => {
-            tile.badge(Icon::Clock, l + 12, t + 13, 50, BLUE);
+            tile.badge(Icon::Clock, l + 12, t + 13, 50, accent());
             let mid = l + 72 + (w - 84) * 52 / 100;
             tile.draw.left_caption(
                 "Screen Time",
@@ -1084,7 +1128,7 @@ fn render_wide_or_medium(tile: &mut Content<'_>, view: &WidgetView, rect: [i32; 
                     (r - l - 190).max(40),
                     6,
                     view.resources.memory.unwrap_or(0),
-                    BLUE,
+                    accent(),
                 );
             } else {
                 tile.gauge(l + 42, t + 43, "CPU", view.resources.cpu, [49, 190, 113]);
@@ -1126,13 +1170,13 @@ fn render_wide_or_medium(tile: &mut Content<'_>, view: &WidgetView, rect: [i32; 
                     (r - l - 108).max(40),
                     5,
                     view.resources.memory.unwrap_or(0),
-                    BLUE,
+                    accent(),
                 );
             }
         }
         Upcoming | DockWeather => {
             let (icon, color) = if view.kind == Upcoming {
-                (Icon::Calendar, BLUE)
+                (Icon::Calendar, accent())
             } else {
                 (Icon::Sun, [165, 99, 21])
             };
@@ -1166,7 +1210,7 @@ fn render_wide_or_medium(tile: &mut Content<'_>, view: &WidgetView, rect: [i32; 
                 let x = l + 10 + i as i32 * step;
                 let cell_w = (step - 4).max(20);
                 if i == usize::from(view.weekday) {
-                    tile.draw.fill([x, t + 13, x + cell_w, t + 63], 9, BLUE);
+                    tile.draw.fill([x, t + 13, x + cell_w, t + 63], 9, accent());
                     tile.draw
                         .caption(day, [x, t + 15, x + cell_w, t + 38], 10, WHITE, true);
                     tile.draw.caption(
@@ -1187,7 +1231,8 @@ fn render_wide_or_medium(tile: &mut Content<'_>, view: &WidgetView, rect: [i32; 
             }
         }
         DayNumber | Today => {
-            tile.draw.fill([l + 14, t + 12, l + 66, t + 64], 13, BLUE);
+            tile.draw
+                .fill([l + 14, t + 12, l + 66, t + 64], 13, accent());
             tile.draw.caption(
                 DAYS[usize::from(view.weekday) % 7],
                 [l + 14, t + 12, l + 66, t + 64],
@@ -1310,11 +1355,11 @@ fn render_compact(tile: &mut Content<'_>, view: &WidgetView, rect: [i32; 4]) {
                 r - l - 12,
                 4,
                 view.resources.memory.unwrap_or(0),
-                BLUE,
+                accent(),
             );
         }
         ScreenTime => {
-            tile.badge(Icon::Clock, cx - 14, t + 8, 28, BLUE);
+            tile.badge(Icon::Clock, cx - 14, t + 8, 28, accent());
             let size = if view.value.len() > 5 { 12 } else { 15 };
             tile.text(&view.value, [l + 2, t + 41, r - 2, b - 6], size);
         }
@@ -1323,7 +1368,7 @@ fn render_compact(tile: &mut Content<'_>, view: &WidgetView, rect: [i32; 4]) {
                 Upcoming => (
                     Icon::Calendar,
                     view.detail.split_once(" · ").map_or("", |(time, _)| time),
-                    BLUE,
+                    accent(),
                 ),
                 DockWeather => (
                     Icon::Sun,

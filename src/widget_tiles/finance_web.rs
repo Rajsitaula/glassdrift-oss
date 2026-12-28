@@ -1,7 +1,7 @@
 //! Custom tile renderers for Finance (15), Analytics (4), Developer (3),
 //! Online & Mail (6), and Social (5) widgets, matching the reference catalog.
 
-use super::{BLUE, Color, Content, DARK, DEEP_GREEN, GREEN, MONTHS_SHORT, ORANGE, RED, WHITE};
+use super::{Color, Content, DARK, DEEP_GREEN, GREEN, MONTHS_SHORT, ORANGE, RED, WHITE, accent};
 use crate::{
     widget_icons::Icon,
     widgets::{Widget, WidgetView},
@@ -545,7 +545,7 @@ fn draw_search_console(tile: &mut Content<'_>, view: &WidgetView, rect: [i32; 4]
         tile.draw.icon(
             Icon::GoogleSearchConsole,
             [cx - 9, sq[1] + 12, cx + 9, sq[1] + 30],
-            BLUE,
+            accent(),
         );
         tile.text(val, [sq[0] + 4, sq[1] + 39, sq[2] - 4, sq[3] - 6], 13);
         return;
@@ -557,7 +557,7 @@ fn draw_search_console(tile: &mut Content<'_>, view: &WidgetView, rect: [i32; 4]
     tile.draw.icon(
         Icon::GoogleSearchConsole,
         [l + 22, t + 22, l + 54, t + 54],
-        BLUE,
+        accent(),
     );
     tile.name(val, [l + 76, t + 10, r - 12, t + 42], 23);
     if let Some((up, pct)) = delta_from_series(view.series.as_deref()) {
@@ -700,11 +700,23 @@ fn draw_metric_spark_card(
 
     let has_spark = r - l >= 240;
     let spark_l = if has_spark { r - 76 } else { r - 12 };
-    tile.name(
-        val,
-        [l + 70, t + 12, spark_l - 6, t + 42],
-        if val.len() > 7 { 17 } else { 21 },
-    );
+    let size = if val.len() > 7 { 17 } else { 21 };
+    let change = view
+        .usage
+        .as_ref()
+        .and_then(|res| res.as_ref().ok())
+        .and_then(|rows| rows.get(1))
+        .map(|row| row.value.as_str())
+        .filter(|value| value.starts_with(['\u{25b2}', '\u{25bc}']));
+    let end = tile.run(val, [l + 70, t + 35], size, tile.ink, true);
+    if let Some(change) = change {
+        let color = if change.starts_with('\u{25b2}') {
+            DEEP_GREEN
+        } else {
+            RED
+        };
+        tile.run(change, [end + 5, t + 35], 10, color, true);
+    }
     tile.draw.left_caption(
         sub,
         [l + 70, t + 44, spark_l - 4, b - 10],
@@ -812,14 +824,8 @@ fn draw_github_activity(tile: &mut Content<'_>, view: &WidgetView, rect: [i32; 4
                 x
             };
             let txt = super::social_metric(val);
-            tile.name(&txt, [num_x, t + 4, num_x + 32, t + 24], 13);
-            tile.draw.left_caption(
-                label,
-                [num_x + 30, t + 5, x + stride, t + 24],
-                11,
-                tile.muted,
-                false,
-            );
+            let end = tile.run(&txt, [num_x, t + 19], 13, tile.ink, true);
+            tile.run(label, [end + 3, t + 19], 11, tile.muted, false);
         }
         tile.contributions(cal, [l + 12, t + 28, r - 10, b - 4], cols, 3);
         return;
@@ -968,24 +974,14 @@ fn draw_leetcode(tile: &mut Content<'_>, view: &WidgetView, rect: [i32; 4], comp
         return;
     }
 
-    tile.name(solved, [l + 14, t + 5, l + 64, t + 24], 14);
-    tile.draw.left_caption(
-        "solved",
-        [l + 58, t + 6, l + 130, t + 24],
-        11,
-        tile.muted,
-        false,
-    );
+    let end = tile.run(solved, [l + 14, t + 20], 14, tile.ink, true);
+    tile.run("solved", [end + 4, t + 20], 11, tile.muted, false);
+    let right = r - 14 - crate::theme::text_width("streak", 11, 400);
+    let count = right - 4 - crate::theme::text_width(streak, 13, 700);
+    tile.run("streak", [right, t + 20], 11, tile.muted, false);
+    tile.run(streak, [count, t + 20], 13, tile.ink, true);
     tile.draw
-        .icon(Icon::Flame, [r - 86, t + 7, r - 72, t + 21], ORANGE);
-    tile.name(streak, [r - 70, t + 5, r - 44, t + 24], 13);
-    tile.draw.right_caption(
-        "streak",
-        [r - 48, t + 6, r - 14, t + 24],
-        11,
-        tile.muted,
-        false,
-    );
+        .icon(Icon::Flame, [count - 16, t + 7, count - 2, t + 21], ORANGE);
 
     // 3×14 warm amber/orange dot heatmap driven by series (or faint empty track if disconnected).
     let cols = if r - l >= 240 { 14 } else { 10 };

@@ -1,7 +1,7 @@
 //! Custom tile renderers for AI (11 + legacy Codex) and Productivity (10) widgets,
 //! matching the reference visual catalog across Wide, Medium, and Compact sizes.
 
-use super::{BLUE, Color, Content, DAYS, GREEN, MONTHS_SHORT, ORANGE, RED, WHITE};
+use super::{Color, Content, DAYS, GREEN, MONTHS_SHORT, ORANGE, RED, WHITE, accent};
 use crate::{
     widget_icons::Icon,
     widgets::{Widget, WidgetView},
@@ -112,7 +112,7 @@ fn mini_ai_brand(label: &str) -> (Icon, Color) {
     } else if lower.contains("cursor") {
         (Icon::Cursor, [11, 11, 13])
     } else {
-        (Icon::Sparkles, BLUE)
+        (Icon::Sparkles, accent())
     }
 }
 
@@ -161,7 +161,7 @@ fn draw_ai_limits(tile: &mut Content<'_>, view: &WidgetView, rect: [i32; 4], com
         let sq = tile.squircle_box(rect);
         let [x0, y0, x1, y1] = sq;
         if rows.is_empty() {
-            tile.badge(Icon::Sparkles, (x0 + x1) / 2 - 14, y0 + 8, 28, BLUE);
+            tile.badge(Icon::Sparkles, (x0 + x1) / 2 - 14, y0 + 8, 28, accent());
             tile.detail("AI", [x0 + 4, y0 + 40, x1 - 4, y1 - 6], 11);
             return;
         }
@@ -456,7 +456,7 @@ fn draw_day_timeline(tile: &mut Content<'_>, view: &WidgetView, rect: [i32; 4], 
     let slot_w = ((strip_r - strip_l) as f32 / slots as f32).max(4.0);
     let bar_w = (slot_w - 3.0).max(2.0).round() as i32;
     let colors = [
-        [10, 132, 255],
+        crate::theme::skin().accent,
         [245, 158, 11],
         [34, 197, 94],
         [168, 85, 247],
@@ -491,17 +491,24 @@ fn draw_day_timeline(tile: &mut Content<'_>, view: &WidgetView, rect: [i32; 4], 
         // Current hour indicator line & dot
         if usize::from(view.hour) == hour {
             let nx = x + bar_w / 2;
-            tile.draw
-                .stroke([nx, t + 28], [nx, base_y + 6], 2, [10, 132, 255]);
-            tile.draw
-                .fill([nx - 3, base_y + 4, nx + 3, base_y + 10], 3, [10, 132, 255]);
+            tile.draw.stroke(
+                [nx, t + 28],
+                [nx, base_y + 6],
+                2,
+                crate::theme::skin().accent,
+            );
+            tile.draw.fill(
+                [nx - 3, base_y + 4, nx + 3, base_y + 10],
+                3,
+                crate::theme::skin().accent,
+            );
         }
     }
     // Sunrise / sunset markers above the timeline
     let sun_x = strip_l + (slot_w * 1.5) as i32;
     let set_x = strip_l + (slot_w * 12.5) as i32;
     tile.draw
-        .fill([sun_x - 2, t + 26, sun_x + 2, t + 30], 2, BLUE);
+        .fill([sun_x - 2, t + 26, sun_x + 2, t + 30], 2, accent());
     tile.draw
         .outline([set_x - 3, t + 25, set_x + 3, t + 31], 3, 2, ORANGE);
 }
@@ -660,7 +667,7 @@ fn draw_pomodoro(tile: &mut Content<'_>, view: &WidgetView, rect: [i32; 4], comp
 /// 15. Timer: blue-bordered light pill with blue label, bold countdown, and blue play/pause circle.
 fn draw_timer(tile: &mut Content<'_>, view: &WidgetView, rect: [i32; 4], compact: bool) {
     let [l, t, r, b] = rect;
-    let blue = [10, 132, 255];
+    let blue = crate::theme::skin().accent;
     let time_str = format_mm_ss(view.timer_remaining);
 
     if compact {
@@ -770,7 +777,7 @@ fn draw_todos(tile: &mut Content<'_>, view: &WidgetView, rect: [i32; 4], compact
     } else {
         0
     };
-    let blue = [10, 132, 255];
+    let blue = crate::theme::skin().accent;
     let count_str = view.todos_open.to_string();
 
     if compact {

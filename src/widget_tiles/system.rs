@@ -2,8 +2,8 @@
 //! matching the reference visual catalog across Wide, Medium, and Compact sizes.
 
 use super::{
-    BLUE, Color, Content, DARK, DEEP_GREEN, GREEN, MEDIA, MONTHS_SHORT, ORANGE, PURPLE, RED, SKY,
-    WHITE,
+    Color, Content, DARK, DEEP_GREEN, GREEN, MEDIA, MONTHS_SHORT, ORANGE, PURPLE, RED, SKY, WHITE,
+    accent,
 };
 use crate::{
     widget_icons::Icon,
@@ -65,10 +65,10 @@ pub(super) fn render(
                 Icon::Bell
             },
             false,
-            BLUE,
+            accent(),
         ),
-        ShowDesktop => draw_circle_action(tile, rect, Icon::Monitor, false, BLUE),
-        Keyboard => draw_circle_action(tile, rect, Icon::Keyboard, false, BLUE),
+        ShowDesktop => draw_circle_action(tile, rect, Icon::Monitor, false, accent()),
+        Keyboard => draw_circle_action(tile, rect, Icon::Keyboard, false, accent()),
         MonthProgress => draw_progress_dots(
             tile,
             view,
@@ -141,67 +141,25 @@ fn draw_battery_liquid(tile: &mut Content<'_>, view: &WidgetView, rect: [i32; 4]
     let charging = view.battery.charging || (view.battery.plugged && level.is_some());
 
     if let Some(pct) = level {
-        let clamped = pct.min(100);
-        let fill_h = (size * i32::from(clamped)) / 100;
-        let top_col = match clamped {
+        let top = match pct {
             0..=15 => [252, 129, 129],
             16..=25 => [253, 186, 116],
             _ => [102, 206, 255],
         };
-        let bot_col = battery_accent(Some(clamped), true);
-        let wave_phase = if charging {
-            (f32::from(view.media_phase) / 6000.0) * std::f32::consts::TAU
+        let phase = if charging {
+            f32::from(view.media_phase) / 6000.0 * std::f32::consts::TAU
         } else {
             0.4
         };
-        let surface_y = y1 - fill_h;
-        let amp = if clamped == 0 || clamped == 100 {
-            0.0
-        } else {
-            2.6
-        };
-
-        // Paint vertical slices clipped cleanly to the rounded squircle shape with wavy top crest.
-        let r_f = rad as f32;
-        for col in 0..size {
-            let lx = col as f32 + 0.5;
-            let wave = (lx / size as f32 * std::f32::consts::TAU * 1.45 + wave_phase).sin() * amp;
-            let col_top = (surface_y as f32 + wave).round() as i32;
-            let dx_edge = if lx < r_f {
-                r_f - lx
-            } else if lx > size as f32 - r_f {
-                lx - (size as f32 - r_f)
-            } else {
-                0.0
-            };
-            let corner_inset = if dx_edge > 0.0 {
-                (r_f - (r_f * r_f - dx_edge * dx_edge).max(0.0).sqrt()).ceil() as i32
-            } else {
-                0
-            };
-            let min_y = (y0 + corner_inset).max(col_top);
-            let max_y = y1 - corner_inset;
-            if min_y >= max_y {
-                continue;
-            }
-            let h = max_y - min_y;
-            let bands = 5.min(h).max(1);
-            for band in 0..bands {
-                let by0 = min_y + band * h / bands;
-                let by1 = (min_y + (band + 1) * h / bands).max(by0 + 1);
-                let grad_t = ((by0 - y0) as f32 / size as f32).clamp(0.0, 1.0);
-                let shade = crate::glass::mix(top_col, bot_col, grad_t);
-                tile.draw.fill([x0 + col, by0, x0 + col + 1, by1], 0, shade);
-            }
-        }
-        tile.draw.outline(sq, rad, 1, tile.edge);
-    } else {
-        // Subtle empty liquid track at bottom so desktop PCs still show the liquid-gauge silhouette.
-        let low_y = y1 - (size * 18 / 100).max(8);
         tile.draw
-            .fill([x0 + 4, low_y, x1 - 4, y1 - 3], rad / 2, tile.track);
-        tile.draw.outline(sq, rad, 1, tile.edge);
+            .liquid(sq, rad, pct, phase, [top, battery_accent(level, true)]);
+    } else {
+        // An empty track, so a desktop PC still shows the gauge's shape.
+        let low = y1 - (size * 18 / 100).max(8);
+        tile.draw
+            .fill([x0 + 4, low, x1 - 4, y1 - 3], rad / 2, tile.track);
     }
+    tile.draw.outline(sq, rad, 1, tile.edge);
 
     let label = level.map_or_else(|| "—".to_owned(), |p| p.min(100).to_string());
     let ink = if level.is_some_and(|p| p >= 45) {
@@ -212,7 +170,7 @@ fn draw_battery_liquid(tile: &mut Content<'_>, view: &WidgetView, rect: [i32; 4]
     let cy = (y0 + y1) / 2;
     if charging && level.is_some() {
         tile.draw
-            .icon(Icon::Zap, [x0 + 10, cy - 8, x0 + 25, cy + 8], ink);
+            .icon(Icon::Bolt, [x0 + 9, cy - 9, x0 + 25, cy + 9], ink);
         tile.draw
             .caption(&label, [x0 + 23, cy - 13, x1 - 6, cy + 13], 20, ink, true);
     } else {
@@ -232,7 +190,7 @@ fn draw_battery_ring(tile: &mut Content<'_>, view: &WidgetView, rect: [i32; 4]) 
     let level = battery_level(view);
     let color = battery_accent(level, false);
     let pct = level.unwrap_or(0).min(100);
-    tile.ring_progress(cx, cy, radius, 6, pct, color);
+    tile.ring_progress(cx, cy, radius, 7, pct, color);
 
     let charging = view.battery.charging || (view.battery.plugged && level.is_some());
     if charging && level.is_some() {
@@ -264,8 +222,8 @@ fn draw_battery_ring(tile: &mut Content<'_>, view: &WidgetView, rect: [i32; 4]) 
     let label = level.map_or_else(|| "—".to_owned(), |p| p.min(100).to_string());
     if charging && level.is_some() {
         tile.draw
-            .icon(Icon::Zap, [cx - 18, cy - 6, cx - 7, cy + 6], tile.ink);
-        tile.text(&label, [cx - 8, cy - 10, cx + 22, cy + 10], 16);
+            .icon(Icon::Bolt, [cx - 18, cy - 7, cx - 6, cy + 7], tile.ink);
+        tile.text(&label, [cx - 7, cy - 11, cx + 21, cy + 11], 18);
     } else {
         tile.text(&label, [cx - 20, cy - 10, cx + 20, cy + 10], 17);
     }
@@ -284,8 +242,8 @@ fn draw_battery_core(tile: &mut Content<'_>, view: &WidgetView, rect: [i32; 4]) 
 
     // 12 radial curved cells starting from 12 o'clock clockwise.
     for i in 0..12 {
-        let start = -90.0 + i as f32 * 30.0 + 5.0;
-        let end = start + 20.0;
+        let start = -90.0 + i as f32 * 30.0 + 8.0;
+        let end = start + 14.0;
         let cell_color = if i < lit { color } else { tile.track };
         tile.arc_stroke(cx, cy, outer_r, start, end, 4, cell_color);
     }
@@ -710,7 +668,7 @@ fn draw_temperature(tile: &mut Content<'_>, view: &WidgetView, rect: [i32; 4], c
         let y = t + 14 + idx as i32 * 26;
         tile.draw
             .left_caption(name, [rx, y, rx + label_w, y + 20], 12, tile.muted, true);
-        tile.bar(bar_x, y + 8, bar_w, 5, pct.unwrap_or(0), BLUE);
+        tile.bar(bar_x, y + 8, bar_w, 5, pct.unwrap_or(0), accent());
         let pct_str = pct.map_or_else(|| "—".to_owned(), |p| format!("{p}%"));
         tile.right_text(&pct_str, [rr - val_w, y, rr, y + 20], 13);
     }
@@ -1036,7 +994,7 @@ fn draw_audio_output(tile: &mut Content<'_>, view: &WidgetView, rect: [i32; 4], 
         pct.map_or_else(|| "—".to_owned(), |p| format!("{p}%"))
     };
     let icon = if muted { Icon::VolumeX } else { Icon::Volume2 };
-    let blue = [10, 132, 255];
+    let blue = crate::theme::skin().accent;
 
     if compact {
         let sq = tile.squircle_box(rect);

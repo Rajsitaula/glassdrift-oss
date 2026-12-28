@@ -479,16 +479,6 @@ static GITHUB: Service = Service {
     help: "Classic token with notifications scope (required for Inbox; optional for Overview).",
 };
 
-static CRYPTO: Service = Service {
-    name: "CoinGecko",
-    fields: &[Field {
-        var: "GLASSDRIFT_COINGECKO_API_KEY",
-        label: "CoinGecko Demo API key (optional)",
-        secret: true,
-    }],
-    help: "Optional Demo API key for higher CoinGecko rate limits.",
-};
-
 static PIXABAY: Service = Service {
     name: "Pixabay",
     fields: &[Field {
@@ -527,7 +517,6 @@ pub fn service(widget: Widget) -> Option<&'static Service> {
         | Widget::GitHubContributions
         | Widget::GitHubNotifications
         | Widget::GitHubOverview => &GITHUB,
-        Widget::Crypto => &CRYPTO,
         Widget::WallpaperGallery => &PIXABAY,
         _ => return None,
     })

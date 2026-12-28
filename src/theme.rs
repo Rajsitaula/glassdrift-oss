@@ -370,6 +370,76 @@ fn coverage(fill: COLORREF, palette: &Palette) -> f32 {
     }
 }
 
+/// The width of `text` set at `size`, in the same units as `size`.
+pub fn text_width(text: &str, size: i32, weight: i32) -> i32 {
+    register_fonts();
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    let mut extent = windows::Win32::Foundation::SIZE::default();
+    unsafe {
+        let dc = CreateCompatibleDC(None);
+        let face = font(-size * 16, weight);
+        let old = SelectObject(dc, face.into());
+        let _ = GetTextExtentPoint32W(dc, &wide, &mut extent);
+        SelectObject(dc, old);
+        let _ = DeleteObject(face.into());
+        let _ = DeleteDC(dc);
+    }
+    (extent.cx + 15) / 16
+}
+
+/// Lays a translucent sheet of `color` over `area`.
+pub fn veil(dc: HDC, area: RECT, [red, green, blue]: [u8; 3], opacity: f32) {
+    let Ok(mut pixel) = Dib::new(1, 1) else {
+        return;
+    };
+    let alpha = opacity.clamp(0.0, 1.0);
+    let [red, green, blue] = [red, green, blue].map(|c| (f32::from(c) * alpha).round() as u32);
+    pixel.pixels()[0] =
+        (((alpha * 255.0).round() as u32) << 24) | (red << 16) | (green << 8) | blue;
+    unsafe {
+        let _ = GdiFlush();
+        let _ = AlphaBlend(
+            dc,
+            area.left,
+            area.top,
+            area.right - area.left,
+            area.bottom - area.top,
+            pixel.dc,
+            0,
+            0,
+            1,
+            1,
+            BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+                ..Default::default()
+            },
+        );
+    }
+}
+
+/// A thin rounded frame just inside `area`.
+pub fn outline(dc: HDC, area: RECT, diameter: i32, [red, green, blue]: [u8; 3]) {
+    unsafe {
+        let pen = CreatePen(PS_SOLID, 1, rgb(red.into(), green.into(), blue.into()));
+        let old_pen = SelectObject(dc, pen.into());
+        let old_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+        let _ = RoundRect(
+            dc,
+            area.left,
+            area.top,
+            area.right,
+            area.bottom,
+            diameter,
+            diameter,
+        );
+        SelectObject(dc, old_brush);
+        SelectObject(dc, old_pen);
+        let _ = DeleteObject(pen.into());
+    }
+}
+
 /// Fills and outlines a rounded rectangle with smooth edges. Surface colours
 /// are translucent and get a specular rim; `diameter` is the corner ellipse.
 pub fn round(dc: HDC, r: RECT, diameter: i32, fill: COLORREF, edge: COLORREF, width: i32) {

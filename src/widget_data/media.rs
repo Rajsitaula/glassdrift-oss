@@ -96,6 +96,28 @@ pub fn read_microphone() -> Option<AudioEndpoint> {
     read_default_endpoint(eCapture, "Microphone")
 }
 
+/// Mutes or unmutes the default microphone, or the default speakers.
+pub fn toggle_mute(microphone: bool) -> bool {
+    let flow = if microphone { eCapture } else { eRender };
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let Ok(enumerator) =
+            CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        else {
+            return false;
+        };
+        let volume = enumerator
+            .GetDefaultAudioEndpoint(flow, eMultimedia)
+            .and_then(|device| device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None));
+        volume
+            .and_then(|volume| {
+                let muted = volume.GetMute()?.as_bool();
+                volume.SetMute(!muted, std::ptr::null())
+            })
+            .is_ok()
+    }
+}
+
 fn read_default_endpoint(flow: EDataFlow, fallback_name: &str) -> Option<AudioEndpoint> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);

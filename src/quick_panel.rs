@@ -1,6 +1,8 @@
 //! GlassDrift's own quick settings flyout: Wi-Fi, Bluetooth, sound, brightness
 //! and power. The page structure follows Smooth's quick settings
 //! (crates/shell/src/views/quick.rs, GPL-3.0-only); the drawing is GlassDrift's.
+//! The To-do and Notes widgets open their lists here too; ticking and deleting
+//! single to-dos works as in the to-do tab of Smooth's home panel.
 
 use crate::{
     dock::{Dib, Layout},
@@ -12,6 +14,7 @@ use crate::{
     },
     theme::{self, Palette},
     wide,
+    widget_data::productivity::{NotesState, TodoList},
 };
 use std::cell::{Cell, RefCell};
 use std::sync::{Arc, Mutex, mpsc::Sender};
@@ -32,6 +35,11 @@ pub const GLASS_TIMER: usize = 1;
 pub const ANIMATE_TIMER: usize = 2;
 /// Posted by the worker threads when they have news.
 pub const NEWS: u32 = WM_APP + 40;
+const ITEM: i32 = 44;
+const MOST_ITEMS: usize = 100;
+/// The longest to-do and note, in characters.
+const TODO_LENGTH: usize = 200;
+const NOTE_LENGTH: usize = 500;
 
 /// Segoe Fluent Icons, part of Windows 11.
 mod glyph {
@@ -46,6 +54,11 @@ mod glyph {
     pub const REFRESH: char = '\u{E72C}';
     pub const LOCK: char = '\u{E72E}';
     pub const CHECK: char = '\u{E73E}';
+    pub const ADD: char = '\u{E710}';
+    pub const CLOSE: char = '\u{E711}';
+    pub const EDIT: char = '\u{E70F}';
+    pub const TODO: char = '\u{E762}';
+    pub const NOTE: char = '\u{E70B}';
     pub const MUTE: char = '\u{E74F}';
     pub const SPEAKER: char = '\u{E767}';
     pub const RIGHT: char = '\u{E76C}';
@@ -67,6 +80,15 @@ pub enum Page {
     Bluetooth,
     Sound,
     Power,
+    Todos,
+    Notes,
+}
+
+impl Page {
+    /// The pages with a list you keep and a field to add to it.
+    fn is_list(self) -> bool {
+        matches!(self, Self::Todos | Self::Notes)
+    }
 }
 
 #[derive(Clone, PartialEq)]
@@ -94,13 +116,20 @@ enum Act {
     MuteApp(String, bool),
     Mode(power::Mode),
     Plan(u128),
+    Tick(usize),
+    Remove(usize),
+    Edit(usize),
+    ClearDone,
+    Keep,
 }
 
 /// What the dock has to do for the panel.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Command {
     Launch(&'static str, &'static str),
     ToggleTheme,
+    /// The to-dos or notes changed and need saving.
+    Lists(TodoList, NotesState),
 }
 
 struct Control {
@@ -125,6 +154,11 @@ struct Model {
     /// The secured network being joined, and the password typed so far.
     ask: Option<(String, String)>,
     scroll: i32,
+    todos: TodoList,
+    notes: NotesState,
+    /// What is in the field under a list, and the note it replaces.
+    draft: String,
+    editing: Option<usize>,
 }
 
 impl Model {
@@ -162,6 +196,8 @@ impl Model {
                     + self.sound.sessions.len().max(1) as i32 * 56
                     + 12
             }
+            Page::Todos => self.todos.items.len() as i32 * ITEM,
+            Page::Notes => self.notes.entries.len() as i32 * ITEM,
             Page::Main | Page::Power => 0,
         }
     }
@@ -172,7 +208,7 @@ impl Model {
                 let sliders = 1 + i32::from(self.screen().is_some());
                 PAD * 2 + 124 + 12 + sliders * 46 + 132 + 10 + FOOT
             }
-            Page::Wifi | Page::Bluetooth => 440,
+            Page::Wifi | Page::Bluetooth | Page::Todos | Page::Notes => 440,
             Page::Sound => (LIST_TOP + self.list_height() + 10 + FOOT + PAD).min(560),
             Page::Power => {
                 let battery = if self.battery.is_some() { 76 } else { 0 };
@@ -196,6 +232,48 @@ impl Model {
     fn max_scroll(&self) -> i32 {
         let [_, top, _, bottom] = self.list_rect();
         (self.list_height() - (bottom - top)).max(0)
+    }
+
+    /// Adds the typed line, or puts it in place of the note being edited.
+    fn keep(&mut self) -> bool {
+        let text = self.draft.clone();
+        let kept = match (self.page, self.editing) {
+            (Page::Todos, _) => self.todos.items.len() < MOST_ITEMS && self.todos.add(&text),
+            (Page::Notes, Some(index)) => self.notes.update(index, &text),
+            (Page::Notes, None) => self.notes.entries.len() < MOST_ITEMS && self.notes.add(&text),
+            _ => false,
+        };
+        if kept {
+            // A new line is added at the end, so show the end.
+            if self.editing.take().is_none() {
+                self.scroll = self.max_scroll();
+            }
+            self.draft.clear();
+        }
+        kept
+    }
+
+    fn type_into_draft(&mut self, unit: u16, pasted: Option<String>) {
+        const BACKSPACE: u16 = 8;
+        let limit = if self.page == Page::Todos {
+            TODO_LENGTH
+        } else {
+            NOTE_LENGTH
+        };
+        if unit == BACKSPACE {
+            self.draft.pop();
+        } else if let Some(text) = pasted {
+            // One line: line breaks in the clipboard become spaces.
+            let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            self.draft.push_str(&line);
+        } else if let Some(c) = char::from_u32(u32::from(unit))
+            .filter(|c| !c.is_control() && !(*c == ' ' && self.draft.is_empty()))
+        {
+            self.draft.push(c);
+        }
+        if let Some((end, _)) = self.draft.char_indices().nth(limit) {
+            self.draft.truncate(end);
+        }
     }
 }
 
@@ -337,6 +415,12 @@ impl QuickPanel {
         }
     }
 
+    /// What the To-do and Notes pages show.
+    pub fn set_lists(&self, todos: TodoList, notes: NotesState) {
+        let mut model = self.model.borrow_mut();
+        (model.todos, model.notes) = (todos, notes);
+    }
+
     /// Takes what the workers reported. Returns the radios, when they changed.
     pub fn news(&self) -> Option<(Option<bool>, Option<bool>)> {
         let news = std::mem::take(&mut *self.inbox.lock().ok()?);
@@ -471,6 +555,8 @@ impl QuickPanel {
             model.page = page;
             model.scroll = 0;
             model.ask = None;
+            model.draft.clear();
+            model.editing = None;
         }
         self.hover.set(None);
         self.focus.set(None);
@@ -753,7 +839,24 @@ impl QuickPanel {
     pub fn key(&self, key: u16, shift: bool) -> Option<Command> {
         use windows::Win32::UI::Input::KeyboardAndMouse::*;
         let typing = self.model.borrow().ask.is_some();
+        let (list, drafting) = {
+            let model = self.model.borrow();
+            let drafting = !model.draft.is_empty() || model.editing.is_some();
+            (model.page.is_list(), drafting)
+        };
         match VIRTUAL_KEY(key) {
+            VK_ESCAPE if list => {
+                if drafting {
+                    let mut model = self.model.borrow_mut();
+                    model.draft.clear();
+                    model.editing = None;
+                } else {
+                    self.hide();
+                }
+                self.invalidate();
+            }
+            VK_RETURN if list && drafting => return self.act(Act::Keep),
+            VK_SPACE if list && drafting => {}
             VK_ESCAPE => {
                 if typing {
                     self.model.borrow_mut().ask = None;
@@ -787,12 +890,20 @@ impl QuickPanel {
     pub fn character(&self, unit: u16) {
         const BACKSPACE: u16 = 8;
         const PASTE: u16 = 22;
-        if self.model.borrow().ask.is_none() {
+        let list = self.page().is_list();
+        if !list && self.model.borrow().ask.is_none() {
             return;
         }
         let pasted = (unit == PASTE)
             .then(|| crate::clipboard::read_text(self.hwnd))
             .flatten();
+        if list {
+            self.model.borrow_mut().type_into_draft(unit, pasted);
+            // Typing takes over from whatever the arrows had picked.
+            self.focus.set(None);
+            self.invalidate();
+            return;
+        }
         let mut model = self.model.borrow_mut();
         let Some((_, password)) = model.ask.as_mut() else {
             return;
@@ -852,9 +963,45 @@ impl QuickPanel {
         self.slide_to(&slide, (level + by).clamp(0.0, 1.0));
     }
 
+    /// Changes to the lists; the dock saves what comes back.
+    fn list_act(&self, act: &Act) -> Option<Command> {
+        let mut model = self.model.borrow_mut();
+        let changed = match *act {
+            Act::Keep => model.keep(),
+            Act::Tick(index) => model.todos.toggle(index),
+            Act::ClearDone => model.todos.clear_completed() > 0,
+            Act::Edit(index) => {
+                if let Some(note) = model.notes.entries.get(index).cloned() {
+                    (model.draft, model.editing) = (note, Some(index));
+                }
+                false
+            }
+            Act::Remove(index) => {
+                model.draft.clear();
+                model.editing = None;
+                if model.page == Page::Todos {
+                    model.todos.remove(index)
+                } else {
+                    model.notes.remove(index)
+                }
+            }
+            _ => false,
+        };
+        model.scroll = model.scroll.min(model.max_scroll());
+        changed.then(|| Command::Lists(model.todos.clone(), model.notes.clone()))
+    }
+
     fn act(&self, act: Act) -> Option<Command> {
         let mut resize = false;
+        if self.page().is_list() && !matches!(act, Act::Open(_) | Act::Launch(..)) {
+            let command = self.list_act(&act);
+            self.focus.set(None);
+            self.invalidate();
+            return command;
+        }
         match act {
+            // Handled above.
+            Act::Tick(_) | Act::Remove(_) | Act::Edit(_) | Act::ClearDone | Act::Keep => {}
             Act::Open(page) => self.open(page),
             Act::Wifi(on) => {
                 self.model.borrow_mut().ask = None;
@@ -1336,8 +1483,115 @@ fn draw(
         Page::Bluetooth => bluetooth_page(model, p),
         Page::Sound => sound_page(model, p),
         Page::Power => power_page(model, p),
+        Page::Todos | Page::Notes => list_page(model, p),
     }
     std::mem::take(&mut p.controls)
+}
+
+fn list_page(model: &Model, p: &mut Painter) {
+    let todos = model.page == Page::Todos;
+    let (ink, muted, accent) = (p.palette.ink, p.palette.muted, p.palette.accent);
+    let title = if todos { "To-do" } else { "Notes" };
+    p.text(
+        title,
+        [PAD + 6, PAD, WIDTH - PAD - 110, PAD + 34],
+        16,
+        600,
+        ink,
+    );
+    if todos && model.todos.completed_count() > 0 {
+        let area = [WIDTH - PAD - 100, PAD + 2, WIDTH - PAD, PAD + 32];
+        p.button(area, 30, false, "Clear done", Act::ClearDone);
+        p.center("Clear done", area, 12, 600, ink);
+    }
+
+    let area = model.list_rect();
+    let [l, t, r, _] = area;
+    let count = if todos {
+        model.todos.items.len()
+    } else {
+        model.notes.entries.len()
+    };
+    if count == 0 {
+        let (icon, head, sub) = if todos {
+            (glyph::TODO, "All done", "Type below and press Enter")
+        } else {
+            (glyph::NOTE, "No notes yet", "Type below and press Enter")
+        };
+        p.empty(area, icon, head, sub);
+    }
+    p.clipped(area, |p| {
+        for i in 0..count {
+            let top = t + i as i32 * ITEM - model.scroll;
+            let row = [l, top + 2, r, top + ITEM - 2];
+            let (text, done) = if todos {
+                let item = &model.todos.items[i];
+                (item.text.as_str(), item.done)
+            } else {
+                (model.notes.entries[i].as_str(), false)
+            };
+            let act = if todos { Act::Tick(i) } else { Act::Edit(i) };
+            p.button(row, 24, model.editing == Some(i) && !todos, text, act);
+            let ink = if model.editing == Some(i) && !todos {
+                WHITE
+            } else if done {
+                muted
+            } else {
+                ink
+            };
+            if todos {
+                let tick = [l + 10, top + 12, l + 30, top + 32];
+                let (fill, edge) = if done {
+                    (accent, accent)
+                } else {
+                    (p.palette.card, muted)
+                };
+                p.round(tick, 12, fill, edge);
+                if done {
+                    p.icon(glyph::CHECK, tick, 11, WHITE);
+                }
+            } else {
+                p.icon(glyph::EDIT, [l + 10, top, l + 30, top + ITEM], 13, ink);
+            }
+            p.text(text, [l + 40, top, r - 40, top + ITEM], 13, 400, ink);
+            let close = [r - 36, top + 8, r - 8, top + 36];
+            if p.spot(close, &format!("Delete {text}"), Act::Remove(i)) {
+                let fill = p.palette.selection;
+                p.round(close, 28, fill, accent);
+            }
+            p.icon(glyph::CLOSE, close, 10, ink);
+        }
+    });
+
+    // The field, which always has the keyboard.
+    let top = model.height() - PAD - FOOT;
+    let field = [PAD, top, WIDTH - PAD - 44, top + FOOT];
+    let (card, ink) = (p.palette.card, p.palette.ink);
+    p.round(field, 30, card, accent);
+    let inside = [PAD + 14, top, WIDTH - PAD - 54, top + FOOT];
+    if model.draft.is_empty() {
+        let hint = if todos { "Add a to-do" } else { "Write a note" };
+        p.text(hint, inside, 12, 400, muted);
+    } else {
+        // A long line keeps its end, where the typing is, in view.
+        let length = model.draft.chars().count();
+        let shown: String = if length > 34 {
+            std::iter::once('…')
+                .chain(model.draft.chars().skip(length - 33))
+                .collect()
+        } else {
+            model.draft.clone()
+        };
+        p.text(&format!("{shown}|"), inside, 12, 400, ink);
+    }
+    let add = [WIDTH - PAD - 36, top, WIDTH - PAD, top + FOOT];
+    let (icon, label) = if model.editing.is_some() {
+        (glyph::CHECK, "Save")
+    } else {
+        (glyph::ADD, "Add")
+    };
+    p.button(add, 36, false, label, Act::Keep);
+    p.icon(icon, add, 14, ink);
 }
 
 fn main_page(model: &Model, p: &mut Painter) {
@@ -1510,13 +1764,15 @@ fn main_page(model: &Model, p: &mut Painter) {
         p.icon(glyph::BATTERY, [PAD, top, PAD + 30, top + FOOT], 17, ink);
         p.text(
             &format!("{}%{state}", battery.percent),
-            [PAD + 36, top, WIDTH - PAD - 90, top + FOOT],
+            [PAD + 36, top, WIDTH - PAD - 168, top + FOOT],
             12,
             400,
             muted_ink,
         );
     }
     let footer = [
+        (glyph::TODO, "To-do", Act::Open(Page::Todos)),
+        (glyph::NOTE, "Notes", Act::Open(Page::Notes)),
         (glyph::LOCK, "Lock", Act::Lock),
         (
             glyph::SETTINGS,
@@ -1525,7 +1781,7 @@ fn main_page(model: &Model, p: &mut Painter) {
         ),
     ];
     for (i, (icon, label, act)) in footer.into_iter().enumerate() {
-        let x = WIDTH - PAD - 36 - (1 - i as i32) * 42;
+        let x = WIDTH - PAD - 36 - (3 - i as i32) * 42;
         p.button([x, top, x + 36, top + FOOT], 36, false, label, act);
         p.icon(icon, [x, top, x + 36, top + FOOT], 15, ink);
     }
@@ -1918,6 +2174,20 @@ mod tests {
                 level: 0.7,
             }],
             monitor: 1,
+            todos: {
+                let mut todos = TodoList::default();
+                todos.add("Ship the new widgets");
+                todos.add("Reply to Sam");
+                todos.add("Book the dentist");
+                todos.toggle(1);
+                todos
+            },
+            notes: {
+                let mut notes = NotesState::default();
+                notes.add("Wi-Fi code is on the router");
+                notes.add("Gift idea: a fountain pen");
+                notes
+            },
             ..Default::default()
         }
     }
@@ -1967,11 +2237,27 @@ mod tests {
             Page::Bluetooth,
             Page::Sound,
             Page::Power,
+            Page::Todos,
+            Page::Notes,
         ];
         for (i, page) in pages.into_iter().enumerate() {
             let mut model = sample();
             model.page = page;
             render(&model, Some(&folder.join(format!("readme-quick-{i}.png"))));
+        }
+        let mut model = sample();
+        model.page = Page::Todos;
+        for (i, step) in ["", "Call", "Call mum", "add", "tick", "note"]
+            .into_iter()
+            .enumerate()
+        {
+            match step {
+                "add" => assert!(model.keep()),
+                "tick" => assert!(model.todos.toggle(0)),
+                "note" => model.page = Page::Notes,
+                typed => model.draft = typed.to_owned(),
+            }
+            render(&model, Some(&folder.join(format!("readme-list-{i}.png"))));
         }
     }
 
@@ -1985,6 +2271,8 @@ mod tests {
             Page::Bluetooth,
             Page::Sound,
             Page::Power,
+            Page::Todos,
+            Page::Notes,
         ] {
             let mut model = sample();
             model.page = page;
@@ -2014,6 +2302,25 @@ mod tests {
         model.monitor = 2;
         assert!(model.screen().is_none());
         assert_eq!(model.height(), with - 46);
+    }
+
+    #[test]
+    fn typing_adds_to_dos_and_replaces_the_note_being_edited() {
+        let mut model = sample();
+        model.page = Page::Todos;
+        for unit in " Call mum".encode_utf16() {
+            model.type_into_draft(unit, None);
+        }
+        assert!(model.keep());
+        assert_eq!(model.todos.items.last().unwrap().text, "Call mum");
+        assert!(model.draft.is_empty() && !model.keep());
+
+        model.page = Page::Notes;
+        model.editing = Some(0);
+        model.type_into_draft(22, Some("New\r\ncode".into()));
+        assert!(model.keep());
+        assert_eq!(model.notes.entries[0], "New code");
+        assert_eq!(model.notes.entries.len(), 2);
     }
 
     #[test]

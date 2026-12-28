@@ -466,6 +466,7 @@ impl Renderer {
             pixels: dib.pixels(),
             layout,
             text: &mut self.text,
+            weight: 600,
         };
         canvas.pixels.fill(0);
         let width = layout.width as f32 / layout.scale;
@@ -672,6 +673,8 @@ struct Canvas<'a> {
     pixels: &'a mut [u32],
     layout: Layout,
     text: &'a mut Option<Dib>,
+    /// The weight of the next label.
+    weight: i32,
 }
 
 impl Canvas<'_> {
@@ -841,20 +844,27 @@ impl Canvas<'_> {
         match item {
             Item::Battery => {
                 if let Some(level) = reading.battery.level {
-                    let top = bounds[3] - 2.0 - f32::from(level) * 0.38;
-                    let liquid = if level <= 15 {
-                        [181, 67, 82]
-                    } else {
-                        // Behind the percentage, so it stays close to the surface.
-                        glass::mix(skin.card, skin.accent, 0.45)
+                    let colors = match level {
+                        0..=15 => [[252, 129, 129], [239, 68, 68]],
+                        16..=25 => [[253, 186, 116], [245, 158, 11]],
+                        _ => [[102, 206, 255], [14, 140, 250]],
                     };
-                    self.shape(bounds, |[px, py]| {
-                        let wave = ((px - x) * 0.22 + reading.wave).sin() * 1.8;
-                        let inside = glass::distance([px, py], bounds, 10.0);
-                        (liquid, 245, inside.max(top + wave - py))
-                    });
-                    self.label(x, 15.0, &format!("{level}%"), 15.0, ink);
-                    self.label(x, 36.0, reading.battery.description(), 9.0, ink);
+                    self.liquid(bounds, 10.0, level, reading.wave, colors);
+                    // Dark on the bright liquid, the theme's ink on the bare chip.
+                    let on = if level >= 45 { [12, 18, 28] } else { ink };
+                    let powered = reading.battery.charging || reading.battery.plugged;
+                    // A bolt says it; the word never fitted a chip this narrow.
+                    if powered {
+                        let side = (11.0 * self.layout.scale).round().max(8.0) as i32;
+                        if let Some(bolt) = widget_icons::pixels(WidgetIcon::Bolt, side, on) {
+                            let at = if level < 100 { x - 12.0 } else { x - 15.0 };
+                            let side = side as usize;
+                            self.blit_pixels(&bolt, side, side, at, 34.0, 11.0);
+                        }
+                    }
+                    let shift = if powered { 6.0 } else { 0.0 };
+                    let number = level.to_string();
+                    self.label_sized(x + shift, 23.0, &number, 16.0, on, 34.0, 22.0);
                 }
             }
             Item::Hidden => {
@@ -920,10 +930,6 @@ impl Canvas<'_> {
         }
     }
 
-    fn label(&mut self, x: f32, top: f32, label: &str, size: f32, ink: Rgb) {
-        self.label_sized(x, top, label, size, ink, 84.0, 24.0);
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn label_sized(
         &mut self,
@@ -972,7 +978,7 @@ impl Canvas<'_> {
         let mut label = crate::wide(label);
         let length = label.len() - 1;
         unsafe {
-            let font = crate::theme::font(-(size * scale * 2.0).round() as i32, 600);
+            let font = crate::theme::font(-(size * scale * 2.0).round() as i32, self.weight);
             let old = SelectObject(mask.dc, font.into());
             SetTextColor(mask.dc, COLORREF(0xffffff));
             SetBkMode(mask.dc, TRANSPARENT);
@@ -1205,6 +1211,65 @@ impl Canvas<'_> {
         }
     }
 
+    fn arc(
+        &mut self,
+        [x, y]: [f32; 2],
+        radius: f32,
+        [start, end]: [f32; 2],
+        width: f32,
+        color: Rgb,
+    ) {
+        let sweep = (end - start).clamp(0.0, 360.0);
+        let tip = |degrees: f32| {
+            let (sin, cos) = degrees.to_radians().sin_cos();
+            [x + radius * cos, y + radius * sin]
+        };
+        let (from, to) = (tip(start), tip(start + sweep));
+        let reach = radius + width;
+        self.shape([x - reach, y - reach, x + reach, y + reach], |[px, py]| {
+            let angle = (py - y).atan2(px - x).to_degrees();
+            let along = (angle - start).rem_euclid(360.0);
+            let distance = if along <= sweep {
+                ((px - x).hypot(py - y) - radius).abs()
+            } else {
+                // Past an end: measure to the nearer tip, which rounds the cap.
+                (px - from[0])
+                    .hypot(py - from[1])
+                    .min((px - to[0]).hypot(py - to[1]))
+            };
+            (color, 255, distance - width * 0.5)
+        });
+    }
+
+    /// Liquid standing at `percent` inside a rounded box: one smooth wave on top,
+    /// lighter at the surface than at the bottom.
+    fn liquid(
+        &mut self,
+        bounds: [f32; 4],
+        radius: f32,
+        percent: u8,
+        phase: f32,
+        [light, deep]: [Rgb; 2],
+    ) {
+        let [left, top, right, bottom] = bounds;
+        let (width, height) = ((right - left).max(1.0), (bottom - top).max(1.0));
+        let percent = percent.min(100);
+        let level = bottom - height * f32::from(percent) / 100.0;
+        let amplitude = if percent == 0 || percent == 100 {
+            0.0
+        } else {
+            height * 0.035
+        };
+        let surface = |px: f32| {
+            level + ((px - left) / width * std::f32::consts::TAU * 1.4 + phase).sin() * amplitude
+        };
+        self.shape(bounds, |[px, py]| {
+            let color = glass::mix(light, deep, ((py - top) / height).clamp(0.0, 1.0));
+            let inside = glass::distance([px, py], bounds, radius);
+            (color, 255, inside.max(surface(px) - py))
+        });
+    }
+
     fn round(&mut self, bounds: [f32; 4], radius: f32, color: Rgb, alpha: u8) {
         self.shape(bounds, |p| {
             (color, alpha, glass::distance(p, bounds, radius))
@@ -1295,6 +1360,23 @@ impl TileCanvas for DockTile<'_, '_> {
         self.sprite(rect, |size| widget_icons::pixels(icon, size, ink));
     }
 
+    fn arc(&mut self, center: [i32; 2], radius: f32, degrees: [f32; 2], width: i32, color: Rgb) {
+        let center = self.point(center);
+        self.canvas.arc(
+            center,
+            radius * self.scale,
+            degrees,
+            width as f32 * self.scale,
+            color,
+        );
+    }
+
+    fn liquid(&mut self, rect: [i32; 4], radius: i32, percent: u8, phase: f32, colors: [Rgb; 2]) {
+        let bounds = self.bounds(rect);
+        self.canvas
+            .liquid(bounds, radius as f32 * self.scale, percent, phase, colors);
+    }
+
     fn dancer(&mut self, dancer: widget_icons::Dancer, rect: [i32; 4]) {
         self.sprite(rect, |size| widget_icons::dancer(dancer, size));
     }
@@ -1323,15 +1405,18 @@ impl TileCanvas for DockTile<'_, '_> {
         );
     }
 
-    fn caption(&mut self, text: &str, rect: [i32; 4], size: i32, color: Rgb, _bold: bool) {
+    fn caption(&mut self, text: &str, rect: [i32; 4], size: i32, color: Rgb, bold: bool) {
+        self.canvas.weight = if bold { 700 } else { 400 };
         self.draw_caption(text, rect, size, color, DT_CENTER);
     }
 
-    fn left_caption(&mut self, text: &str, rect: [i32; 4], size: i32, color: Rgb, _bold: bool) {
+    fn left_caption(&mut self, text: &str, rect: [i32; 4], size: i32, color: Rgb, bold: bool) {
+        self.canvas.weight = if bold { 700 } else { 400 };
         self.draw_caption(text, rect, size, color, DT_LEFT);
     }
 
-    fn right_caption(&mut self, text: &str, rect: [i32; 4], size: i32, color: Rgb, _bold: bool) {
+    fn right_caption(&mut self, text: &str, rect: [i32; 4], size: i32, color: Rgb, bold: bool) {
+        self.canvas.weight = if bold { 700 } else { 400 };
         self.draw_caption(text, rect, size, color, DT_RIGHT);
     }
 }
@@ -1350,6 +1435,7 @@ impl DockTile<'_, '_> {
         let top = t + ((b - t - size * 1.2) / 2.0).max(0.0);
         self.canvas
             .label_aligned((l + r) * 0.5, top, text, size, color, r - l, b - top, align);
+        self.canvas.weight = 600;
     }
 }
 
@@ -1418,19 +1504,18 @@ mod tests {
     #[ignore = "renders a full-width README dock preview with synthetic data"]
     fn render_full_dock_demo_frames() {
         use crate::{
-            ai_usage::Metric,
             status::{Battery, Reading},
             widgets::{Visualizer, Widgets},
         };
         use std::io::BufWriter;
 
         crate::theme::register_fonts();
+        crate::theme::set_accent("#7aa2f7");
         crate::theme::configure(
             crate::settings::Appearance::Dark,
             crate::settings::GlassFinish::Liquid,
         );
-        let output =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/previews/dock-demo");
+        let output = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/previews/dock");
         std::fs::create_dir_all(&output).unwrap();
         let display = RECT {
             left: 0,
@@ -1438,88 +1523,69 @@ mod tests {
             right: 1600,
             bottom: 900,
         };
-        let kinds = [
-            Widget::SystemMonitor,
-            Widget::AiLimits,
-            Widget::NowPlaying,
-            Widget::WeatherDetails,
-            Widget::Todos,
-        ];
-        let widths = [53.0, 53.0, 53.0, 232.0, 232.0, 164.0, 164.0, 164.0];
-        let layout = Layout::new(
-            display,
-            96,
-            100,
-            Some(90.0),
-            &widths,
-            [widths.len(), 0],
-            true,
-        );
-        let widgets = Widgets::default();
-        // Real icons of programs every Windows install has, so the picture is
-        // what a dock looks like and still shows nothing of anyone's own.
+        // Real icons of well-known programs: those of this list that are
+        // installed. None of it shows anyone's own documents or accounts.
         let _ = unsafe {
             windows::Win32::System::Com::CoInitializeEx(
                 None,
                 windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
             )
         };
-        let icons = [
-            r"C:\Windows\explorer.exe",
-            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-            r"C:\Windows\System32\notepad.exe",
+        let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
+        let office = r"C:\Program Files\Microsoft Office\root\Office16";
+        let icons: Vec<_> = [
+            r"C:\Windows\explorer.exe".to_owned(),
+            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe".to_owned(),
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe".to_owned(),
+            format!(r"{local}\Programs\Microsoft VS Code\Code.exe"),
+            format!(r"{office}\WINWORD.EXE"),
+            format!(r"{office}\EXCEL.EXE"),
+            r"C:\Program Files\VideoLAN\VLC\vlc.exe".to_owned(),
+            r"C:\Windows\System32\notepad.exe".to_owned(),
         ]
+        .into_iter()
+        .filter(|path| std::path::Path::new(path).exists())
+        .take(6)
         .map(|path| {
-            let app = crate::apps::App::parse_path(path).expect("a Windows program");
+            let app = crate::apps::App::parse_path(&path).expect("a program");
             crate::icons::load(&app, 64, None).expect("its icon")
-        });
+        })
+        .collect();
+        let sets = [
+            [Widget::SystemMonitor, Widget::AiLimits, Widget::NowPlaying],
+            [Widget::DockWeather, Widget::StockChart, Widget::Todos],
+            [Widget::NetRevenue, Widget::Visitors, Widget::Calendar],
+            [
+                Widget::GitHubActivity,
+                Widget::WeatherDetails,
+                Widget::Pomodoro,
+            ],
+            [Widget::Crypto, Widget::Notes, Widget::YouTube],
+        ];
+        let widgets = Widgets::default();
         let mut renderer = Renderer::new();
-        for frame_index in 0..4usize {
-            let mut views =
-                kinds.map(|kind| widgets.view(kind, Visualizer::Off, Default::default()));
-            views[0].resources = crate::local_metrics::ResourceUsage {
-                cpu: Some([41, 76, 34, 52][frame_index]),
-                gpu: Some([63, 35, 71, 48][frame_index]),
-                memory: Some([78, 83, 75, 80][frame_index]),
-            };
-            views[0].value = "CPU 41%".into();
-            views[0].detail = "GPU 63%  ·  RAM 78%".into();
-            views[1].usage = Some(Ok(vec![
-                Metric::with_percent(
-                    "Codex",
-                    ["84%", "82%", "79%", "76%"][frame_index].into(),
-                    "Resets in 2h",
-                    [84, 82, 79, 76][frame_index],
-                ),
-                Metric::with_percent("Claude", "61%".into(), "Resets tomorrow", 61),
-                Metric::with_percent("Gemini", "38%".into(), "Resets in 4h", 38),
-            ]));
-            views[1].value = "AI plan usage".into();
-            views[2].value = "Northern Lights".into();
-            views[2].media_artist = "The Quiet Hours".into();
-            views[2].media_controls = true;
-            views[2].active = true;
-            views[2].audio = crate::audio_visualizer::Frame::SILENCE;
-            views[3].value = "17°".into();
-            views[3].weather_display = "17°".into();
-            views[3].weather_place = "Demo City".into();
-            views[3].weather_condition = "Partly cloudy".into();
-            views[4].todos_open = 2;
-            views[4].todos_total = 4;
-            views[4].todos_next = "Review the project plan".into();
+        for (frame_index, kinds) in sets.into_iter().enumerate() {
+            let views = kinds.map(|kind| {
+                let mut view = widgets.view(kind, Visualizer::Off, Default::default());
+                (view.hour, view.minute, view.second) = (10, 9, 36);
+                view
+            });
+            let widths: Vec<f32> = std::iter::repeat_n(53.0, icons.len())
+                .chain(kinds.map(|kind| kind.default_size().slot_width()))
+                .collect();
+            let layout = Layout::new(display, 96, 100, None, &widths, [widths.len(), 0], true);
             let entries = (0..widths.len())
                 .map(|index| EntryFrame {
                     icon: icons.get(index),
                     indicator: match index {
-                        0 => Indicator::Running,
+                        0 | 2 => Indicator::Running,
                         1 => Indicator::Active,
-                        2 => Indicator::Running,
                         _ => Indicator::Hidden,
                     },
-                    widget: (index >= 3).then(|| views[index - 3].clone()),
+                    widget: index.checked_sub(icons.len()).map(|i| views[i].clone()),
                 })
                 .collect::<Vec<_>>();
-            let weather = "17°";
+            let weather = "32°";
             let condition = "Partly cloudy";
             let battery = Battery {
                 level: Some(78),
@@ -1529,19 +1595,18 @@ mod tests {
             let status = Reading {
                 battery,
                 wave: 0.62,
-                weekday: "Thursday",
-                date: "May 14".into(),
-                time: "4:29".into(),
-                meridiem: "PM",
+                weekday: "Monday",
+                date: "Dec 28".into(),
+                time: "10:09".into(),
+                meridiem: "AM",
                 weather,
                 condition: Some(condition),
             };
             let mut visual = Visual::default();
-            let hover_index = [None, Some(3), Some(4), Some(5)][frame_index];
-            if let Some(index) = hover_index {
-                visual.hover = Some(Item::Pin(index));
-                visual.current[index] = 1.0;
-            }
+            // The pointer visits one app after another.
+            let index = frame_index % icons.len().max(1);
+            visual.hover = Some(Item::Pin(index));
+            visual.current[index] = 1.0;
             let material = Material {
                 scale: 1.0,
                 contrast: false,
@@ -1778,6 +1843,112 @@ mod tests {
                     })
                     .is_none()
             );
+        }
+    }
+
+    /// One picture per widget category for the README, drawn by the dock's own
+    /// tile code with the sample readings.
+    #[test]
+    #[ignore = "writes docs/previews/widgets"]
+    fn render_readme_widget_sheets() {
+        use crate::widgets::{Visualizer, Widgets};
+        crate::theme::register_fonts();
+        crate::theme::set_accent("#7aa2f7");
+        crate::theme::configure(
+            crate::settings::Appearance::Light,
+            crate::settings::GlassFinish::Solid,
+        );
+        let widgets = Widgets::default();
+        let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/previews/widgets");
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut categories: Vec<&str> = Vec::new();
+        for kind in Widget::ALL {
+            if !categories.contains(&kind.category()) {
+                categories.push(kind.category());
+            }
+        }
+        const CELL: [f32; 2] = [320.0, 118.0];
+        for category in categories {
+            let kinds: Vec<Widget> = Widget::ALL
+                .into_iter()
+                .filter(|k| k.category() == category)
+                .collect();
+            let columns = kinds.len().min(3);
+            let display = RECT {
+                left: 0,
+                top: 0,
+                right: 1600,
+                bottom: 900,
+            };
+            let mut layout = Layout::new(display, 96, 100, None, &[100.0], [1, 0], true);
+            layout.scale = 2.0;
+            layout.width = (CELL[0] * columns as f32 * 2.0) as i32;
+            layout.height = (CELL[1] * kinds.len().div_ceil(columns) as f32 * 2.0) as i32;
+            let mut pixels = vec![0xfff4_f5f8u32; (layout.width * layout.height) as usize];
+            let mut text = None;
+            let mut canvas = Canvas {
+                pixels: &mut pixels,
+                layout,
+                text: &mut text,
+                weight: 600,
+            };
+            for (n, kind) in kinds.iter().copied().enumerate() {
+                let x = (n % columns) as f32 * CELL[0];
+                let y = (n / columns) as f32 * CELL[1];
+                let mut view = widgets.view(kind, Visualizer::Off, Default::default());
+                (view.hour, view.minute, view.second) = (10, 9, 36);
+                let compact = kind.default_size() == crate::widgets::WidgetSize::Compact;
+                let size = if compact {
+                    widget_tiles::COMPACT_SIZE
+                } else {
+                    widget_tiles::PREVIEW_SIZE
+                };
+                let [w, h] = size.map(|v| v as f32);
+                let left = x + (CELL[0] - w) / 2.0;
+                let top = y + 12.0;
+                canvas.round(
+                    [left - 2.0, top, left + w + 2.0, top + h],
+                    18.0,
+                    [255, 255, 255],
+                    255,
+                );
+                let mut tile = DockTile {
+                    canvas: &mut canvas,
+                    origin: [left, top],
+                    scale: 1.0,
+                };
+                if compact {
+                    widget_tiles::compact(&mut tile, &view);
+                } else {
+                    widget_tiles::detailed(&mut tile, &view);
+                }
+                canvas.weight = 600;
+                canvas.label_aligned(
+                    x + CELL[0] / 2.0,
+                    top + h + 6.0,
+                    kind.name(),
+                    12.0,
+                    [70, 76, 90],
+                    CELL[0],
+                    20.0,
+                    DT_CENTER,
+                );
+            }
+            let rgb: Vec<u8> = pixels.iter().flat_map(|p| glass::rgb(*p)).collect();
+            let slug: String = category
+                .to_lowercase()
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("-");
+            let file = std::fs::File::create(folder.join(format!("{slug}.png"))).unwrap();
+            let mut encoder = png::Encoder::new(file, layout.width as u32, layout.height as u32);
+            encoder.set_color(png::ColorType::Rgb);
+            encoder
+                .write_header()
+                .unwrap()
+                .write_image_data(&rgb)
+                .unwrap();
         }
     }
 }
