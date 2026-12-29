@@ -208,14 +208,12 @@ impl Menu {
 fn draw_text(dc: HDC, value: &str, mut bounds: RECT, alignment: DRAW_TEXT_FORMAT) {
     let mut units = wide(value);
     let length = units.len() - 1;
-    unsafe {
-        DrawTextW(
-            dc,
-            &mut units[..length],
-            &mut bounds,
-            alignment | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
-        );
-    }
+    crate::theme::draw_text(
+        dc,
+        &mut units[..length],
+        &mut bounds,
+        alignment | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+    );
 }
 
 /// Shows the menu with its top-left corner at `point` and blocks until the user
@@ -414,4 +412,51 @@ unsafe extern "system" fn menu_proc(window: HWND, message: u32, wp: WPARAM, lp: 
         }
         LRESULT(0)
     }
+}
+
+/// The menu as it looks, for the README's animation.
+#[cfg(test)]
+pub(crate) fn picture(entries: &[Entry<'_>], hover: Option<usize>) -> crate::dock::Dib {
+    let mut top = PADDING;
+    let items = entries
+        .iter()
+        .map(|&(command, label, checked)| {
+            let from = top;
+            top += if command == 0 { SEPARATOR } else { ROW };
+            Item {
+                command,
+                label: label.to_owned(),
+                checked,
+                top: from,
+                bottom: top,
+            }
+        })
+        .collect();
+    let (width, height) = (MIN_WIDTH, top + PADDING);
+    let mut glass = crate::dock::Dib::new(width, height).unwrap();
+    crate::glass::stage::glass(&mut glass, [200, 60], [720, 320], 8.0);
+    let menu = Menu {
+        items,
+        scale: 1.0,
+        palette: Palette::current(),
+        buffer: Default::default(),
+        glass: Some(glass),
+        hover: Cell::new(hover),
+        choice: Cell::new(0),
+        done: Cell::new(false),
+    };
+    let shown = crate::dock::Dib::new(width, height).unwrap();
+    menu.draw(
+        shown.dc,
+        RECT {
+            left: 0,
+            top: 0,
+            right: width,
+            bottom: height,
+        },
+    );
+    unsafe {
+        let _ = GdiFlush();
+    }
+    shown
 }

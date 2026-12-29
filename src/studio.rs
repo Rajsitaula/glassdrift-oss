@@ -2166,7 +2166,7 @@ impl Paint {
             let old = SelectObject(self.dc, font.0.into());
             SetTextColor(self.dc, color);
             SetBkMode(self.dc, TRANSPARENT);
-            DrawTextW(
+            crate::theme::draw_text(
                 self.dc,
                 &mut units[..len],
                 &mut r,

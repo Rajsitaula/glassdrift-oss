@@ -5,7 +5,7 @@ use crate::accent;
 use crate::dock::Dib;
 use crate::glass::{self, Sampler};
 use std::sync::atomic::{AtomicBool, Ordering};
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
 };
@@ -104,7 +104,29 @@ pub fn skin() -> Skin {
     skin_for(is_dark())
 }
 
+/// The shaders ask for this at every pixel, and working out the accent's shades
+/// searches for contrast, so each is kept until the accent changes.
 pub fn skin_for(dark: bool) -> Skin {
+    /// The accent a skin was mixed from, and the skin.
+    type Held = Option<([u8; 3], Skin)>;
+    thread_local! {
+        static HELD: std::cell::Cell<[Held; 2]> =
+            const { std::cell::Cell::new([None; 2]) };
+    }
+    let color = accent_color();
+    let mut held = HELD.get();
+    if let Some((of, skin)) = held[usize::from(dark)]
+        && of == color
+    {
+        return skin;
+    }
+    let skin = mix_skin(dark);
+    held[usize::from(dark)] = Some((color, skin));
+    HELD.set(held);
+    skin
+}
+
+fn mix_skin(dark: bool) -> Skin {
     let accent = accent::vivid(accent_color());
     if dark {
         Skin {
@@ -293,6 +315,15 @@ impl Palette {
     }
 }
 
+/// Poppins, as a `LOGFONTW` names it.
+pub fn face_name() -> [u16; 32] {
+    let mut name = [0; 32];
+    for (slot, unit) in name.iter_mut().zip(unsafe { FONT_FACE.as_wide() }) {
+        *slot = *unit;
+    }
+    name
+}
+
 /// Creates the app font using the bundled Poppins family.
 pub fn font(height: i32, weight: i32) -> HFONT {
     let weight = match weight {
@@ -319,6 +350,158 @@ pub fn font(height: i32, weight: i32) -> HFONT {
             FONT_FACE,
         )
     }
+}
+
+/// How much larger than shown text is drawn before being scaled down.
+const FINE: i32 = 4;
+
+thread_local! {
+    static TEXT_SURFACES: std::cell::RefCell<[Option<Dib>; 2]> =
+        const { std::cell::RefCell::new([None, None]) };
+}
+
+fn surface(slot: &mut Option<Dib>, width: i32, height: i32) -> Option<&mut Dib> {
+    if slot
+        .as_ref()
+        .is_none_or(|old| old.width < width || old.height < height)
+    {
+        *slot = Dib::new(width.max(64), height.max(64)).ok();
+    }
+    slot.as_mut()
+}
+
+/// How much of each pixel of a `width` by `height` box `text` covers, set in
+/// `face`. Windows snaps small Poppins to whole pixels, which spaces its letters
+/// unevenly and lets them bounce off the baseline, so it is drawn large and
+/// averaged down.
+pub fn text_coverage(
+    face: &LOGFONTW,
+    text: &mut [u16],
+    [width, height]: [i32; 2],
+    format: DRAW_TEXT_FORMAT,
+) -> Option<Vec<u8>> {
+    if width <= 0 || height <= 0 || width > 4096 || height > 2048 {
+        return None;
+    }
+    register_fonts();
+    let mut face = *face;
+    face.lfHeight *= FINE;
+    face.lfWidth = 0;
+    face.lfQuality = ANTIALIASED_QUALITY;
+    TEXT_SURFACES.with_borrow_mut(|[large, _]| {
+        let large = surface(large, width * FINE, height * FINE)?;
+        let stride = large.width as usize;
+        large.pixels().fill(0);
+        let mut bounds = RECT {
+            left: 0,
+            top: 0,
+            right: width * FINE,
+            bottom: height * FINE,
+        };
+        unsafe {
+            let font = CreateFontIndirectW(&face);
+            let old = SelectObject(large.dc, font.into());
+            SetTextColor(large.dc, COLORREF(0x00ff_ffff));
+            SetBkMode(large.dc, TRANSPARENT);
+            DrawTextW(large.dc, text, &mut bounds, format);
+            SelectObject(large.dc, old);
+            let _ = DeleteObject(font.into());
+            let _ = GdiFlush();
+        }
+        let pixels = large.pixels();
+        let fine = FINE as usize;
+        let mut coverage = Vec::with_capacity((width * height) as usize);
+        for y in 0..height as usize {
+            for x in 0..width as usize {
+                let sum: u32 = (0..fine)
+                    .flat_map(|row| {
+                        let start = (y * fine + row) * stride + x * fine;
+                        &pixels[start..start + fine]
+                    })
+                    .map(|pixel| pixel & 255)
+                    .sum();
+                coverage.push((sum / (fine * fine) as u32) as u8);
+            }
+        }
+        Some(coverage)
+    })
+}
+
+/// `DrawTextW` with even letters: same arguments, same font and colour.
+pub fn draw_text(dc: HDC, text: &mut [u16], rect: &mut RECT, format: DRAW_TEXT_FORMAT) -> i32 {
+    if format.0 & DT_CALCRECT.0 != 0 {
+        return unsafe { DrawTextW(dc, text, rect, format) };
+    }
+    let mut face = LOGFONTW::default();
+    let mut corners = [
+        POINT {
+            x: rect.left,
+            y: rect.top,
+        },
+        POINT {
+            x: rect.right,
+            y: rect.bottom,
+        },
+    ];
+    // A mapped surface draws in its own units; the letters are set in pixels.
+    let mut unit = [POINT { x: 0, y: 0 }, POINT { x: 0, y: 1000 }];
+    let colour = unsafe {
+        let font = GetCurrentObject(dc, OBJ_FONT);
+        let size = std::mem::size_of::<LOGFONTW>() as i32;
+        if GetObjectW(font, size, Some((&raw mut face).cast())) == 0
+            || !LPtoDP(dc, &mut corners).as_bool()
+            || !LPtoDP(dc, &mut unit).as_bool()
+        {
+            return DrawTextW(dc, text, rect, format);
+        }
+        channels(GetTextColor(dc))
+    };
+    face.lfHeight = (face.lfHeight as f32 * (unit[1].y - unit[0].y) as f32 / 1000.0).round() as i32;
+    let [width, height] = [corners[1].x - corners[0].x, corners[1].y - corners[0].y];
+    let Some(coverage) = text_coverage(&face, text, [width, height], format) else {
+        return 0;
+    };
+    TEXT_SURFACES.with_borrow_mut(|[_, ink]| {
+        let Some(ink) = surface(ink, width, height) else {
+            return;
+        };
+        let stride = ink.width as usize;
+        let pixels = ink.pixels();
+        for (y, row) in coverage.chunks(width as usize).enumerate() {
+            for (x, &cover) in row.iter().enumerate() {
+                let alpha = u32::from(cover);
+                let [r, g, b] = colour.map(|c| (u32::from(c) * alpha + 127) / 255);
+                pixels[y * stride + x] = (alpha << 24) | (r << 16) | (g << 8) | b;
+            }
+        }
+        unsafe {
+            let _ = GdiFlush();
+            let saved = SaveDC(dc);
+            SetMapMode(dc, MM_TEXT);
+            let _ = SetViewportOrgEx(dc, 0, 0, None);
+            let _ = SetWindowOrgEx(dc, 0, 0, None);
+            let _ = AlphaBlend(
+                dc,
+                corners[0].x,
+                corners[0].y,
+                width,
+                height,
+                ink.dc,
+                0,
+                0,
+                width,
+                height,
+                BLENDFUNCTION {
+                    BlendOp: AC_SRC_OVER as u8,
+                    SourceConstantAlpha: 255,
+                    AlphaFormat: AC_SRC_ALPHA as u8,
+                    ..Default::default()
+                },
+            );
+            let _ = RestoreDC(dc, saved);
+        }
+    });
+    height
 }
 
 /// The frosted surface colour at a relative position, optionally letting a
@@ -639,7 +822,7 @@ fn paint_placeholder(edit: HWND, placeholder: *const u16) {
         let previous = SelectObject(dc, HGDIOBJ(font as *mut _));
         SetBkMode(dc, TRANSPARENT);
         SetTextColor(dc, Palette::current().muted);
-        DrawTextW(
+        draw_text(
             dc,
             &mut text,
             &mut bounds,

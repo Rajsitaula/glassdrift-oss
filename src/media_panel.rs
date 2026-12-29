@@ -1270,7 +1270,7 @@ fn caption(dc: HDC, label: &str, mut rect: RECT, color: [u8; 3], alignment: DRAW
     text.pop();
     unsafe {
         SetTextColor(dc, rgb(color));
-        DrawTextW(
+        crate::theme::draw_text(
             dc,
             &mut text,
             &mut rect,

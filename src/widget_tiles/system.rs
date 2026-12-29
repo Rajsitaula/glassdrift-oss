@@ -48,7 +48,7 @@ pub(super) fn render(
         ),
         Network => draw_network(tile, view, rect, compact),
         Brightness => draw_brightness(tile, view, rect, compact),
-        ThemeToggle => draw_theme_toggle(tile, view, rect),
+        ThemeToggle => draw_theme_toggle(tile, rect),
         DoNotDisturb => draw_circle_action(
             tile,
             rect,
@@ -369,10 +369,10 @@ fn draw_battery_gauge(tile: &mut Content<'_>, view: &WidgetView, rect: [i32; 4])
 /// Gap, pill height, circle width and split pill width of the wide Quick Toggles tile.
 pub(crate) fn toggle_columns(w: i32, h: i32) -> (i32, i32, i32, i32) {
     let gap = if w >= 260 { 8 } else { 5 };
-    let inner_w = (w - 20 - gap * 3).max(80);
     let pill_h = (h - 24).clamp(36, 48);
-    let circle_w = pill_h.min(inner_w / 5);
-    let split_w = ((inner_w - circle_w * 2) / 2).max(46);
+    let inner_w = (w - 20).max(120);
+    let circle_w = pill_h.min(inner_w / 7);
+    let split_w = ((inner_w - circle_w * 3 - gap * 4) / 2).max(40);
     (gap, pill_h, circle_w, split_w)
 }
 
@@ -381,8 +381,7 @@ fn draw_quick_toggles(tile: &mut Content<'_>, view: &WidgetView, rect: [i32; 4],
     let [l, t, r, b] = rect;
     let tgl = view.toggles;
     let accent = crate::theme::skin().accent;
-    let active_fill = crate::glass::mix(tile.surface, accent, 0.32);
-    let (active_edge, active_ink) = (accent, accent);
+    let active_ink = crate::glass::ink_on(accent);
     let off_fill = tile.track;
 
     if compact {
@@ -410,10 +409,10 @@ fn draw_quick_toggles(tile: &mut Content<'_>, view: &WidgetView, rect: [i32; 4],
         ];
         for (cell, icon, on) in items {
             let rad = (cell[2] - cell[0]) / 2;
-            tile.draw
-                .fill(cell, rad, if on { active_fill } else { off_fill });
             if on {
-                tile.draw.outline(cell, rad, 1, active_edge);
+                tile.draw.bead(cell, rad, accent);
+            } else {
+                tile.draw.fill(cell, rad, off_fill);
             }
             tile.draw.icon(
                 icon,
@@ -433,15 +432,15 @@ fn draw_quick_toggles(tile: &mut Content<'_>, view: &WidgetView, rect: [i32; 4],
     for (icon, on) in [(Icon::Wifi, tgl.wifi), (Icon::Bluetooth, tgl.bluetooth)] {
         let pr = [x, py, x + split_w, py + pill_h];
         let rad = pill_h / 2;
-        tile.draw
-            .fill(pr, rad, if on { active_fill } else { off_fill });
         if on {
-            tile.draw.outline(pr, rad, 1, active_edge);
+            tile.draw.bead(pr, rad, accent);
+        } else {
+            tile.draw.fill(pr, rad, off_fill);
         }
         let icon_ink = if on { active_ink } else { tile.ink };
         let mid = x + split_w / 2;
         let div_col = if on {
-            crate::glass::mix(active_fill, active_edge, 0.45)
+            crate::glass::mix(accent, active_ink, 0.45)
         } else {
             tile.edge
         };
@@ -469,16 +468,27 @@ fn draw_quick_toggles(tile: &mut Content<'_>, view: &WidgetView, rect: [i32; 4],
         x += split_w + gap;
     }
 
-    for (icon, on) in [(Icon::Link, tgl.hotspot), (Icon::Plane, tgl.airplane)] {
-        let cr = [x, py, x + circle_w, py + pill_h];
+    let dark = crate::theme::is_dark();
+    let mode = if dark { Icon::Moon } else { Icon::Sun };
+    for (icon, on) in [
+        (Icon::Link, tgl.hotspot),
+        (Icon::Plane, tgl.airplane),
+        (mode, dark),
+    ] {
+        let cy = py + pill_h / 2;
+        let cr = [
+            x,
+            cy - circle_w / 2,
+            x + circle_w,
+            cy + circle_w - circle_w / 2,
+        ];
         let rad = circle_w / 2;
-        tile.draw
-            .fill(cr, rad, if on { active_fill } else { off_fill });
         if on {
-            tile.draw.outline(cr, rad, 1, active_edge);
+            tile.draw.bead(cr, rad, accent);
+        } else {
+            tile.draw.fill(cr, rad, off_fill);
         }
         let cx = x + circle_w / 2;
-        let cy = py + pill_h / 2;
         let ic = 17.min(circle_w - 14);
         tile.draw.icon(
             icon,
@@ -788,7 +798,7 @@ fn draw_brightness(tile: &mut Content<'_>, view: &WidgetView, rect: [i32; 4], co
 }
 
 /// 16. Theme Toggle: compact squircle with sliding sun/moon pill switch.
-fn draw_theme_toggle(tile: &mut Content<'_>, view: &WidgetView, rect: [i32; 4]) {
+fn draw_theme_toggle(tile: &mut Content<'_>, rect: [i32; 4]) {
     let sq = tile.squircle_box(rect);
     let cx = (sq[0] + sq[2]) / 2;
     let cy = (sq[1] + sq[3]) / 2;
@@ -798,7 +808,7 @@ fn draw_theme_toggle(tile: &mut Content<'_>, view: &WidgetView, rect: [i32; 4]) 
     let track_col = tile.track;
     tile.draw.fill(track, ph / 2, track_col);
 
-    let is_light = view.light_theme != Some(false);
+    let is_light = !crate::theme::is_dark();
     let knob = ph - 6;
     let kx = if is_light {
         track[0] + 3

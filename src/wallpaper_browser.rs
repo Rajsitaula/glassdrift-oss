@@ -1317,7 +1317,7 @@ impl WallpaperBrowser {
             SetBkMode(dc, TRANSPARENT);
             SetTextColor(dc, color);
             let draw_len = wide_text.len().saturating_sub(1);
-            let _ = DrawTextW(
+            let _ = crate::theme::draw_text(
                 dc,
                 &mut wide_text[..draw_len],
                 &mut rect,

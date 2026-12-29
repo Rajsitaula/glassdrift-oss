@@ -498,7 +498,18 @@ impl TrayFlyout {
                     u32::from(color[0]) | (u32::from(color[1]) << 8) | (u32::from(color[2]) << 16),
                 ),
             );
-            let _ = TextOutW(dc, x, y, &wide[..length]);
+            let mut bounds = RECT {
+                left: x,
+                top: y,
+                right: x + size * length as i32,
+                bottom: y + size * 2,
+            };
+            crate::theme::draw_text(
+                dc,
+                &mut wide[..length].to_vec(),
+                &mut bounds,
+                DT_LEFT | DT_SINGLELINE | DT_NOPREFIX,
+            );
             SelectObject(dc, old);
             let _ = DeleteObject(font.into());
         }
@@ -1035,7 +1046,7 @@ fn fallback_pixels(name: &str) -> Vec<u32> {
             right: CELL - 6,
             bottom: CELL - 6,
         };
-        let _ = DrawTextW(
+        let _ = crate::theme::draw_text(
             dib.dc,
             &mut text.clone(),
             &mut bounds,

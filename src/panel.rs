@@ -1310,7 +1310,7 @@ unsafe fn text(
         } else {
             DT_END_ELLIPSIS
         };
-        DrawTextW(
+        crate::theme::draw_text(
             dc,
             &mut value[..length],
             &mut bounds,

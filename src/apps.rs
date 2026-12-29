@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::os::windows::fs::MetadataExt;
 use std::path::Path;
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HWND, LPARAM, PROPERTYKEY,
+    CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HWND, LPARAM, PROPERTYKEY, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
@@ -698,6 +698,32 @@ fn collect_shortcuts(directory: &Path, apps: &mut Vec<App>) {
     }
 }
 
+/// Raises this thread for work someone is waiting on: a little ahead of normal,
+/// and at full processor speed. Failing only means the usual speed.
+pub fn hurry() {
+    use windows::Win32::System::Threading::{
+        GetCurrentThread, SetThreadInformation, SetThreadPriority,
+        THREAD_POWER_THROTTLING_CURRENT_VERSION, THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+        THREAD_POWER_THROTTLING_STATE, THREAD_PRIORITY_ABOVE_NORMAL, ThreadPowerThrottling,
+    };
+    // Naming the control while leaving its state clear asks for no throttling.
+    let state = THREAD_POWER_THROTTLING_STATE {
+        Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: 0,
+    };
+    unsafe {
+        let thread = GetCurrentThread();
+        let _ = SetThreadPriority(thread, THREAD_PRIORITY_ABOVE_NORMAL);
+        let _ = SetThreadInformation(
+            thread,
+            ThreadPowerThrottling,
+            (&raw const state).cast(),
+            std::mem::size_of_val(&state) as u32,
+        );
+    }
+}
+
 pub fn launch(app: &App) -> windows::core::Result<()> {
     let _apartment = Apartment::enter()?;
     if let Target::Shell {
@@ -766,22 +792,28 @@ pub fn with_shell_id<T>(
     use_id: impl FnOnce(*mut Common::ITEMIDLIST) -> T,
 ) -> Option<T> {
     let app_id = path.strip_prefix("shell:AppsFolder\\").or_else(|| {
-        // AppsFolder can return a bare desktop AppUserModelID, including for Firefox.
-        (!path.is_empty() && !path.contains([':', '\\', '/'])).then_some(path)
+        // AppsFolder lists most apps by a bare ID. For desktop programs it holds
+        // backslashes, as in `{known folder}\Vendor\app.exe`, but no drive.
+        (!path.is_empty() && !path.starts_with('\\') && !path.contains([':', '/'])).then_some(path)
     });
-    let canonical =
-        app_id.map(|item| format!(r"::{{4234d49b-0245-4df3-b780-3893943456e1}}\{item}"));
-    let target = wide(canonical.as_deref().unwrap_or(path));
-    let mut pidl = std::ptr::null_mut();
-    unsafe {
-        SHParseDisplayName(PCWSTR(target.as_ptr()), None, &mut pidl, 0, None).ok()?;
-        if pidl.is_null() {
-            return None;
-        }
-        let result = use_id(pidl);
-        CoTaskMemFree(Some(pidl.cast()));
-        Some(result)
-    }
+    // The namespace spelling is not understood by every build of Windows, and
+    // the `shell:` one not for every ID, so both are tried.
+    let targets = match app_id {
+        Some(item) => vec![
+            format!(r"shell:AppsFolder\{item}"),
+            format!(r"::{{4234d49b-0245-4df3-b780-3893943456e1}}\{item}"),
+        ],
+        None => vec![path.to_owned()],
+    };
+    let pidl = targets.iter().find_map(|target| {
+        let target = wide(target);
+        let mut pidl = std::ptr::null_mut();
+        unsafe { SHParseDisplayName(PCWSTR(target.as_ptr()), None, &mut pidl, 0, None) }.ok()?;
+        (!pidl.is_null()).then_some(pidl)
+    })?;
+    let result = use_id(pidl);
+    unsafe { CoTaskMemFree(Some(pidl.cast())) };
+    Some(result)
 }
 
 fn execute_shell(target: &str, as_item: bool) -> windows::core::Result<()> {
@@ -1025,6 +1057,25 @@ pub(crate) unsafe fn process_identity(pid: u32) -> (Option<String>, Option<Strin
         .map(|()| String::from_utf16_lossy(&path[..size as usize]));
         let _ = CloseHandle(handle);
         (id, image)
+    }
+}
+
+/// Asks a window to close, as its own close button would, so it can still offer
+/// to save.
+pub fn close(window: &OpenWindow) {
+    let handle = HWND(window.handle as *mut _);
+    let mut pid = 0;
+    unsafe {
+        GetWindowThreadProcessId(handle, Some(&mut pid));
+        // The handle may since belong to someone else's window.
+        if pid == window.pid {
+            let _ = PostMessageW(
+                Some(handle),
+                WM_SYSCOMMAND,
+                WPARAM(SC_CLOSE as usize),
+                LPARAM(0),
+            );
+        }
     }
 }
 

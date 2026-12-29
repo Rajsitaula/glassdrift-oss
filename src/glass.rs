@@ -1223,6 +1223,32 @@ fn normal([x, y]: [f32; 2], bounds: [f32; 4], radius: f32) -> [f32; 2] {
     ]
 }
 
+/// A bead of coloured liquid glass, for what is switched on: the colour seen
+/// through, a bright crown, and light caught on the rim. Liquid finish only.
+pub fn bead([x, y]: [f32; 2], bounds: [f32; 4], radius: f32, color: [u8; 3]) -> ([u8; 3], u8, f32) {
+    let d = distance([x, y], bounds, radius);
+    if d > 1.0 {
+        return ([0; 3], 0, d);
+    }
+    let height = (bounds[3] - bounds[1]).max(1.0);
+    let t = ((y - bounds[1]) / height).clamp(0.0, 1.0);
+    let inset = (-d).max(0.0);
+    let crown = (1.0 - t / 0.55).max(0.0).powi(2);
+    // Light gathers again along the foot, as it does in a drop.
+    let foot = ((t - 0.6) / 0.4).clamp(0.0, 1.0);
+    let glow = (1.0 - inset / (height * 0.22)).clamp(0.0, 1.0);
+    let body = mix(color, [255; 3], 0.34 * crown + 0.16 * glow + 0.10 * foot);
+    let fill = lit(body, shine([x, y], bounds, radius));
+    let alpha = 208.0 + 40.0 * (1.0 - inset / 3.0).clamp(0.0, 1.0);
+    (fill, alpha.round() as u8, d)
+}
+
+/// White on a deep colour, near black on a pale one.
+pub fn ink_on([r, g, b]: [u8; 3]) -> [u8; 3] {
+    let luma = 0.2126 * f32::from(r) + 0.7152 * f32::from(g) + 0.0722 * f32::from(b);
+    if luma > 168.0 { [18, 22, 30] } else { [255; 3] }
+}
+
 /// The light on the rim of a pane, for what draws its own fill inside one.
 pub fn shine(point: [f32; 2], bounds: [f32; 4], radius: f32) -> f32 {
     let inset = (-distance(point, bounds, radius)).max(0.0);

@@ -303,7 +303,7 @@ unsafe extern "system" fn preview_proc(
                     right: bounds.right - 10,
                     bottom: 30,
                 };
-                DrawTextW(
+                crate::theme::draw_text(
                     dc,
                     &mut title[..copied],
                     &mut label,

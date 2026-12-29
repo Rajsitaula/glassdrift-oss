@@ -14,7 +14,7 @@ const WIDTH: i32 = 560;
 const HEIGHT: i32 = 664;
 pub const GLASS_TIMER: usize = 1;
 const CLOSE: BoxRect = [507, 17, 539, 49];
-const TASK_MANAGER: BoxRect = [389, 619, 540, 650];
+const TASK_MANAGER: BoxRect = [369, 619, 540, 650];
 type BoxRect = [i32; 4];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -325,12 +325,19 @@ impl Monitor {
             };
             let snapshot = self.snapshot.borrow();
             let data = snapshot.as_ref().map(Sampler::reading).unwrap_or_default();
-            let usage = self.resources.get();
-            let page = self.page.get();
-            let area = surface.rect([0, 0, WIDTH, HEIGHT]);
-            let palette = Palette::current();
-            match self.glass.borrow().image() {
-                Some(glass) if !palette.high => unsafe {
+            self.draw(&surface, &data);
+        });
+    }
+
+    fn draw(&self, surface: &Surface, data: &Reading) {
+        let dc = surface.dc;
+        let usage = self.resources.get();
+        let page = self.page.get();
+        let area = surface.rect([0, 0, WIDTH, HEIGHT]);
+        let palette = Palette::current();
+        match self.glass.borrow().image() {
+            Some(glass) if !palette.high => {
+                unsafe {
                     let _ = BitBlt(
                         dc,
                         0,
@@ -342,74 +349,79 @@ impl Monitor {
                         0,
                         SRCCOPY,
                     );
+                }
+                // Small figures need a body of their own: over a page of
+                // text the bare glass reads through them.
+                let thick = if theme::is_dark() { 0.45 } else { 0.66 };
+                theme::veil(dc, area, theme::skin().surface, thick);
+            }
+            _ => theme::backdrop(dc, area, &palette),
+        }
+        surface.text(
+            "Resource Monitor",
+            [20, 14, 345, 51],
+            24,
+            600,
+            ink(),
+            DT_LEFT,
+        );
+        surface.card([451, 30, 458, 37], 7, mint(), mint());
+        surface.text("Live", [464, 17, 496, 49], 12, 600, muted(), DT_LEFT);
+        surface.card(CLOSE, 32, card(), edge());
+        surface.icon("\u{E8BB}", CLOSE, 11, ink());
+        for (i, name) in LABELS.iter().enumerate() {
+            let bounds = tab(i);
+            let active = page == PAGES[i];
+            surface.card(
+                bounds,
+                32,
+                if active {
+                    Palette::current().selected
+                } else {
+                    card()
                 },
-                _ => theme::backdrop(dc, area, &palette),
-            }
-            surface.text(
-                "Resource Monitor",
-                [20, 14, 345, 51],
-                24,
-                600,
-                ink(),
-                DT_LEFT,
+                if active {
+                    Palette::current().selected
+                } else {
+                    edge()
+                },
             );
             surface.text(
-                "LIVE SYSTEM DATA",
-                [345, 16, 493, 51],
-                10,
+                name,
+                bounds,
+                13,
                 600,
-                mint(),
-                DT_RIGHT,
+                if active { rgb(255, 255, 255) } else { muted() },
+                DT_CENTER,
             );
-            surface.card(CLOSE, 32, card(), edge());
-            surface.line([518, 28], [528, 38], muted(), 1);
-            surface.line([528, 28], [518, 38], muted(), 1);
-            for (i, name) in LABELS.iter().enumerate() {
-                let bounds = tab(i);
-                let active = page == PAGES[i];
-                surface.card(
-                    bounds,
-                    32,
-                    if active {
-                        Palette::current().selected
-                    } else {
-                        card()
-                    },
-                    if active {
-                        Palette::current().selected
-                    } else {
-                        edge()
-                    },
-                );
-                surface.text(
-                    name,
-                    bounds,
-                    13,
-                    600,
-                    if active { rgb(255, 255, 255) } else { muted() },
-                    DT_CENTER,
-                );
-            }
-            match page {
-                Page::Overview => self.overview(&surface, &data, usage),
-                Page::Cpu => self.cpu(&surface, &data, usage),
-                Page::Gpu => self.gpu(&surface, &data, usage),
-                Page::Memory => self.memory(&surface, &data, usage),
-                Page::Storage => self.storage(&surface, &data),
-                Page::Network => self.network(&surface, &data),
-            }
-            surface.line([20, 613], [540, 613], edge(), 1);
-            let status = if row_count(page, &data) > visible_rows(page) {
-                "Scroll for more entries"
-            } else if data.history.is_empty() {
-                "Collecting system data…"
-            } else {
-                "Refreshes every 2 seconds"
-            };
-            surface.text(status, [20, 619, 374, 650], 12, 400, muted(), DT_LEFT);
-            surface.card(TASK_MANAGER, 28, card(), edge());
-            surface.text("Open Task Manager", TASK_MANAGER, 12, 600, ink(), DT_CENTER);
-        });
+        }
+        match page {
+            Page::Overview => self.overview(surface, data, usage),
+            Page::Cpu => self.cpu(surface, data, usage),
+            Page::Gpu => self.gpu(surface, data, usage),
+            Page::Memory => self.memory(surface, data, usage),
+            Page::Storage => self.storage(surface, data),
+            Page::Network => self.network(surface, data),
+        }
+        surface.line([20, 613], [540, 613], edge(), 1);
+        let status = if row_count(page, data) > visible_rows(page) {
+            "Scroll for more entries"
+        } else if data.history.is_empty() {
+            "Collecting system data…"
+        } else {
+            "Refreshes every 2 seconds"
+        };
+        surface.text(status, [20, 619, 360, 650], 12, 400, muted(), DT_LEFT);
+        surface.card(TASK_MANAGER, 28, card(), edge());
+        surface.icon("\u{E9D9}", [380, 619, 402, 650], 13, sky());
+        surface.text(
+            "Open Task Manager",
+            [402, 619, 532, 650],
+            12,
+            600,
+            ink(),
+            DT_CENTER,
+        );
     }
 
     fn overview(&self, p: &Surface, data: &Reading, usage: ResourceUsage) {
@@ -462,66 +474,70 @@ impl Monitor {
                 }
             },
         );
-        for (bounds, name, value, note, color, level, link) in [
+        for (bounds, glyph, name, value, note, level, link) in [
             (
                 tile(0, 0),
+                "\u{E950}",
                 "CPU",
                 pct(current.cpu.or(usage.cpu.map(f32::from))),
                 cpu_sub,
-                mint(),
                 current.cpu.or(usage.cpu.map(f32::from)),
                 true,
             ),
             (
                 tile(1, 0),
+                "\u{E7F4}",
                 "GPU",
                 pct(usage.gpu.map(f32::from)),
                 "Busiest GPU engine".into(),
-                sky(),
                 usage.gpu.map(f32::from),
                 true,
             ),
             (
                 tile(0, 1),
+                "\u{E964}",
                 "Memory",
                 pct(current.ram.or(usage.memory.map(f32::from))),
                 ram_sub,
-                amber(),
                 current.ram.or(usage.memory.map(f32::from)),
                 true,
             ),
             (
                 tile(1, 1),
+                "\u{EDA2}",
                 "Storage",
                 pct(disk),
                 drive.map_or_else(
                     || "Fixed volumes".into(),
                     |drive| format!("{}   {} free", drive.name, bytes(drive.free)),
                 ),
-                sky(),
                 disk,
                 true,
             ),
             (
                 tile(0, 2),
+                "\u{E774}",
                 "Network",
                 rate(current.download),
-                format!("↓ Download   ↑ {}", rate(current.upload)),
-                sky(),
+                format!("Download · upload {}", rate(current.upload)),
                 None,
                 true,
             ),
             (
                 tile(1, 2),
+                if data.battery.is_some() {
+                    "\u{E83F}"
+                } else {
+                    "\u{E823}"
+                },
                 power_title,
                 power_value,
                 power_sub,
-                mint(),
                 data.battery.map(|battery| f32::from(battery.percent)),
                 false,
             ),
         ] {
-            p.summary(bounds, name, &value, &note, color, level, link);
+            p.summary(bounds, glyph, name, &value, &note, level, link);
         }
         p.card([20, 447, 540, 604], 25, card(), edge());
         p.text(
@@ -532,15 +548,16 @@ impl Monitor {
             ink(),
             DT_LEFT,
         );
-        p.legend("CPU", 330, 466, mint());
-        p.legend("GPU", 397, 466, sky());
+        p.legend("CPU", 330, 466, sky());
+        p.legend("GPU", 397, 466, mint());
         p.legend("RAM", 464, 466, amber());
         let bounds = [36, 491, 525, 587];
         p.grid(bounds);
         let history = self.system_history.borrow();
-        p.history(bounds, &history, mint(), |row| row.cpu, 100.0);
         p.history(bounds, &history, amber(), |row| row.ram, 100.0);
-        p.gpu_line(bounds, &self.gpu_history.borrow());
+        p.gpu_line(bounds, &self.gpu_history.borrow(), mint());
+        p.history(bounds, &history, sky(), |row| row.cpu, 100.0);
+        p.text("100%", [491, 492, 521, 505], 9, 500, muted(), DT_RIGHT);
     }
 
     fn cpu(&self, p: &Surface, data: &Reading, usage: ResourceUsage) {
@@ -559,13 +576,13 @@ impl Monitor {
             [404, 120, 522, 157],
             25,
             650,
-            mint(),
+            sky(),
             DT_RIGHT,
         );
         let bounds = [36, 168, 525, if data.cores.is_empty() { 246 } else { 211 }];
         p.grid(bounds);
         let history = self.system_history.borrow();
-        p.history(bounds, &history, mint(), |sample| sample.cpu, 100.0);
+        p.history(bounds, &history, sky(), |sample| sample.cpu, 100.0);
         if !data.cores.is_empty() {
             p.text(
                 "Logical processors",
@@ -578,14 +595,9 @@ impl Monitor {
             p.cores([177, 221, 525, 250], &data.cores);
         }
         p.card([20, 274, 540, 438], 25, card(), edge());
-        p.metric([36, 282, 180, 326], "User", &pct(data.cpu_user), sky());
-        p.metric(
-            [205, 282, 351, 326],
-            "System",
-            &pct(data.cpu_system),
-            amber(),
-        );
-        p.metric([374, 282, 521, 326], "Idle", &pct(data.cpu_idle), mint());
+        p.metric([36, 282, 180, 326], "User", &pct(data.cpu_user), ink());
+        p.metric([205, 282, 351, 326], "System", &pct(data.cpu_system), ink());
+        p.metric([374, 282, 521, 326], "Idle", &pct(data.cpu_idle), ink());
         p.line([36, 328], [525, 328], edge(), 1);
         p.metric(
             [36, 332, 220, 376],
@@ -652,7 +664,7 @@ impl Monitor {
         );
         let bounds = [36, 187, 525, 328];
         p.grid(bounds);
-        p.gpu_line(bounds, &self.gpu_history.borrow());
+        p.gpu_line(bounds, &self.gpu_history.borrow(), sky());
         p.card([20, 363, 540, 501], 25, card(), edge());
         p.text(
             "Video memory in use",
@@ -666,13 +678,13 @@ impl Monitor {
             [36, 420, 252, 484],
             "Dedicated",
             &data.gpu_dedicated.map_or_else(|| "—".into(), bytes),
-            sky(),
+            ink(),
         );
         p.metric(
             [290, 420, 521, 484],
             "Shared",
             &data.gpu_shared.map_or_else(|| "—".into(), bytes),
-            mint(),
+            ink(),
         );
     }
 
@@ -692,7 +704,7 @@ impl Monitor {
             [399, 120, 522, 161],
             26,
             650,
-            amber(),
+            sky(),
             DT_RIGHT,
         );
         let bounds = [36, 172, 525, 279];
@@ -700,7 +712,7 @@ impl Monitor {
         p.history(
             bounds,
             &self.system_history.borrow(),
-            amber(),
+            sky(),
             |sample| sample.ram,
             100.0,
         );
@@ -1011,7 +1023,7 @@ impl Surface {
             let old = SelectObject(self.dc, font.into());
             SetBkMode(self.dc, TRANSPARENT);
             SetTextColor(self.dc, color);
-            DrawTextW(
+            crate::theme::draw_text(
                 self.dc,
                 &mut units[..count],
                 &mut bounds,
@@ -1032,54 +1044,86 @@ impl Surface {
         self.text(label, [l, t, r, t + 19], 12, 500, muted(), DT_LEFT);
         self.text(value, [l, t + 18, r, b], 20, 650, color, DT_LEFT);
     }
+    fn icon(&self, glyph: &str, bounds: BoxRect, size: i32, color: COLORREF) {
+        let units = wide(glyph);
+        let mut rect = self.rect(bounds);
+        unsafe {
+            let font = CreateFontW(
+                -self.px(size),
+                0,
+                0,
+                0,
+                400,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS,
+                CLIP_DEFAULT_PRECIS,
+                ANTIALIASED_QUALITY,
+                0,
+                w!("Segoe Fluent Icons"),
+            );
+            let old = SelectObject(self.dc, font.into());
+            SetBkMode(self.dc, TRANSPARENT);
+            SetTextColor(self.dc, color);
+            theme::draw_text(
+                self.dc,
+                &mut units[..units.len() - 1].to_vec(),
+                &mut rect,
+                DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+            );
+            SelectObject(self.dc, old);
+            let _ = DeleteObject(font.into());
+        }
+    }
     #[allow(clippy::too_many_arguments)]
     fn summary(
         &self,
         [l, t, r, b]: BoxRect,
+        glyph: &str,
         label: &str,
         value: &str,
         note: &str,
-        color: COLORREF,
         level: Option<f32>,
         link: bool,
     ) {
         self.card([l, t, r, b], 25, card(), edge());
+        let chip = [l + 12, t + 9, l + 36, t + 33];
+        let accent = Palette::current().selected;
+        self.card(chip, 16, accent, accent);
+        self.icon(glyph, chip, 13, rgb(255, 255, 255));
         self.text(
             label,
-            [l + 14, t + 5, r - 32, t + 29],
+            [l + 44, t + 9, r - 32, t + 33],
             13,
             600,
-            muted(),
+            ink(),
             DT_LEFT,
         );
         if link {
-            self.text(
-                "›",
-                [r - 30, t + 5, r - 12, t + 29],
-                18,
-                500,
-                color,
-                DT_RIGHT,
-            );
+            self.icon("\u{E76C}", [r - 30, t + 9, r - 10, t + 33], 11, muted());
         }
         self.text(
             value,
-            [l + 14, t + 26, r - 14, t + 60],
-            25,
+            [l + 13, t + 35, r - 14, t + 66],
+            24,
             650,
-            color,
+            ink(),
             DT_LEFT,
         );
         self.text(
             note,
-            [l + 14, t + 58, r - 14, t + 77],
+            [l + 14, t + 66, r - 14, t + 84],
             11,
             400,
             muted(),
             DT_LEFT,
         );
-        if level.is_some() {
-            self.bar([l + 14, b - 12, r - 14, b - 7], level, color);
+        if let Some(value) = level {
+            // Colour only says something when the figure runs high.
+            let color = if value >= 85.0 { amber() } else { sky() };
+            self.bar([l + 14, b - 11, r - 14, b - 7], level, color);
         }
     }
     fn legend(&self, label: &str, x: i32, y: i32, color: COLORREF) {
@@ -1119,8 +1163,8 @@ impl Surface {
             max,
         );
     }
-    fn gpu_line(&self, bounds: BoxRect, samples: &VecDeque<Option<f32>>) {
-        self.series(bounds, samples.len(), samples.iter().copied(), sky(), 100.0);
+    fn gpu_line(&self, bounds: BoxRect, samples: &VecDeque<Option<f32>>, color: COLORREF) {
+        self.series(bounds, samples.len(), samples.iter().copied(), color, 100.0);
     }
     fn series(
         &self,
@@ -1130,22 +1174,91 @@ impl Surface {
         color: COLORREF,
         max: f32,
     ) {
-        let mut path = Vec::new();
+        let area = self.rect([l, t, r, b]);
+        let [width, height] = [area.right - area.left, area.bottom - area.top];
+        let inset = 5.0 * self.scale;
+        // Runs of readings, in the chart's own pixels; a gap starts a new run.
+        let mut runs: Vec<Vec<[f32; 2]>> = vec![Vec::new()];
         for (index, value) in values.enumerate() {
-            if let Some(value) = value {
-                let x = r - 5 - (r - l - 10) * (len.saturating_sub(1 + index) as i32) / 53;
-                let y =
-                    b - 5 - ((b - t - 10) as f32 * (value / max).clamp(0.0, 1.0)).round() as i32;
-                path.push([x, y]);
-            } else {
-                self.path(&path, color, 2);
-                path.clear();
+            let Some(value) = value else {
+                runs.push(Vec::new());
+                continue;
+            };
+            let back = len.saturating_sub(1 + index) as f32 / 53.0;
+            let x = width as f32 - inset - (width as f32 - 2.0 * inset) * back;
+            let y = height as f32
+                - inset
+                - (height as f32 - 2.0 * inset) * (value / max).clamp(0.0, 1.0);
+            if let Some(run) = runs.last_mut() {
+                run.push([x, y]);
             }
         }
-        if let [[x, y]] = path.as_slice() {
-            self.card([x - 2, y - 2, x + 3, y + 3], 5, color, color);
-        } else {
-            self.path(&path, color, 2);
+        let Ok(mut image) = Dib::new(width.max(1), height.max(1)) else {
+            return;
+        };
+        let mut cover = vec![0.0f32; (width.max(1) * height.max(1)) as usize];
+        let half = 0.9 * self.scale;
+        let floor = height as f32 - inset;
+        for run in &runs {
+            let single = [run.first(), run.first()];
+            let pairs = run.windows(2).map(|w| [w.first(), w.get(1)]);
+            for [a, b] in pairs.chain((run.len() == 1).then_some(single)) {
+                let (Some(&[ax, ay]), Some(&[bx, by])) = (a, b) else {
+                    continue;
+                };
+                let left = (ax.min(bx) - half - 1.0).max(0.0) as i32;
+                let right = (ax.max(bx) + half + 2.0).min(width as f32) as i32;
+                let [dx, dy] = [bx - ax, by - ay];
+                let length = (dx * dx + dy * dy).max(1e-6);
+                for x in left..right {
+                    let px = x as f32 + 0.5;
+                    let under = if px >= ax && px < bx {
+                        Some(ay + dy * (px - ax) / dx)
+                    } else {
+                        None
+                    };
+                    for y in 0..height {
+                        let py = y as f32 + 0.5;
+                        let along = (((px - ax) * dx + (py - ay) * dy) / length).clamp(0.0, 1.0);
+                        let off = (px - ax - dx * along).hypot(py - ay - dy * along);
+                        let mut alpha = (half + 0.5 - off).clamp(0.0, 1.0);
+                        if let Some(top) = under
+                            && py > top
+                            && py < floor
+                        {
+                            alpha = alpha.max(0.16 * (floor - py) / (floor - top).max(1.0));
+                        }
+                        let slot = &mut cover[(y * width + x) as usize];
+                        *slot = slot.max(alpha);
+                    }
+                }
+            }
+        }
+        let [red, green, blue] = theme::channels(color);
+        for (pixel, alpha) in image.pixels().iter_mut().zip(cover) {
+            let [r, g, b] = [red, green, blue].map(|c| (f32::from(c) * alpha).round() as u32);
+            *pixel = (((alpha * 255.0).round() as u32) << 24) | (r << 16) | (g << 8) | b;
+        }
+        unsafe {
+            let _ = GdiFlush();
+            let _ = AlphaBlend(
+                self.dc,
+                area.left,
+                area.top,
+                width,
+                height,
+                image.dc,
+                0,
+                0,
+                width,
+                height,
+                BLENDFUNCTION {
+                    BlendOp: AC_SRC_OVER as u8,
+                    SourceConstantAlpha: 255,
+                    AlphaFormat: AC_SRC_ALPHA as u8,
+                    ..Default::default()
+                },
+            );
         }
     }
     fn cores(&self, [l, t, r, b]: BoxRect, cores: &[f32]) {
@@ -1158,7 +1271,7 @@ impl Surface {
             self.card([x, t, x + step - 2, b], 5, inset(), edge());
             let height = ((b - t) as f32 * value / 100.0).round() as i32;
             if height > 0 {
-                self.card([x, b - height, x + step - 2, b], 5, mint(), mint());
+                self.card([x, b - height, x + step - 2, b], 5, sky(), sky());
             }
         }
     }
@@ -1321,3 +1434,138 @@ fn max_rates(history: &VecDeque<Sample>, first: SeriesSelector, second: SeriesSe
         .fold(1.0, f32::max)
 }
 type SeriesSelector = fn(&Sample) -> Option<f32>;
+
+#[cfg(test)]
+mod pictures {
+    use super::*;
+    use crate::resource_data::{Adapter, Drive, Process};
+
+    unsafe extern "system" fn inert(
+        hwnd: HWND,
+        message: u32,
+        wp: windows::Win32::Foundation::WPARAM,
+        lp: windows::Win32::Foundation::LPARAM,
+    ) -> windows::Win32::Foundation::LRESULT {
+        unsafe { DefWindowProcW(hwnd, message, wp, lp) }
+    }
+
+    #[test]
+    #[ignore = "pictures the resource monitor with made-up readings; run with --test-threads=1"]
+    fn render_readme_monitor() {
+        use crate::settings::{Appearance, GlassFinish};
+        theme::register_fonts();
+        theme::set_accent("#a78bfa");
+        let folder = std::path::PathBuf::from(std::env::var_os("GLASSDRIFT_PREVIEWS").unwrap());
+        let instance = unsafe { windows::Win32::System::LibraryLoader::GetModuleHandleW(None) };
+        let monitor = Monitor::new(instance.unwrap().into(), Some(inert)).unwrap();
+        // A longer run than the chart holds, so each picture can move it along.
+        let all: Vec<Sample> = (0..80)
+            .map(|i| {
+                let wave = (i as f32 * 0.45).sin();
+                Sample {
+                    cpu: Some(26.0 + 14.0 * wave.max(-0.4) + if i % 11 == 0 { 18.0 } else { 0.0 }),
+                    ram: Some(42.0 + i as f32 * 0.1),
+                    disk_read: Some(2.4e6 * (1.1 + (i as f32 * 0.31).sin())),
+                    disk_write: Some(1.1e6 * (1.1 + (i as f32 * 0.57).cos())),
+                    download: Some(68_000.0 + 40_000.0 * wave),
+                    upload: Some(21_000.0 - 9000.0 * (i as f32 * 0.3).cos()),
+                }
+            })
+            .collect();
+        let process = |name: &str, cpu: f32, ram: u64| Process {
+            name: name.into(),
+            cpu: Some(cpu),
+            ram: Some(ram),
+        };
+        let processes = vec![
+            process("browser.exe", 11.0, 2_400_000_000),
+            process("editor.exe", 7.0, 1_300_000_000),
+            process("glassdrift.exe", 1.0, 86_000_000),
+            process("player.exe", 1.0, 64_000_000),
+        ];
+        let mut data = Reading {
+            cpu_user: Some(19.0),
+            cpu_system: Some(8.0),
+            cpu_idle: Some(73.0),
+            cores: (0..24).map(|i| ((i * 37 + 11) % 71) as f32 + 6.0).collect(),
+            frequency_mhz: Some(3700),
+            logical_processors: 24,
+            memory: Some((68_600_000_000, 38_300_000_000)),
+            memory_commit: Some((73_000_000_000, 36_000_000_000)),
+            gpu_dedicated: Some(3_200_000_000),
+            gpu_shared: Some(640_000_000),
+            uptime_seconds: 597_600,
+            cpu_processes: processes.clone(),
+            ram_processes: processes,
+            drives: vec![
+                Drive {
+                    name: "C:".into(),
+                    total: 1_000_000_000_000,
+                    free: 420_000_000_000,
+                },
+                Drive {
+                    name: "D:".into(),
+                    total: 2_000_000_000_000,
+                    free: 1_300_000_000_000,
+                },
+            ],
+            adapters: vec![Adapter {
+                name: "Wi-Fi".into(),
+                ips: vec![std::net::Ipv4Addr::new(192, 168, 1, 24)],
+                link: 866_000_000,
+                received: 4_800_000_000,
+                sent: 620_000_000,
+            }],
+            ..Default::default()
+        };
+        theme::configure(Appearance::Dark, GlassFinish::Liquid);
+        let size = [WIDTH, HEIGHT];
+        let canvas = [WIDTH + 80, HEIGHT + 60];
+        let mut behind = Dib::new(WIDTH, HEIGHT).unwrap();
+        crate::glass::stage::glass(&mut behind, [40, 30], canvas, 19.0);
+        monitor.glass.borrow_mut().show_image(behind);
+        let mut page = Dib::new(WIDTH, HEIGHT).unwrap();
+        let surface = Surface {
+            dc: page.dc,
+            scale: 1.0,
+        };
+        let views = [
+            Page::Overview,
+            Page::Overview,
+            Page::Overview,
+            Page::Cpu,
+            Page::Gpu,
+            Page::Memory,
+            Page::Storage,
+            Page::Network,
+        ];
+        for (i, view) in views.into_iter().enumerate() {
+            data.history = all.iter().skip(i * 3).take(54).copied().collect();
+            monitor.system_history.replace(data.history.clone());
+            monitor.gpu_history.replace(
+                (0..54)
+                    .map(|n| Some(18.0 + ((n + i * 3) / 9 % 4) as f32 * 3.0))
+                    .collect(),
+            );
+            let now = data.history.back().copied().unwrap_or_default();
+            monitor.resources.set(ResourceUsage {
+                cpu: now.cpu.map(|v| v as u8),
+                gpu: Some(24),
+                memory: now.ram.map(|v| v as u8),
+            });
+            monitor.page.set(view);
+            monitor.draw(&surface, &data);
+            unsafe {
+                let _ = GdiFlush();
+            }
+            crate::glass::stage::save(
+                &folder.join(format!("readme-monitor-{i}.png")),
+                page.pixels(),
+                size,
+                [40, 30],
+                canvas,
+                19.0,
+            );
+        }
+    }
+}

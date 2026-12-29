@@ -17,17 +17,37 @@ GlassDrift is one native program written in Rust. No browser engine, no account,
 ### The dock
 
 - **Apps and widgets** side by side. Drag to reorder, right-click for options, middle-click for a new window.
-- **Running apps** are marked, and pointing at one shows live previews of its windows.
+- **Magnification:** icons grow smoothly as the pointer passes, and their neighbours make room.
+- **Running apps** are marked, and pointing at one shows live previews of its windows. Right-click one and choose **Close app** to close it; it can still ask you to save.
 - **Displays:** follow one you choose or appear on all of them.
 - **Out of the way:** it can hide in full-screen apps or when a window covers it.
-- **Left end:** the GlassDrift button opens Windows Start; right-click it for the Windows quick menu.
+- **Over windows:** the glass turns solid when a window slides under the dock, and flows back slowly when it leaves.
+- **Left end:** the GlassDrift button opens the [launcher](#launcher); right-click it for the Windows quick menu.
 - **Right end:** search, battery, tray icons, clock, date and weather. Clicking the date opens the calendar, the weather opens its city setting and the battery opens Windows power settings.
+
+<p align="center"><img src="docs/previews/dock-magnify.gif" width="720" alt="The pointer passing along the dock while the icons under it grow"></p>
+
+<p align="center"><img src="docs/previews/close-app.gif" width="720" alt="Right-clicking a running app on the dock and choosing Close app"></p>
+
+<p align="center"><img src="docs/previews/liquid-flow.gif" width="720" alt="A window sliding behind the dock turns it solid; when the window leaves, clear glass flows back"></p>
+
+### Launcher
+
+<p align="center"><img src="docs/previews/launcher.gif" width="520" alt="The GlassDrift launcher as an A to Z list, searching by typing, as a grid, as folders and with its power options"></p>
+
+The GlassDrift button opens the dock's own launcher. It starts on an A to Z list each time; **Grid** and **Folders** are beside it, and folders group apps by their names.
+
+- **Type** to search, move with the arrow keys and press <kbd>Enter</kbd>. <kbd>Tab</kbd> changes the view and <kbd>Esc</kbd> closes it.
+- **Right-click** an app to pin it to the dock.
+- **Bottom row:** Files, Downloads, Windows Settings, dock settings and power. Sign out, Restart and Shut down ask for a second click.
+
+The <kbd>Win</kbd> key still opens Windows Start.
 
 ### Quick settings
 
 <p align="center"><img src="docs/previews/quick-settings.gif" width="380" alt="GlassDrift quick settings cycling through the main page, Wi-Fi, Bluetooth, sound and power"></p>
 
-Click the **Quick Toggles** widget to open GlassDrift's own panel above the dock. On the wider tile, the Wi-Fi and Bluetooth icons switch the radio and their arrows open the matching page.
+Click the **Quick Toggles** widget to open GlassDrift's own panel above the dock. On the wider tile, the Wi-Fi and Bluetooth icons switch the radio, their arrows open the matching page and the last button changes between dark and light. With the Liquid finish, what is switched on shows as a bead of glass.
 
 - **Wi-Fi:** switch it, see networks, join one with a password, disconnect.
 - **Bluetooth:** switch it, see paired devices and their battery.
@@ -109,6 +129,12 @@ Today's prices and line come from Yahoo Finance's public chart data, refreshed w
 | Show Desktop, Keyboard, Tray | show the desktop, the on-screen keyboard, tray icons |
 
 Many PCs do not report a CPU temperature to apps, and desktops have no battery. Those widgets keep their sample reading there.
+
+#### Resource monitor
+
+<p align="center"><img src="docs/previews/resource-monitor.gif" width="520" alt="The resource monitor moving through its overview, CPU, GPU, memory, storage and network tabs, with sample readings"></p>
+
+Click System Monitor, CPU, RAM or Temperature for live charts, per-core load, the busiest processes, drives and network adapters.
 
 ### Media and audio
 
@@ -240,7 +266,7 @@ $env:GLASSDRIFT_PREVIEWS = "$PWD\target\previews"; New-Item -ItemType Directory 
 
 - Windows shows the Wi-Fi network list to desktop apps only with location access allowed.
 - Networks that need a company sign-in (802.1X) are joined through Windows settings.
-- GlassDrift does not replace the Start menu, Alt+Tab or notifications.
+- GlassDrift's launcher does not take over the <kbd>Win</kbd> key, and GlassDrift does not replace Alt+Tab or notifications.
 - GlassDrift hides the Windows taskbar by default, so only the dock appears at the bottom of the screen. To get the taskbar back, right-click the dock and choose **Show Windows taskbar**; choose **Hide Windows taskbar** to turn hiding on again (also in Settings). The taskbar also returns when you quit or hide the dock.
 - The Start menu always opens above the dock; Windows does not let other apps draw over it.
 

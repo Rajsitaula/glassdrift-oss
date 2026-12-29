@@ -15,6 +15,7 @@ mod dock;
 mod file_search;
 mod glass;
 mod icons;
+mod launcher;
 mod local_metrics;
 mod media;
 mod media_panel;

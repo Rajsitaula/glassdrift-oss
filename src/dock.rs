@@ -18,6 +18,16 @@ const BRAND_RESERVE: f32 = BRAND_WIDTH + BRAND_GAP;
 const HEIGHT: f32 = 72.0;
 const BOTTOM_MARGIN: f32 = 15.0;
 const WIDGET_CARD_HEIGHT: f32 = 54.0;
+/// How much an icon grows right under the pointer, and how far that reaches
+/// in app slots to either side.
+const MAGNIFY: f32 = 12.0;
+const REACH: f32 = 2.3 * APP_SLOT_WIDTH;
+/// How far the neighbours of a grown icon move out of its way.
+const SWAY: f32 = 5.0;
+/// Seconds for solid to pour in when a window slides under the dock, and for
+/// clear glass to flow back over it once the window has gone.
+const FILL_SECONDS: f32 = 1.2;
+const CLEAR_SECONDS: f32 = 2.4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Item {
@@ -246,11 +256,16 @@ impl Layout {
     pub fn hit(self, point: POINT, visual: &Visual) -> Option<Item> {
         let x = point.x as f32 / self.scale;
         let y = point.y as f32 / self.scale;
+        // Against where items rest, never where the animation has them: an icon
+        // that moved away from the pointer would drop its own hover and flicker.
         self.items().find(|item| {
-            let lift = visual.lift(*item);
             let center = self.center(*item) + visual.offset(*item);
-            let cy = 32.0 - 4.0 * lift;
-            (x - center).abs() <= self.item_half_width(*item) && (y - cy).abs() <= 25.0
+            let half = match *item {
+                Item::Pin(index) => self.slot_widths[index] * 0.5,
+                Item::Search => self.slot_widths[self.count] * 0.5,
+                _ => self.item_half_width(*item),
+            };
+            (x - center).abs() <= half && (4.0..=68.0).contains(&y)
         })
     }
 
@@ -295,6 +310,15 @@ pub struct Visual {
     pub pressed: Option<Item>,
     pub focus: Option<Item>,
     pub insertion: Option<usize>,
+    /// Where the pointer is along the dock, in dock units.
+    pub pointer: Option<f32>,
+    /// A window is behind the dock, so nothing may show through it.
+    covered: bool,
+    /// How much of the dock has turned solid for that, from 0 to 1.
+    flood: f32,
+    /// Where the magnification is centred, and how far it has grown in.
+    lens_x: f32,
+    strength: f32,
     current: [f32; MAX_APPS + 6],
     offset: [f32; MAX_APPS],
     previous: Option<Instant>,
@@ -307,6 +331,11 @@ impl Default for Visual {
             pressed: None,
             focus: None,
             insertion: None,
+            pointer: None,
+            covered: false,
+            flood: 0.0,
+            lens_x: 0.0,
+            strength: 0.0,
             current: [0.0; MAX_APPS + 6],
             offset: [0.0; MAX_APPS],
             previous: None,
@@ -331,6 +360,34 @@ impl Visual {
         self.current[Self::slot(item)]
     }
 
+    /// Says whether a window is behind the dock, and whether it changed. The
+    /// glass then flows towards solid or back, unless `at_once`.
+    pub fn set_covered(&mut self, covered: bool, at_once: bool) -> bool {
+        if at_once {
+            self.flood = f32::from(covered);
+        }
+        std::mem::replace(&mut self.covered, covered) != covered
+    }
+
+    /// From 0 to 1 by how near an item rests to the pointer. It depends only
+    /// on the pointer, so it flows from icon to icon with no steps.
+    fn magnify(&self, layout: Layout, item: Item) -> f32 {
+        let away = (layout.center(item) - self.lens_x) / REACH;
+        if away.abs() >= 1.0 {
+            return 0.0;
+        }
+        self.strength * 0.5 * (1.0 + (std::f32::consts::PI * away).cos())
+    }
+
+    /// The sideways step that opens room around the magnified icon.
+    fn sway(&self, layout: Layout, item: Item) -> f32 {
+        let away = (layout.center(item) - self.lens_x) / REACH;
+        if away.abs() >= 1.0 || !matches!(item, Item::Pin(_) | Item::Search) {
+            return 0.0;
+        }
+        self.strength * SWAY * (std::f32::consts::PI * away).sin()
+    }
+
     fn offset(&self, item: Item) -> f32 {
         match item {
             Item::Pin(index) => self.offset[index],
@@ -352,7 +409,7 @@ impl Visual {
         }
     }
 
-    pub fn tick(&mut self, now: Instant, reduced: bool) -> bool {
+    pub fn tick(&mut self, now: Instant, reduced: bool, layout: Layout) -> bool {
         let elapsed = self
             .previous
             .replace(now)
@@ -363,6 +420,39 @@ impl Visual {
             1.0 - (-elapsed * 23.0).exp()
         };
         let mut moving = false;
+        let wanted = f32::from(self.covered);
+        if reduced {
+            self.flood = wanted;
+        } else if self.flood != wanted {
+            // A stalled frame must not swallow the whole flow.
+            let elapsed = elapsed.min(0.05);
+            self.flood = if self.covered {
+                (self.flood + elapsed / FILL_SECONDS).min(1.0)
+            } else {
+                (self.flood - elapsed / CLEAR_SECONDS).max(0.0)
+            };
+            moving = true;
+        }
+        let aim = self
+            .pointer
+            .or_else(|| self.focus.map(|item| layout.center(item)));
+        if let Some(x) = aim {
+            // Arriving from outside grows in place; after that the lens trails
+            // the pointer by a hair, which hides the steps between its reports.
+            if self.strength < 0.02 || reduced || (x - self.lens_x).abs() < 0.3 {
+                self.lens_x = x;
+            } else {
+                self.lens_x += (x - self.lens_x) * (1.0 - (-elapsed * 40.0).exp());
+                moving = true;
+            }
+        }
+        let grown = f32::from(aim.is_some());
+        if (self.strength - grown).abs() < 0.004 || reduced {
+            self.strength = grown;
+        } else {
+            self.strength += (grown - self.strength) * (1.0 - (-elapsed * 15.0).exp());
+            moving = true;
+        }
         for (index, value) in self.current.iter_mut().enumerate() {
             let target = f32::from(
                 self.hover
@@ -396,6 +486,9 @@ impl Visual {
         self.pressed.hash(hasher);
         self.focus.hash(hasher);
         self.insertion.hash(hasher);
+        self.flood.to_bits().hash(hasher);
+        self.lens_x.to_bits().hash(hasher);
+        self.strength.to_bits().hash(hasher);
         for value in self.current {
             value.to_bits().hash(hasher);
         }
@@ -403,6 +496,12 @@ impl Visual {
             value.to_bits().hash(hasher);
         }
     }
+}
+
+/// Top and bottom of the cards on the dock, as tall as its widgets.
+fn card_span(icon_size: u8) -> [f32; 2] {
+    let height = (f32::from(icon_size) + 20.0).clamp(43.0, WIDGET_CARD_HEIGHT);
+    [32.0 - height * 0.5, 32.0 + height * 0.5]
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -416,14 +515,33 @@ pub enum Indicator {
 pub struct Renderer {
     dib: Option<Dib>,
     text: Option<Dib>,
+    glass: Option<GlassLayers>,
+}
+
+/// The dock's glass, shaded once and copied into every frame until something it
+/// is made from changes: shading it afresh is most of the cost of a redraw.
+struct GlassLayers {
+    key: GlassKey,
+    clear: Vec<u32>,
+    /// As it is with a window behind it. Held only while that shows.
+    solid: Option<Vec<u32>>,
+}
+
+#[derive(PartialEq)]
+struct GlassKey {
+    size: [i32; 2],
+    scale: u32,
+    material: Material,
+    theme: u64,
+    backdrop: Option<u64>,
 }
 
 pub struct Frame<'a> {
     pub layout: Layout,
     pub material: Material,
     pub backdrop: Option<&'a Snapshot>,
-    /// A window is behind the dock, so nothing may show through it.
-    pub covered: bool,
+    /// Changes when the pixels of `backdrop` do.
+    pub backdrop_revision: u64,
     pub visual: &'a Visual,
     pub items: &'a [EntryFrame<'a>],
     pub icon_size: u8,
@@ -438,18 +556,123 @@ pub struct EntryFrame<'a> {
     pub widget: Option<WidgetView>,
 }
 
-impl Frame<'_> {
-    /// The dock's glass at a point. There is no blurred picture of a window
-    /// behind it, so there the glass closes up.
-    fn shade(&self, point: [f32; 2], bounds: [f32; 4], radius: f32) -> ([u8; 3], u8, f32) {
-        let (color, alpha, d) = self.material.shade(self.backdrop, point, bounds, radius);
-        let alpha = if self.covered && alpha > 0 {
-            255
-        } else {
-            alpha
-        };
-        (color, alpha, d)
+impl GlassLayers {
+    fn shaded(
+        layout: Layout,
+        text: &mut Option<Dib>,
+        bounds: [f32; 4],
+        paint: impl Fn([f32; 2]) -> (Rgb, u8, f32),
+    ) -> Vec<u32> {
+        let mut pixels = vec![0; (layout.width * layout.height) as usize];
+        Canvas {
+            pixels: &mut pixels,
+            layout,
+            text,
+            weight: 600,
+        }
+        .shape(bounds, paint);
+        pixels
     }
+}
+
+/// Lays the dock's glass on an empty canvas. Where a window is behind the dock
+/// there is no blurred picture of it, so the glass closes up: solid pours across
+/// like water, and clear glass flows back the same way.
+fn lay_glass(
+    cache: &mut Option<GlassLayers>,
+    canvas: &mut Canvas<'_>,
+    frame: &Frame<'_>,
+    bounds: [f32; 4],
+) {
+    const RADIUS: f32 = 15.0;
+    let layout = canvas.layout;
+    let material = frame.material;
+    let key = GlassKey {
+        size: [layout.width, layout.height],
+        scale: layout.scale.to_bits(),
+        material,
+        theme: crate::theme::revision(),
+        backdrop: frame.backdrop.map(|_| frame.backdrop_revision),
+    };
+    if cache.as_ref().is_none_or(|layers| layers.key != key) {
+        let clear = GlassLayers::shaded(layout, canvas.text, bounds, |p| {
+            material.shade(frame.backdrop, p, bounds, RADIUS)
+        });
+        // Solid takes no colour from the backdrop, so it outlives a change of it.
+        let solid = cache.take().and_then(|old| {
+            let same = old.key.size == key.size
+                && old.key.scale == key.scale
+                && old.key.material == key.material
+                && old.key.theme == key.theme;
+            old.solid.filter(|_| same)
+        });
+        *cache = Some(GlassLayers { key, clear, solid });
+    }
+    let Some(layers) = cache.as_mut() else {
+        return;
+    };
+    let flood = frame.visual.flood;
+    if flood <= 0.0 {
+        layers.solid = None;
+        canvas.pixels.copy_from_slice(&layers.clear);
+        return;
+    }
+    let solid = layers.solid.get_or_insert_with(|| {
+        GlassLayers::shaded(layout, canvas.text, bounds, |p| {
+            let (color, alpha, d) = material.shade(None, p, bounds, RADIUS);
+            (color, if alpha > 0 { 255 } else { 0 }, d)
+        })
+    });
+    if flood >= 1.0 {
+        canvas.pixels.copy_from_slice(solid);
+        return;
+    }
+    let glint = glass::liquid() && !material.contrast;
+    let width = layout.width as usize;
+    for (at, pixel) in canvas.pixels.iter_mut().enumerate() {
+        let (clear, solid) = (layers.clear[at], solid[at]);
+        if solid == 0 {
+            continue;
+        }
+        let point = [
+            ((at % width) as f32 + 0.5) / layout.scale,
+            ((at / width) as f32 + 0.5) / layout.scale,
+        ];
+        let (amount, crest) = wave_front(flood, point, bounds);
+        *pixel = between(clear, solid, amount);
+        if glint && crest > 0.0 {
+            *pixel = over(*pixel, [255; 3], (110.0 * crest) as u32);
+        }
+    }
+}
+
+/// Part way from one premultiplied pixel to another.
+fn between(from: u32, to: u32, amount: f32) -> u32 {
+    let amount = (amount * 256.0) as u32;
+    let mut value = 0;
+    for shift in [0, 8, 16, 24] {
+        let [a, b] = [from, to].map(|pixel| pixel >> shift & 255);
+        value |= (a * (256 - amount) + b * amount) >> 8 << shift;
+    }
+    value
+}
+
+/// Where the flow has reached at a point: how solid it is there, and how much
+/// light the crest of the wave throws on it.
+fn wave_front(flood: f32, [x, y]: [f32; 2], bounds: [f32; 4]) -> (f32, f32) {
+    const SOFT: f32 = 70.0;
+    const MARGIN: f32 = SOFT + 30.0;
+    // Gathers speed and settles, as a pour does.
+    let eased = flood * flood * (3.0 - 2.0 * flood);
+    let width = bounds[2] - bounds[0];
+    let ripple = 16.0 * (y * 0.085 + flood * 11.0).sin() + 7.0 * (y * 0.19 - flood * 19.0).sin();
+    let front = bounds[0] - MARGIN + (width + MARGIN * 2.0) * (1.0 - eased) + ripple;
+    let past = x - front;
+    let t = (past / SOFT + 0.5).clamp(0.0, 1.0);
+    let crest = (1.0 - past.abs() / 30.0).max(0.0).powi(2);
+    // No light left standing when the flow is at either end.
+    let strength = (eased.min(1.0 - eased) * 8.0).min(1.0);
+    (t * t * (3.0 - 2.0 * t), crest * strength)
 }
 
 impl Renderer {
@@ -457,6 +680,7 @@ impl Renderer {
         Self {
             dib: None,
             text: None,
+            glass: None,
         }
     }
 
@@ -465,6 +689,7 @@ impl Renderer {
         let had = self.dib.is_some() || self.text.is_some();
         self.dib = None;
         self.text = None;
+        self.glass = None;
         had
     }
 
@@ -487,17 +712,15 @@ impl Renderer {
         canvas.pixels.fill(0);
         let width = layout.width as f32 / layout.scale;
         let bounds = [1.0, 1.0, width - 1.0, 69.0];
-        canvas.shape(bounds, |p| frame.shade(p, bounds, 15.0));
+        lay_glass(&mut self.glass, &mut canvas, &frame, bounds);
         let date = layout.center(Item::Date);
         let weather = layout.center(Item::Weather);
-        let clock_face = [date - 35.0, 13.0, weather + 27.0, 55.0];
-        let skin = crate::theme::skin();
-        canvas.round(
-            clock_face,
-            9.0,
-            skin.card,
-            if frame.material.contrast { 255 } else { 94 },
+        let [top, bottom] = card_span(frame.icon_size);
+        canvas.card(
+            [date - 35.0, top, weather + 27.0, bottom],
+            frame.material.contrast,
         );
+        let skin = crate::theme::skin();
         let seam = date + 36.5;
         canvas.round([seam, 21.0, seam + 0.6, 47.0], 0.3, skin.line, 68);
         let brand_divider = LEFT + BRAND_WIDTH + 3.5;
@@ -694,17 +917,22 @@ struct Canvas<'a> {
 impl Canvas<'_> {
     fn item(&mut self, item: Item, frame: &Frame<'_>) {
         let lift = frame.visual.lift(item);
-        let center_x = self.layout.center(item) + frame.visual.offset(item);
-        let center_y = 32.0 - 4.0 * lift
-            + if frame.visual.pressed == Some(item) {
-                2.5
-            } else {
-                0.0
-            };
+        let near = frame.visual.magnify(self.layout, item);
+        let center_x = self.layout.center(item)
+            + frame.visual.offset(item)
+            + frame.visual.sway(self.layout, item);
+        let sink = if frame.visual.pressed == Some(item) {
+            2.5
+        } else {
+            0.0
+        };
+        let center_y = 32.0 + sink;
         match item {
             Item::Brand => {
-                let diameter =
-                    (f32::from(frame.icon_size) + 6.0 + lift * 5.0).clamp(20.0, BRAND_WIDTH - 4.0);
+                let resting = (f32::from(frame.icon_size) + 6.0).clamp(20.0, BRAND_WIDTH - 4.0);
+                let diameter = resting + near * MAGNIFY * 0.7;
+                // Magnified icons stand on the line they rest on and grow upwards.
+                let center_y = center_y + (resting - diameter) * 0.5;
                 // Rasterize once at a fixed crisp cache size per scale so hover animations
                 // scale smoothly via bilinear sampling without churning the SVG raster cache.
                 let base_px = ((BRAND_WIDTH - 2.0) * self.layout.scale).round().max(32.0) as i32;
@@ -722,7 +950,7 @@ impl Canvas<'_> {
                             diameter,
                         );
                     }
-                    self.blit_pixels(&pixels, side, side, center_x, center_y, diameter);
+                    self.smooth(&pixels, side, side, center_x, center_y, diameter);
                 }
             }
             Item::Battery | Item::Hidden | Item::Date | Item::Weather => {
@@ -733,11 +961,13 @@ impl Canvas<'_> {
                     return;
                 };
                 if let Some(widget) = &entry.widget {
-                    self.widget(index, center_x, center_y, widget, frame);
+                    self.widget(index, center_x, center_y - 1.5 * lift, widget, frame);
                 } else if let Some(icon) = entry.icon {
-                    let diameter = (f32::from(frame.icon_size) + 10.0 + lift * 6.0)
+                    let resting = (f32::from(frame.icon_size) + 10.0)
                         .min(self.layout.slot_widths[index] - 5.0)
                         .max(1.0);
+                    let diameter = resting * (1.0 + near * MAGNIFY / 39.0);
+                    let center_y = center_y + (resting - diameter) * 0.5;
                     let light_tile = needs_light_icon_backing(icon);
                     if !frame.material.contrast && !light_tile {
                         self.reflection(icon, center_x, center_y + diameter * 0.43, diameter);
@@ -805,10 +1035,16 @@ impl Canvas<'_> {
                 }
             }
             Item::Search => {
-                self.mark([center_x - 2.0, center_y - 2.0], 6.6, true);
+                let grow = 1.0 + 0.28 * near;
+                let center_y = center_y - 3.0 * near;
+                self.mark(
+                    [center_x - 2.0 * grow, center_y - 2.0 * grow],
+                    6.6 * grow,
+                    true,
+                );
                 self.line(
-                    [center_x + 3.2, center_y + 3.2],
-                    [center_x + 8.5, center_y + 8.5],
+                    [center_x + 3.2 * grow, center_y + 3.2 * grow],
+                    [center_x + 8.5 * grow, center_y + 8.5 * grow],
                 );
                 if frame.panel_open {
                     self.round(
@@ -867,19 +1103,21 @@ impl Canvas<'_> {
     fn status_item(&mut self, item: Item, x: f32, frame: &Frame<'_>) {
         let reading = &frame.status;
         let half = self.layout.item_half_width(item) - 1.0;
-        let bounds = [x - half, 13.0, x + half, 55.0];
+        let [top, bottom] = card_span(frame.icon_size);
+        let bounds = [x - half, top, x + half, bottom];
         let hover = frame.visual.hover == Some(item) || frame.visual.focus == Some(item);
         let skin = crate::theme::skin();
         if matches!(item, Item::Battery | Item::Hidden) {
+            self.card(bounds, frame.material.contrast);
+        }
+        if hover {
             self.round(
-                bounds,
-                10.0,
-                if hover { skin.hover } else { skin.card },
-                if frame.material.contrast { 255 } else { 190 },
-            );
-        } else if hover {
-            self.round(
-                [bounds[0] + 2.0, 15.0, bounds[2] - 2.0, 53.0],
+                [
+                    bounds[0] + 2.0,
+                    bounds[1] + 2.0,
+                    bounds[2] - 2.0,
+                    bounds[3] - 2.0,
+                ],
                 9.0,
                 skin.hover,
                 150,
@@ -985,52 +1223,28 @@ impl Canvas<'_> {
         let scale = self.layout.scale;
         let width = (width_dip * scale).ceil() as i32;
         let height = (height_dip * scale).ceil() as i32;
-        if self
-            .text
-            .as_ref()
-            .is_none_or(|old| old.width != width * 2 || old.height != height * 2)
-        {
-            *self.text = Dib::new(width * 2, height * 2).ok();
-        }
-        let Some(mask) = self.text.as_mut() else {
-            return;
-        };
-        mask.pixels().fill(0);
-        let mut rect = RECT {
-            right: width * 2,
-            bottom: height * 2,
+        let face = LOGFONTW {
+            lfHeight: -(size * scale).round() as i32,
+            lfWeight: self.weight,
+            lfCharSet: DEFAULT_CHARSET,
+            lfFaceName: crate::theme::face_name(),
             ..Default::default()
         };
         let mut label = crate::wide(label);
         let length = label.len() - 1;
-        unsafe {
-            let font = crate::theme::font(-(size * scale * 2.0).round() as i32, self.weight);
-            let old = SelectObject(mask.dc, font.into());
-            SetTextColor(mask.dc, COLORREF(0xffffff));
-            SetBkMode(mask.dc, TRANSPARENT);
-            DrawTextW(
-                mask.dc,
-                &mut label[..length],
-                &mut rect,
-                alignment | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
-            );
-            SelectObject(mask.dc, old);
-            let _ = DeleteObject(font.into());
-            let _ = GdiFlush();
-        }
+        let Some(coverage) = crate::theme::text_coverage(
+            &face,
+            &mut label[..length],
+            [width, height],
+            alignment | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+        ) else {
+            return;
+        };
         let left = (x * scale).round() as i32 - width / 2;
         let top = (top * scale).round() as i32;
-        let pixels = mask.pixels();
-        let stride = (2 * width) as usize;
         for y in 0..height {
             for x in 0..width {
-                let i = (y as usize * stride + x as usize) * 2;
-                let alpha = ([i, i + 1, i + stride, i + stride + 1]
-                    .into_iter()
-                    .map(|i| pixels[i] & 255)
-                    .sum::<u32>()
-                    + 2)
-                    / 4;
+                let alpha = u32::from(coverage[(y * width + x) as usize]);
                 let (dx, dy) = (left + x, top + y);
                 if alpha > 0
                     && (0..self.layout.width).contains(&dx)
@@ -1053,16 +1267,48 @@ impl Canvas<'_> {
         } else {
             (widget_tiles::COMPACT_SIZE, widget_tiles::compact)
         };
-        let [width, height] = size.map(|value| value as f32);
+        let [mut width, height] = size.map(|value| value as f32);
         let card_height = (f32::from(frame.icon_size) + 20.0).clamp(43.0, WIDGET_CARD_HEIGHT);
         let scale = (available / width).min(card_height / height);
+        let stretched = widget.kind == Widget::QuickToggles && available >= 105.0;
+        if stretched {
+            width = (available / scale).floor();
+        }
         let half = available * 0.5;
         let vertical = card_height * 0.5;
         let bounds = [x - half, y - vertical, x + half, y + vertical];
+        self.card(bounds, frame.material.contrast);
+        let mut media_view;
+        let widget = if widget.kind == Widget::NowPlaying
+            && widget.active
+            && (widget.visualizer != crate::widgets::Visualizer::Off
+                || widget.visualizer_appearance.pets.contains(&true))
+            && frame.visual.hover != Some(Item::Pin(index))
+            && frame.visual.focus != Some(Item::Pin(index))
+        {
+            media_view = widget.clone();
+            media_view.media_controls = false;
+            &media_view
+        } else {
+            widget
+        };
+        let mut tile = DockTile {
+            canvas: self,
+            origin: [x - width * scale / 2.0, y - height * scale / 2.0],
+            scale,
+        };
+        if stretched {
+            widget_tiles::quick_toggles(&mut tile, widget, width as i32);
+        } else {
+            draw(&mut tile, widget);
+        }
+    }
+
+    /// The surface resting on the dock under a widget, the tray, the battery and
+    /// the clock: one flat tile with one hairline, for the dock's own glass,
+    /// rim and all, is already under it.
+    fn card(&mut self, bounds: [f32; 4], contrast: bool) {
         let skin = crate::theme::skin();
-        // One flat tile with one hairline: the dock's own glass, rim and all,
-        // is already under it.
-        let contrast = frame.material.contrast;
         let liquid = glass::liquid();
         self.shape(bounds, |p| {
             let d = glass::distance(p, bounds, 11.0);
@@ -1086,32 +1332,35 @@ impl Canvas<'_> {
                 d,
             )
         });
-        let mut media_view;
-        let widget = if widget.kind == Widget::NowPlaying
-            && widget.active
-            && (widget.visualizer != crate::widgets::Visualizer::Off
-                || widget.visualizer_appearance.pets.contains(&true))
-            && frame.visual.hover != Some(Item::Pin(index))
-            && frame.visual.focus != Some(Item::Pin(index))
-        {
-            media_view = widget.clone();
-            media_view.media_controls = false;
-            &media_view
-        } else {
-            widget
-        };
-        draw(
-            &mut DockTile {
-                canvas: self,
-                origin: [x - width * scale / 2.0, y - height * scale / 2.0],
-                scale,
-            },
-            widget,
-        );
     }
 
     fn icon(&mut self, icon: &Icon, cx: f32, cy: f32, diameter: f32) {
-        self.blit_pixels(&icon.pixels, icon.width, icon.height, cx, cy, diameter);
+        self.smooth(&icon.pixels, icon.width, icon.height, cx, cy, diameter);
+    }
+
+    /// Draws a picture that may be moving or growing: placed on fractions of a
+    /// pixel, so it glides instead of stepping.
+    fn smooth(
+        &mut self,
+        pixels: &[u32],
+        width: usize,
+        height: usize,
+        cx: f32,
+        cy: f32,
+        diameter: f32,
+    ) {
+        let size = diameter * self.layout.scale;
+        blit_smooth(
+            self.pixels,
+            [self.layout.width, self.layout.height],
+            pixels,
+            [width, height],
+            [
+                cx * self.layout.scale - size / 2.0,
+                cy * self.layout.scale - size / 2.0,
+            ],
+            size,
+        );
     }
 
     fn blit_pixels(
@@ -1415,6 +1664,15 @@ impl TileCanvas for DockTile<'_, '_> {
             });
     }
 
+    fn bead(&mut self, rect: [i32; 4], radius: i32, color: Rgb) {
+        if !glass::liquid() {
+            return self.fill(rect, radius, color);
+        }
+        let bounds = self.bounds(rect);
+        let radius = radius as f32 * self.scale;
+        self.canvas
+            .shape(bounds, |p| glass::bead(p, bounds, radius, color));
+    }
     fn icon(&mut self, icon: WidgetIcon, rect: [i32; 4], ink: Rgb) {
         self.sprite(rect, |size| widget_icons::pixels(icon, size, ink));
     }
@@ -1495,6 +1753,59 @@ impl DockTile<'_, '_> {
         self.canvas
             .label_aligned((l + r) * 0.5, top, text, size, color, r - l, b - top, align);
         self.canvas.weight = 600;
+    }
+}
+
+/// Scales a premultiplied picture into a square at `origin`, both in fractions
+/// of a pixel. Shrinking averages every source pixel under a target one.
+pub(crate) fn blit_smooth(
+    target: &mut [u32],
+    [target_width, target_height]: [i32; 2],
+    source: &[u32],
+    [width, height]: [usize; 2],
+    [left, top]: [f32; 2],
+    size: f32,
+) {
+    if source.is_empty() || width == 0 || height == 0 || size < 1.0 {
+        return;
+    }
+    let step = [width as f32 / size, height as f32 / size];
+    // The stretch of the source one target pixel covers, never under a pixel.
+    let span = step.map(|s| s.max(1.0));
+    let at = |x: i32, y: i32| {
+        if x < 0 || y < 0 || x >= width as i32 || y >= height as i32 {
+            0
+        } else {
+            source[y as usize * width + x as usize]
+        }
+    };
+    for y in (top.floor() as i32).max(0)..((top + size).ceil() as i32).min(target_height) {
+        let sy = (y as f32 + 0.5 - top) * step[1] - span[1] * 0.5;
+        for x in (left.floor() as i32).max(0)..((left + size).ceil() as i32).min(target_width) {
+            let sx = (x as f32 + 0.5 - left) * step[0] - span[0] * 0.5;
+            let mut sum = [0.0f32; 4];
+            for row in sy.floor() as i32..(sy + span[1]).ceil() as i32 {
+                let tall = ((row + 1) as f32).min(sy + span[1]) - (row as f32).max(sy);
+                for column in sx.floor() as i32..(sx + span[0]).ceil() as i32 {
+                    let wide = ((column + 1) as f32).min(sx + span[0]) - (column as f32).max(sx);
+                    let value = at(column, row);
+                    let weight = wide * tall;
+                    for (channel, sum) in sum.iter_mut().enumerate() {
+                        *sum += (value >> (channel * 8) & 255) as f32 * weight;
+                    }
+                }
+            }
+            let mut value = 0u32;
+            for (channel, sum) in sum.iter().enumerate() {
+                let part = (sum / (span[0] * span[1])).round().min(255.0) as u32;
+                value |= part << (channel * 8);
+            }
+            let alpha = value >> 24;
+            if alpha != 0 {
+                let pixel = &mut target[(y * target_width + x) as usize];
+                *pixel = composite(*pixel, value, alpha);
+            }
+        }
     }
 }
 
@@ -1729,7 +2040,7 @@ mod tests {
                 layout,
                 material,
                 backdrop: Some(&behind),
-                covered: false,
+                backdrop_revision: 0,
                 visual: &visual,
                 items: &entries,
                 icon_size: 29,
@@ -1789,6 +2100,357 @@ mod tests {
                 })
                 .collect::<Vec<_>>();
             writer.write_image_data(&rgba).unwrap();
+        }
+    }
+
+    #[test]
+    fn solid_flows_over_slowly_and_clears_slower_still() {
+        let display = RECT {
+            right: 1200,
+            bottom: 900,
+            ..Default::default()
+        };
+        let layout = Layout::new(display, 96, 100, None, &[53.0], [1, 0], false);
+        let mut visual = Visual::default();
+        let mut now = std::time::Instant::now();
+        let mut seconds = |visual: &mut Visual, covered| {
+            assert!(visual.set_covered(covered, false));
+            let mut frames = 0;
+            while visual.tick(now, false, layout) {
+                now += std::time::Duration::from_millis(10);
+                frames += 1;
+            }
+            frames as f32 / 100.0
+        };
+        assert!((seconds(&mut visual, true) - FILL_SECONDS).abs() < 0.05);
+        assert_eq!(visual.flood, 1.0);
+        assert!((seconds(&mut visual, false) - CLEAR_SECONDS).abs() < 0.05);
+        assert_eq!(visual.flood, 0.0);
+        // The ends of the flow leave nothing half done.
+        let bounds = [1.0, 1.0, 600.0, 69.0];
+        for y in [2.0, 35.0, 68.0] {
+            assert_eq!(wave_front(0.0, [599.0, y], bounds), (0.0, 0.0));
+            assert_eq!(wave_front(1.0, [2.0, y], bounds), (1.0, 0.0));
+        }
+    }
+
+    const STAGE: [i32; 2] = [720, 300];
+    const DOCK_TOP: i32 = 200;
+
+    /// The dock with well-known programs on it, and nothing of anyone's own.
+    struct Demo {
+        layout: Layout,
+        icons: Vec<Icon>,
+        renderer: Renderer,
+    }
+
+    impl Demo {
+        fn new() -> Self {
+            crate::theme::register_fonts();
+            crate::theme::set_accent("#3b82f6");
+            crate::theme::configure(
+                crate::settings::Appearance::Light,
+                crate::settings::GlassFinish::Liquid,
+            );
+            let _apartment = crate::apps::Apartment::enter();
+            let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
+            let office = r"C:\Program Files\Microsoft Office\root\Office16";
+            let icons: Vec<_> = [
+                r"C:\Windows\explorer.exe".to_owned(),
+                r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe".to_owned(),
+                r"C:\Program Files\Google\Chrome\Application\chrome.exe".to_owned(),
+                format!(r"{local}\Programs\Microsoft VS Code\Code.exe"),
+                format!(r"{office}\WINWORD.EXE"),
+                format!(r"{office}\EXCEL.EXE"),
+                r"C:\Windows\System32\notepad.exe".to_owned(),
+                r"C:\Windows\System32\mspaint.exe".to_owned(),
+            ]
+            .into_iter()
+            .filter(|path| std::path::Path::new(path).exists())
+            .take(6)
+            .map(|path| {
+                let app = crate::apps::App::parse_path(&path).expect("a program");
+                crate::icons::load(&app, 64, None).expect("its icon")
+            })
+            .collect();
+            let display = RECT {
+                right: 900,
+                bottom: 900,
+                ..Default::default()
+            };
+            let layout = Layout::new(
+                display,
+                96,
+                100,
+                None,
+                &vec![53.0; icons.len()],
+                [icons.len(), 0],
+                false,
+            );
+            Self {
+                layout,
+                icons,
+                renderer: Renderer::new(),
+            }
+        }
+
+        fn left(&self) -> i32 {
+            (STAGE[0] - self.layout.width) / 2
+        }
+
+        /// Draws the dock over `under`, which fills the stage.
+        fn draw(&mut self, under: &mut [u32], visual: &Visual, running: &[usize]) {
+            let entries: Vec<_> = self
+                .icons
+                .iter()
+                .enumerate()
+                .map(|(index, icon)| EntryFrame {
+                    icon: Some(icon),
+                    indicator: if running.contains(&index) {
+                        Indicator::Running
+                    } else {
+                        Indicator::Hidden
+                    },
+                    widget: None,
+                })
+                .collect();
+            let status = crate::status::Reading {
+                battery: crate::status::Battery {
+                    level: Some(83),
+                    charging: false,
+                    plugged: false,
+                },
+                wave: 0.62,
+                weekday: "Monday",
+                date: "Dec 28".into(),
+                time: "2:47".into(),
+                meridiem: "PM",
+                weather: "24\u{b0}",
+                condition: Some("Partly cloudy"),
+            };
+            let frame = Frame {
+                layout: self.layout,
+                material: Material {
+                    scale: 1.0,
+                    contrast: false,
+                    opacity: 70,
+                    tint: 65,
+                },
+                backdrop: None,
+                backdrop_revision: 0,
+                visual,
+                items: &entries,
+                icon_size: 29,
+                panel_open: false,
+                editing: false,
+                status,
+            };
+            let _ = self.renderer.draw(HWND::default(), frame);
+            let left = self.left();
+            let [width, height] = [self.layout.width, self.layout.height];
+            let dock = self.renderer.dib.as_mut().unwrap().pixels();
+            over_at(under, dock, [width, height], [left, DOCK_TOP], 0.0);
+        }
+    }
+
+    fn wallpaper() -> Vec<u32> {
+        (0..STAGE[0] * STAGE[1])
+            .map(|i| {
+                let at = [i % STAGE[0], i / STAGE[0]];
+                0xff00_0000 | glass::packed(glass::stage::wallpaper(at, STAGE))
+            })
+            .collect()
+    }
+
+    /// Lays a premultiplied picture on the stage; `radius` rounds an opaque one.
+    fn over_at(
+        stage: &mut [u32],
+        picture: &[u32],
+        [width, height]: [i32; 2],
+        [left, top]: [i32; 2],
+        radius: f32,
+    ) {
+        let bounds = [0.0, 0.0, width as f32, height as f32];
+        for y in 0..height {
+            for x in 0..width {
+                let (at_x, at_y) = (left + x, top + y);
+                if !(0..STAGE[0]).contains(&at_x) || !(0..STAGE[1]).contains(&at_y) {
+                    continue;
+                }
+                let mut pixel = picture[(y * width + x) as usize];
+                if radius > 0.0 {
+                    let d = glass::distance([x as f32 + 0.5, y as f32 + 0.5], bounds, radius);
+                    let cover = ((0.5 - d).clamp(0.0, 1.0) * 255.0) as u32;
+                    pixel = over(0, glass::rgb(pixel), cover);
+                }
+                let under = &mut stage[(at_y * STAGE[0] + at_x) as usize];
+                *under = composite(*under, pixel, pixel >> 24);
+            }
+        }
+    }
+
+    /// The arrow pointer, tip at `at`.
+    fn pointer(stage: &mut [u32], [x, y]: [i32; 2]) {
+        const ARROW: [&str; 16] = [
+            "#",
+            "##",
+            "#o#",
+            "#oo#",
+            "#ooo#",
+            "#oooo#",
+            "#ooooo#",
+            "#oooooo#",
+            "#ooooooo#",
+            "#oooooooo#",
+            "#ooooo#####",
+            "#oo#oo#",
+            "#o# #oo#",
+            "##  #oo#",
+            "     #oo#",
+            "      ##",
+        ];
+        for (row, line) in ARROW.iter().enumerate() {
+            for (column, mark) in line.chars().enumerate() {
+                let (px, py) = (x + column as i32, y + row as i32);
+                if mark != ' ' && (0..STAGE[0]).contains(&px) && (0..STAGE[1]).contains(&py) {
+                    stage[(py * STAGE[0] + px) as usize] = if mark == '#' {
+                        0xff10_1014
+                    } else {
+                        0xffff_ffff
+                    };
+                }
+            }
+        }
+    }
+
+    fn save_stage(name: &str, stage: &[u32]) {
+        let folder = std::path::PathBuf::from(std::env::var_os("GLASSDRIFT_PREVIEWS").unwrap());
+        let file = std::fs::File::create(folder.join(name)).unwrap();
+        let mut encoder = png::Encoder::new(file, STAGE[0] as u32, STAGE[1] as u32);
+        encoder.set_color(png::ColorType::Rgb);
+        let rgb: Vec<u8> = stage.iter().flat_map(|p| glass::rgb(*p)).collect();
+        encoder
+            .write_header()
+            .unwrap()
+            .write_image_data(&rgb)
+            .unwrap();
+    }
+
+    fn resting_on(layout: Layout, x: f32) -> Visual {
+        let mut visual = Visual {
+            pointer: Some(x),
+            ..Default::default()
+        };
+        visual.hover = layout.hit(POINT { x: x as i32, y: 32 }, &visual);
+        visual.tick(std::time::Instant::now(), true, layout);
+        visual
+    }
+
+    #[test]
+    #[ignore = "renders README frames from synthetic data; run with --test-threads=1"]
+    fn render_readme_magnify_frames() {
+        let mut demo = Demo::new();
+        let layout = demo.layout;
+        let last = demo.icons.len() - 1;
+        let (from, to) = (layout.center(Item::Pin(0)), layout.center(Item::Pin(last)));
+        for n in 0..28 {
+            // Out and back again, easing at each end.
+            let t = 0.5 - 0.5 * (n as f32 / 28.0 * std::f32::consts::TAU).cos();
+            let x = from + (to - from) * t;
+            let mut stage = wallpaper();
+            demo.draw(&mut stage, &resting_on(layout, x), &[0, 2]);
+            pointer(&mut stage, [demo.left() + x as i32, DOCK_TOP + 36]);
+            save_stage(&format!("readme-magnify-{n:02}.png"), &stage);
+        }
+    }
+
+    #[test]
+    #[ignore = "renders README frames from synthetic data; run with --test-threads=1"]
+    fn render_readme_close_frames() {
+        let mut demo = Demo::new();
+        let layout = demo.layout;
+        let x = layout.center(Item::Pin(2));
+        let tip = [demo.left() + x as i32, DOCK_TOP + 30];
+        let entries = [
+            (1, "Google Chrome", false),
+            (2, "Launch again", false),
+            (4, "Remove from dock", false),
+            (5, "Close app", false),
+        ];
+        let menu_at = [tip[0] - 24, DOCK_TOP - 148];
+        // Which row is lit, and where the pointer is, while the menu shows.
+        let steps: [(Option<usize>, [i32; 2]); 5] = [
+            (None, tip),
+            (Some(0), [menu_at[0] + 60, menu_at[1] + 22]),
+            (Some(1), [menu_at[0] + 66, menu_at[1] + 54]),
+            (Some(2), [menu_at[0] + 72, menu_at[1] + 86]),
+            (Some(3), [menu_at[0] + 78, menu_at[1] + 118]),
+        ];
+        let mut frame = 0;
+        let mut emit = |stage: &[u32], times: usize| {
+            for _ in 0..times {
+                save_stage(&format!("readme-close-{frame:02}.png"), stage);
+                frame += 1;
+            }
+        };
+        let mut stage = wallpaper();
+        demo.draw(&mut stage, &resting_on(layout, x), &[0, 2]);
+        pointer(&mut stage, tip);
+        emit(&stage, 4);
+        for (lit, at) in steps {
+            let mut stage = wallpaper();
+            demo.draw(&mut stage, &Visual::default(), &[0, 2]);
+            let mut menu = crate::menu::picture(&entries, lit);
+            let size = [menu.width, menu.height];
+            over_at(&mut stage, menu.pixels(), size, menu_at, 8.0);
+            pointer(&mut stage, at);
+            emit(&stage, if lit == Some(3) { 6 } else { 2 });
+        }
+        // Closed: its dot has gone.
+        let mut stage = wallpaper();
+        demo.draw(&mut stage, &Visual::default(), &[0]);
+        pointer(&mut stage, [menu_at[0] + 78, menu_at[1] + 118]);
+        emit(&stage, 9);
+    }
+
+    #[test]
+    #[ignore = "renders README frames from synthetic data; run with --test-threads=1"]
+    fn render_readme_flow_frames() {
+        let mut demo = Demo::new();
+        // A window comes down behind the dock, stays, and leaves: how far it is
+        // down, and how solid the dock has turned.
+        let mut script = vec![(0.0, 0.0); 4];
+        script.extend((1..=6).map(|n| (n as f32 / 6.0, 0.0)));
+        script.extend((1..=12).map(|n| (1.0, n as f32 / 12.0)));
+        script.extend([(1.0, 1.0); 6]);
+        script.extend((1..=6).map(|n| (1.0 - n as f32 / 6.0, 1.0)));
+        script.extend((1..=24).map(|n| (0.0, 1.0 - n as f32 / 24.0)));
+        script.extend([(0.0, 0.0); 6]);
+        for (n, (down, flood)) in script.into_iter().enumerate() {
+            let mut stage = wallpaper();
+            let bottom = (20.0 + down * 260.0) as i32;
+            for y in 0..bottom.min(STAGE[1]) {
+                for x in 70..650 {
+                    // A plain window: a title bar, then lines of text.
+                    let from_end = bottom - y;
+                    let color = if (150..178).contains(&from_end) {
+                        [52, 61, 84]
+                    } else if from_end < 150 && from_end % 26 < 9 && (100..560).contains(&x) {
+                        [108, 122, 160]
+                    } else if from_end < 178 {
+                        [232, 236, 244]
+                    } else {
+                        continue;
+                    };
+                    stage[(y * STAGE[0] + x) as usize] = 0xff00_0000 | glass::packed(color);
+                }
+            }
+            let visual = Visual {
+                flood,
+                ..Default::default()
+            };
+            demo.draw(&mut stage, &visual, &[0, 2]);
+            save_stage(&format!("readme-flow-{n:02}.png"), &stage);
         }
     }
 

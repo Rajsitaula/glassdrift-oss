@@ -212,6 +212,20 @@ def main():
     write_gif(OUT / "widget-library.gif", gallery, 180)
     lists = [read_png(FRAMES / f"readme-list-{i}.png") for i in range(6)]
     write_gif(OUT / "todos-notes.gif", lists, 110)
+    launcher = [read_png(FRAMES / f"readme-launcher-{i}.png") for i in range(8)]
+    write_gif(OUT / "launcher.gif", launcher, 150)
+    for name, shown, delay in [
+        ("magnify", "dock-magnify.gif", 7),
+        ("close", "close-app.gif", 16),
+        ("flow", "liquid-flow.gif", 10),
+    ]:
+        frames = [read_png(p) for p in sorted(FRAMES.glob(f"readme-{name}-*.png"))]
+        # The dock's animations only need the lower part of their stage.
+        if name == "magnify":
+            frames = [(w, 140, p[160 * w * 3 : 300 * w * 3]) for w, _, p in frames]
+        write_gif(OUT / shown, frames, delay)
+    monitor = [read_png(FRAMES / f"readme-monitor-{i}.png") for i in range(8)]
+    write_gif(OUT / "resource-monitor.gif", monitor, 150)
     # Only the band the dock sits in; the rest of the frame is empty backdrop.
     dock = [
         (w, 150, p[225 * w * 3 : 375 * w * 3])

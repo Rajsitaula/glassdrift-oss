@@ -27,6 +27,10 @@ pub trait TileCanvas {
     fn fill(&mut self, rect: [i32; 4], radius: i32, color: Color);
     fn outline(&mut self, rect: [i32; 4], radius: i32, width: i32, color: Color);
     fn stroke(&mut self, from: [i32; 2], to: [i32; 2], width: i32, color: Color);
+    /// A switch that is on. Canvases with real glass make a liquid bead of it.
+    fn bead(&mut self, rect: [i32; 4], radius: i32, color: Color) {
+        self.fill(rect, radius, color);
+    }
     fn icon(&mut self, icon: Icon, rect: [i32; 4], ink: Color);
     /// A round-capped arc, in degrees clockwise from 3 o'clock. Canvases that can
     /// only join straight strokes keep this default.
@@ -933,6 +937,12 @@ pub fn detailed(draw: &mut dyn TileCanvas, view: &WidgetView) {
     render_wide_or_medium(&mut tile, view, [0, 0, PREVIEW_SIZE[0], PREVIEW_SIZE[1]]);
 }
 
+/// Quick Toggles takes the whole of its card, whatever its width.
+pub fn quick_toggles(draw: &mut dyn TileCanvas, view: &WidgetView, width: i32) {
+    let mut tile = make_content(draw, crate::theme::is_dark());
+    render_wide_or_medium(&mut tile, view, [0, 0, width, PREVIEW_SIZE[1]]);
+}
+
 pub fn medium(draw: &mut dyn TileCanvas, view: &WidgetView) {
     let mut tile = make_content(draw, crate::theme::is_dark());
     render_wide_or_medium(&mut tile, view, [0, 0, MEDIUM_SIZE[0], MEDIUM_SIZE[1]]);
@@ -945,6 +955,8 @@ pub enum QuickSpot {
     WifiPage,
     BluetoothSwitch,
     BluetoothPage,
+    /// Switches between dark and light.
+    Theme,
 }
 
 /// What lies `x` dock units right of the centre of a Quick Toggles slot. Mirrors the
@@ -961,8 +973,10 @@ pub fn quick_toggle_at(slot: f32, icon_size: u8, x: f32) -> Option<QuickSpot> {
     };
     let card = (f32::from(icon_size) + 20.0).clamp(43.0, 54.0);
     let scale = (available / width as f32).min(card / height as f32);
+    // The tile is stretched to its card, so it is measured as it is drawn.
+    let width = (available / scale) as i32;
     let x = (x / scale + width as f32 / 2.0) as i32;
-    let (gap, _, _, split) = system::toggle_columns(width, height);
+    let (gap, _, circle, split) = system::toggle_columns(width, height);
     let mut left = 10;
     for (switch, page) in [(WifiSwitch, WifiPage), (BluetoothSwitch, BluetoothPage)] {
         if (left..left + split).contains(&x) {
@@ -970,7 +984,9 @@ pub fn quick_toggle_at(slot: f32, icon_size: u8, x: f32) -> Option<QuickSpot> {
         }
         left += split + gap;
     }
-    None
+    // Past hotspot and airplane, which open the panel, lies dark mode.
+    left += 2 * (circle + gap);
+    (left..left + circle).contains(&x).then_some(Theme)
 }
 
 pub fn compact(draw: &mut dyn TileCanvas, view: &WidgetView) {

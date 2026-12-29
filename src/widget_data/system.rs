@@ -601,11 +601,6 @@ fn send_win_chord(key_code: Option<u8>) {
     }
 }
 
-/// Opens or toggles the native Windows Start menu (`Win`).
-pub fn open_windows_start() {
-    send_win_chord(None);
-}
-
 /// Opens the native Windows Quick Link / Power User menu (`Win+X`).
 pub fn open_windows_quick_menu() {
     send_win_chord(Some(b'X'));

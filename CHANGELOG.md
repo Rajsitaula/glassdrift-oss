@@ -1,5 +1,25 @@
 # GlassDrift changelog
 
+## v0.3.3
+
+### Launcher
+
+- Click the GlassDrift button on the left of the dock to open the new launcher. Browse the A–Z list, switch to Grid or Folders with Tab, or type to search. Use the arrow keys and Enter to open an app, or right-click it to pin it to the dock.
+- Open Files, Downloads, Windows Settings, dock settings and power options from the bottom row. Sign out, Restart and Shut down require a second click. The Windows key still opens Start.
+
+### Dock and Quick Toggles
+
+- Dock icons grow as the pointer passes over them, and nearby icons move aside. When a window moves behind the dock, the glass turns solid and then flows back as the window leaves.
+- Right-click a running app and choose **Close app**. The app can still prompt you to save your work.
+- Switch between light and dark mode from the wide Quick Toggles widget. With Liquid Glass enabled, active switches appear as coloured glass beads.
+
+### Resource monitor and previews
+
+- Click System Monitor, CPU, RAM or Temperature to explore live charts, per-core load, busy processes, drives and network adapters.
+- The [README](https://github.com/Rajsitaula/glassdrift-oss/blob/v0.3.3/README.md) includes five new animations covering the launcher, dock magnification, closing apps, the glass transition and the resource monitor.
+
+[Compare v0.3.2 with v0.3.3](https://github.com/Rajsitaula/glassdrift-oss/compare/v0.3.2...v0.3.3)
+
 ## v0.3.2
 
 ### Liquid Glass

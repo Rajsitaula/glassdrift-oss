@@ -91,7 +91,7 @@ impl Tooltips {
         }
         for (id, item) in layout.items().enumerate() {
             let name = match item {
-                Item::Brand => "Start · Windows menu".to_owned(),
+                Item::Brand => "GlassDrift launcher".to_owned(),
                 Item::Pin(index) if editing => format!("Remove {}", names[index]),
                 Item::Pin(index) => names[index].clone(),
                 Item::Search => shortcut.map_or_else(

@@ -1118,7 +1118,7 @@ impl QuickPanel {
         };
         let controls = draw(
             &model,
-            &mut Painter::new(target, self.scale.get(), shift, palette),
+            &mut Painter::new(target, self.scale.get(), shift, palette).on(buffer),
             self.hover.get(),
             self.focus.get(),
         );
@@ -1138,6 +1138,8 @@ struct Painter {
     hover: Option<usize>,
     focus: Option<usize>,
     fonts: Vec<((i32, i32, bool), HFONT)>,
+    /// The pixels behind `dc`, for what GDI cannot draw: liquid glass.
+    surface: Option<(*mut u32, i32, i32)>,
 }
 
 impl Drop for Painter {
@@ -1166,6 +1168,56 @@ impl Painter {
             hover: None,
             focus: None,
             fonts: Vec::new(),
+            surface: None,
+        }
+    }
+
+    fn on(mut self, surface: &mut Dib) -> Self {
+        let size = (surface.width, surface.height);
+        self.surface = Some((surface.pixels().as_mut_ptr(), size.0, size.1));
+        self
+    }
+
+    /// Something switched on: the accent as a bead of liquid glass where that
+    /// finish is chosen, and flat colour otherwise.
+    fn accent_fill(&mut self, area: [i32; 4], diameter: i32, lit: bool) {
+        let selected = self.palette.selected;
+        let surface = self
+            .surface
+            .filter(|_| glass::liquid() && !self.palette.high);
+        let Some((pixels, width, height)) = surface else {
+            let edge = if lit { self.palette.accent } else { selected };
+            return self.round(area, diameter, selected, edge);
+        };
+        let r = self.rect(area);
+        let bounds = [r.left, r.top, r.right, r.bottom].map(|v| v as f32);
+        let radius = (self.px(diameter) as f32 * 0.5)
+            .min((r.right - r.left).min(r.bottom - r.top) as f32 * 0.5);
+        let mut color = theme::channels(selected);
+        if lit {
+            color = glass::mix(color, [255; 3], 0.14);
+        }
+        // Lists are drawn clipped, so keep to what GDI would paint.
+        let mut clip = RECT::default();
+        let clipped = unsafe {
+            let _ = GdiFlush();
+            GetClipBox(self.dc, &mut clip) != GDI_REGION_TYPE(0)
+        };
+        if !clipped {
+            clip = r;
+        }
+        // The surface outlives the painter: both are locals of one paint.
+        let pixels = unsafe { std::slice::from_raw_parts_mut(pixels, (width * height) as usize) };
+        for y in r.top.max(clip.top).max(0)..r.bottom.min(clip.bottom).min(height) {
+            for x in r.left.max(clip.left).max(0)..r.right.min(clip.right).min(width) {
+                let point = [x as f32 + 0.5, y as f32 + 0.5];
+                let (fill, alpha, d) = glass::bead(point, bounds, radius, color);
+                let cover = (0.5 - d).clamp(0.0, 1.0);
+                if cover > 0.0 {
+                    let pixel = &mut pixels[(y * width + x) as usize];
+                    *pixel = crate::dock::over(*pixel, fill, (f32::from(alpha) * cover) as u32);
+                }
+            }
         }
     }
 
@@ -1200,14 +1252,18 @@ impl Painter {
     /// The same, drawing the surface under it.
     fn button(&mut self, area: [i32; 4], diameter: i32, on: bool, label: &str, act: Act) {
         let lit = self.spot(area, label, act);
+        if on {
+            return self.accent_fill(area, diameter, lit);
+        }
         let p = &self.palette;
-        let fill = match (on, lit) {
-            (true, _) => p.selected,
-            (false, true) => p.selection,
-            (false, false) => p.card,
-        };
+        let fill = if lit { p.selection } else { p.card };
         let edge = if lit { p.accent } else { p.edge };
         self.round(area, diameter, fill, edge);
+    }
+
+    fn on_accent(&self) -> COLORREF {
+        let [r, g, b] = glass::ink_on(theme::channels(self.palette.selected));
+        COLORREF(u32::from(r) | u32::from(g) << 8 | u32::from(b) << 16)
     }
 
     fn font(&mut self, size: i32, weight: i32, icons: bool) -> HFONT {
@@ -1256,7 +1312,7 @@ impl Painter {
         unsafe {
             let previous = SelectObject(self.dc, font.into());
             SetTextColor(self.dc, color);
-            DrawTextW(
+            crate::theme::draw_text(
                 self.dc,
                 &mut text,
                 &mut rect,
@@ -1294,9 +1350,8 @@ impl Painter {
     fn slider(&mut self, area: [i32; 4], level: f32, glyph: char, label: &str, slide: Slide) {
         let lit = self.spot(area, label, Act::Slide(slide));
         let [l, t, r, b] = area;
-        let (track, selected, ink, edge, accent) = (
+        let (track, ink, edge, accent) = (
             self.palette.track,
-            self.palette.selected,
             self.palette.ink,
             self.palette.edge,
             self.palette.accent,
@@ -1304,7 +1359,7 @@ impl Painter {
         let knob = b - t;
         self.round(area, knob, track, if lit { accent } else { edge });
         let x = l + ((r - l - knob) as f32 * level.clamp(0.0, 1.0)).round() as i32;
-        self.round([l, t, x + knob, b], knob, selected, selected);
+        self.accent_fill([l, t, x + knob, b], knob, false);
         self.round([x + 3, t + 3, x + knob - 3, b - 3], knob, WHITE, WHITE);
         let on_fill = x > l + 8;
         self.icon(
@@ -1361,7 +1416,8 @@ impl Painter {
         let [l, t, r, b] = area;
         self.button(area, 34, on, &format!("{title}: {sub}"), act);
         let (ink, muted) = if on {
-            (WHITE, WHITE)
+            let ink = self.on_accent();
+            (ink, ink)
         } else {
             (self.palette.ink, self.palette.muted)
         };
@@ -1382,7 +1438,8 @@ impl Painter {
         let [l, t, r, b] = area;
         self.button(area, 30, on, label, act);
         let (ink, muted) = if on {
-            (WHITE, WHITE)
+            let ink = self.on_accent();
+            (ink, ink)
         } else {
             (self.palette.ink, self.palette.muted)
         };
@@ -2236,7 +2293,7 @@ mod tests {
         let origin = [(canvas[0] - size[0]) / 2, canvas[1] - size[1] - 30];
         let mut dib = Dib::new(size[0], size[1]).unwrap();
         glass::stage::glass(&mut dib, origin, canvas, RADIUS as f32);
-        let mut painter = Painter::new(dib.dc, 1.0, 0, Palette::current());
+        let mut painter = Painter::new(dib.dc, 1.0, 0, Palette::current()).on(&mut dib);
         draw(model, &mut painter, None, None);
         drop(painter);
         unsafe {

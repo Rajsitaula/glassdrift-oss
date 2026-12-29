@@ -2,6 +2,7 @@ use crate::apps::{self, App, OpenWindow};
 use crate::dock::{
     EntryFrame, Frame, Indicator, Item, Layout, MAX_APPS, Renderer, ResizeEdge, Visual,
 };
+use crate::launcher::{self, Launcher};
 use crate::media_panel::{Action as MediaAction, MediaPanel, Selection as MediaSelection};
 use crate::panel::{Panel, QUERY, RESULTS, Row};
 use crate::preview::Preview;
@@ -52,7 +53,6 @@ const HOTKEY: i32 = 1;
 /// Ctrl+Alt+T and Ctrl+Alt+N. The search shortcut uses 1 and 2.
 const TODO_HOTKEY: i32 = 3;
 const NOTES_HOTKEY: i32 = 4;
-const ANIMATION: usize = 1;
 const WINDOW_REFRESH: usize = 2;
 const SAVE_RECENT: usize = 3;
 const BACKDROP: usize = 4;
@@ -72,6 +72,8 @@ const TRAY: u32 = WM_APP + 2;
 const RENDER: u32 = WM_APP + 3;
 const UPDATE_ROWS: u32 = WM_APP + 4;
 const DISPLAY_LAYOUT: u32 = WM_APP + 6;
+/// Posted after each screen refresh while something is moving.
+const FRAME: u32 = WM_APP + 57;
 const PREVIEW_ACTIVATE: u32 = crate::preview::ACTIVATE;
 const PREVIEW_LEAVE: u32 = crate::preview::LEAVE;
 
@@ -431,7 +433,9 @@ struct Ui {
     tray_flyout: TrayFlyout,
     media_panel: MediaPanel,
     quick_panel: QuickPanel,
+    launcher: Launcher,
     quick_dock: Cell<Option<HWND>>,
+    launcher_dock: Cell<Option<HWND>>,
     panel: Panel,
     studio: Studio,
     calendar: Calendar,
@@ -477,6 +481,7 @@ struct Ui {
     channel: (Sender<Event>, Receiver<Event>),
     workers: WorkerPool,
     render_pending: Cell<bool>,
+    pacer: Pacer,
     local_inputs_dirty: Cell<bool>,
     local_tick_ms: Cell<u32>,
     refresh_pending: Cell<bool>,
@@ -685,7 +690,9 @@ pub fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
             tray_flyout,
             media_panel: MediaPanel::new(instance, dock, Some(media_panel_proc))?,
             quick_panel: QuickPanel::new(instance, dock, Some(quick_panel_proc))?,
+            launcher: Launcher::new(instance, dock, Some(launcher_proc))?,
             quick_dock: Cell::new(None),
+            launcher_dock: Cell::new(None),
             panel,
             studio,
             calendar,
@@ -731,6 +738,7 @@ pub fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
             channel: mpsc::channel(),
             workers: WorkerPool::new(WORKER_POOL_THREADS),
             render_pending: Cell::new(false),
+            pacer: Pacer::new(dock),
             local_inputs_dirty: Cell::new(true),
             local_tick_ms: Cell::new(0),
             refresh_pending: Cell::new(false),
@@ -896,6 +904,7 @@ pub fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
         app.calendar.hide();
         app.media_panel.hide();
         app.quick_panel.hide();
+        app.launcher.hide();
         app.resource_monitor.hide();
         app.tray_flyout.hide();
         app.wallpaper_browser.hide();
@@ -907,6 +916,7 @@ pub fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
         let _ = DestroyWindow(app.tray_flyout.hwnd);
         let _ = DestroyWindow(app.media_panel.hwnd);
         let _ = DestroyWindow(app.quick_panel.hwnd);
+        let _ = DestroyWindow(app.launcher.hwnd);
         let _ = DestroyWindow(app.wallpaper_browser.hwnd);
         let _ = DestroyWindow(app.dock);
         STATE.with(|slot| slot.replace(None));
@@ -998,6 +1008,22 @@ impl Ui {
         self.work(|| Event::Index(apps::discover()));
     }
 
+    /// For what someone is waiting on: a thread of its own, ahead of the queue
+    /// and not slowed for power saving.
+    fn work_at_once(&self, job: impl FnOnce() -> Event + Send + 'static) {
+        let sender = self.channel.0.clone();
+        let window = self.dock.0 as isize;
+        std::thread::spawn(move || {
+            apps::hurry();
+            if sender.send(job()).is_ok() {
+                // The queue owns the event. The HWND is used only as a notification target.
+                unsafe {
+                    let _ = PostMessageW(Some(HWND(window as *mut _)), ASYNC, WPARAM(0), LPARAM(0));
+                }
+            }
+        });
+    }
+
     fn work(&self, job: impl FnOnce() -> Event + Send + 'static) {
         let sender = self.channel.0.clone();
         let window = self.dock.0 as isize;
@@ -1019,6 +1045,16 @@ impl Ui {
                         Ok(index) => {
                             self.index.replace(index);
                             self.index_status.set(IndexStatus::Ready);
+                            self.launcher.prepare(
+                                &self.index.borrow(),
+                                self.active_dock().layout.get().dpi_scale,
+                            );
+                            if self.launcher.visible() {
+                                self.launcher.set_apps(
+                                    &self.index.borrow(),
+                                    &self.settings.borrow().recent_apps,
+                                );
+                            }
                             self.local_inputs_dirty.set(true);
                             self.schedule_refresh();
                         }
@@ -1526,7 +1562,7 @@ impl Ui {
             .iter()
             .map(|(_, layout)| layout.scale)
             .fold(0.0_f32, f32::max);
-        let computed_size = ((f32::from(icon_setting) + 16.0) * max_scale).ceil() as i32;
+        let computed_size = ((f32::from(icon_setting) + 24.0) * max_scale).ceil() as i32;
         let size = if self.resize.get().is_some() && self.icon_size.get() > 0 {
             self.icon_size.get()
         } else {
@@ -1653,6 +1689,7 @@ impl Ui {
             || [
                 self.panel.hwnd,
                 self.quick_panel.hwnd,
+                self.launcher.hwnd,
                 self.media_panel.hwnd,
                 self.tray_flyout.hwnd,
                 self.calendar.hwnd,
@@ -1672,6 +1709,10 @@ impl Ui {
         let covered =
             dock_visible && (dock.fullscreen.get() || self.window_near_layout(layout, 0.0));
         let recovered = dock.covered.replace(covered) != covered;
+        // A dock coming back into view starts as it should be, with no flow.
+        if dock.visual.borrow_mut().set_covered(covered, !dock_visible) {
+            self.render_soon();
+        }
         let mut sampler = dock.sampler.borrow_mut();
         let changed = if !active || !dock_visible || window_backed {
             // Keep the actual background under the dock visible through its tint.
@@ -1892,7 +1933,6 @@ impl Ui {
                 tint.hash(&mut hasher);
                 icon_size.hash(&mut hasher);
                 dock_panel_open.hash(&mut hasher);
-                dock.covered.get().hash(&mut hasher);
                 editing.hash(&mut hasher);
                 reading.battery.level.hash(&mut hasher);
                 reading.battery.charging.hash(&mut hasher);
@@ -1924,7 +1964,7 @@ impl Ui {
                 Frame {
                     layout,
                     backdrop: sampler.frame(),
-                    covered: dock.covered.get(),
+                    backdrop_revision: sampler.revision(),
                     visual: &visual,
                     items: &items,
                     material: glass::Material {
@@ -1977,21 +2017,22 @@ impl Ui {
         let now = Instant::now();
         let mut moving = false;
         for dock in self.docks_snapshot() {
-            moving |= dock.visual.borrow_mut().tick(now, reduced);
+            let layout = dock.layout.get();
+            moving |= dock.visual.borrow_mut().tick(now, reduced, layout);
         }
         self.draw_or_report();
         let panel_moving = self.panel.tick();
-        unsafe {
-            if moving || panel_moving {
-                SetTimer(Some(self.dock), ANIMATION, 16, None);
-            } else {
-                let _ = KillTimer(Some(self.dock), ANIMATION);
-            }
+        if moving || panel_moving {
+            self.pacer.next_frame();
         }
     }
 
     fn reduced_motion(&self) -> bool {
-        self.settings.borrow().reduced_motion || !self.system_motion.get()
+        self.reduced_motion_with(&self.settings.borrow())
+    }
+
+    fn reduced_motion_with(&self, settings: &Settings) -> bool {
+        settings.reduced_motion || !self.system_motion.get()
     }
 
     fn open_panel(&self, keyboard: bool) {
@@ -2620,7 +2661,7 @@ impl Ui {
 
     fn launch(&self, app: App) {
         let app = app.installed_alias(&self.index.borrow()).clone();
-        self.work(move || match apps::launch(&app) {
+        self.work_at_once(move || match apps::launch(&app) {
             Ok(()) => {
                 let document = app.is_document()
                     && app
@@ -2669,7 +2710,7 @@ impl Ui {
                     self.media_panel.hide();
                     self.sync_media_active();
                 }
-                crate::widget_data::system::open_windows_start();
+                self.toggle_launcher();
             }
             Item::Search => self.open_panel(false),
             Item::Battery => self.launch(apps::action("Power & battery", "ms-settings:powersleep")),
@@ -2709,24 +2750,12 @@ impl Ui {
             return;
         }
         let item = layout.hit(point, &dock.visual.borrow());
-        let mut other_changed = false;
         for other in self.docks_snapshot() {
-            if other.hwnd != hwnd && other.visual.borrow_mut().hover.take().is_some() {
-                other_changed = true;
+            if other.hwnd != hwnd {
+                let mut visual = other.visual.borrow_mut();
+                (visual.hover, visual.pointer) = (None, None);
             }
         }
-        let mut visual = dock.visual.borrow_mut();
-        if visual.hover == item {
-            drop(visual);
-            if other_changed {
-                self.render_soon();
-            }
-            return;
-        }
-        visual.hover = item;
-        drop(visual);
-        self.hover_dock.set(item.map(|_| hwnd));
-        self.hide_preview();
         let mut track = TRACKMOUSEEVENT {
             cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
             dwFlags: TME_LEAVE,
@@ -2735,11 +2764,24 @@ impl Ui {
         };
         unsafe {
             let _ = TrackMouseEvent(&mut track);
-            if matches!(item, Some(Item::Pin(_))) {
+        }
+        let mut visual = dock.visual.borrow_mut();
+        visual.pointer = Some(point.x as f32 / layout.scale);
+        let unchanged = visual.hover == item;
+        visual.hover = item;
+        drop(visual);
+        // The magnification follows every movement, not only a change of item.
+        self.render_soon();
+        if unchanged {
+            return;
+        }
+        self.hover_dock.set(item.map(|_| hwnd));
+        self.hide_preview();
+        if matches!(item, Some(Item::Pin(_))) {
+            unsafe {
                 SetTimer(Some(self.dock), HOVER_PREVIEW, 480, None);
             }
         }
-        self.render_soon();
     }
 
     fn mouse_down(&self, hwnd: HWND, point: POINT) {
@@ -2771,7 +2813,10 @@ impl Ui {
                 },
             }));
             drop(settings);
-            dock.visual.borrow_mut().hover = None;
+            {
+                let mut visual = dock.visual.borrow_mut();
+                (visual.hover, visual.pointer) = (None, None);
+            }
             self.hover_dock.set(None);
             unsafe {
                 SetCapture(hwnd);
@@ -2812,7 +2857,8 @@ impl Ui {
     fn clear_all_hover(&self) {
         self.hover_dock.set(None);
         for dock in self.docks_snapshot() {
-            dock.visual.borrow_mut().hover = None;
+            let mut visual = dock.visual.borrow_mut();
+            (visual.hover, visual.pointer) = (None, None);
         }
     }
 
@@ -3234,19 +3280,47 @@ impl Ui {
             pin.with_known_command(&self.index.borrow())
                 .same_destination(&app)
         });
+        let running = self.windows_of(&app);
         let mut entries = vec![(1, &*app.name, false), (2, "Launch again", false)];
         if pinned.is_none() {
             entries.push((3, "Pin to dock", false));
         }
         entries.push((4, "Remove from dock", false));
+        let close = if running.len() > 1 {
+            format!("Close all {} windows", running.len())
+        } else {
+            "Close app".to_owned()
+        };
+        if !running.is_empty() {
+            entries.push((5, &close, false));
+        }
         let choice = self.popup(self.active_dock().hwnd, point, &entries);
         match choice {
             1 => self.open_app(app),
             2 => self.launch(app),
             3 => self.pin_app(app),
             4 => self.remove_dock_app(&app, index),
+            5 => running.iter().for_each(apps::close),
             _ => {}
         }
+    }
+
+    /// The open windows of an app, told apart as the running dots are: by the
+    /// app's own match, or by what each window says it belongs to.
+    fn windows_of(&self, app: &App) -> Vec<OpenWindow> {
+        let explorer = apps::default_pins().remove(0);
+        let index = self.index.borrow();
+        let mut app = app.with_known_command(&index);
+        app.resolve_shortcut_identity();
+        let mut windows = self.windows.borrow().clone();
+        windows.retain_mut(|window| {
+            window.normalize_browser_id(&index);
+            app.matches(window)
+                || window
+                    .application(&index, &explorer)
+                    .is_some_and(|owner| owner.same_destination(&app))
+        });
+        windows
     }
 
     fn remove_entry(&self, index: usize) {
@@ -4111,11 +4185,30 @@ impl Ui {
     fn toggle_theme(&self) {
         use crate::widget_data::{sample_local_probe, system};
         let previous = self.widgets.borrow().local.probe.clone();
+        // Flip what GlassDrift is showing, which is what the sun and moon say.
+        let light = theme::is_dark();
+        // A fixed Light or Dark appearance has to move along, or the click
+        // changes Windows and leaves GlassDrift as it was.
+        let fixed = self.settings.borrow().appearance != crate::settings::Appearance::System;
+        if fixed {
+            {
+                let mut settings = self.settings.borrow_mut();
+                settings.appearance = if light {
+                    crate::settings::Appearance::Light
+                } else {
+                    crate::settings::Appearance::Dark
+                };
+                theme::configure(settings.appearance, settings.glass_finish);
+            }
+            self.save();
+            self.update_studio();
+            self.update_tooltips();
+            self.rebuild_dock();
+        }
         // Registry writes and the WM_SETTINGCHANGE broadcast can stall on hung
         // windows, so they run off the UI thread.
         self.work(move || {
-            let light = system::read_light_theme().unwrap_or(true);
-            let written = system::write_light_theme(!light);
+            let written = system::write_light_theme(light);
             if written {
                 system::broadcast_theme_change();
             }
@@ -4836,6 +4929,7 @@ impl Ui {
                 self.quick_panel
                     .toggle_radio(quick_panel::Page::Bluetooth, !toggles.bluetooth);
             }
+            Some(QuickSpot::Theme) => self.toggle_theme(),
             Some(QuickSpot::WifiPage) => self.show_quick_panel(index, quick_panel::Page::Wifi),
             Some(QuickSpot::BluetoothPage) => {
                 self.show_quick_panel(index, quick_panel::Page::Bluetooth)
@@ -4907,6 +5001,56 @@ impl Ui {
             monitor.0 as isize,
             !self.reduced_motion(),
         );
+    }
+
+    fn toggle_launcher(&self) {
+        if self.launcher.visible() {
+            return self.launcher.hide();
+        }
+        // The click that took the focus away has already closed it.
+        if self.launcher.just_closed() {
+            return;
+        }
+        self.hide_preview();
+        self.studio.hide();
+        self.tray_flyout.hide();
+        self.quick_panel.hide();
+        let dock = self.active_dock();
+        self.launcher_dock.set(Some(dock.hwnd));
+        let layout = dock.layout.get();
+        let monitor = unsafe { MonitorFromWindow(dock.hwnd, MONITOR_DEFAULTTONEAREST) };
+        let work = monitor_info(monitor).map_or(dock.area.get(), |info| info.rcWork);
+        let settings = self.settings.borrow();
+        let material = crate::glass::Material {
+            scale: layout.scale,
+            contrast: settings.high_contrast || self.system_contrast.get(),
+            opacity: settings.opacity,
+            tint: settings.tint,
+        };
+        self.launcher.show(
+            &self.index.borrow(),
+            &settings.recent_apps,
+            layout,
+            work,
+            material,
+            !self.reduced_motion_with(&settings),
+        );
+    }
+
+    fn launcher_command(&self, command: launcher::Command) {
+        match command {
+            launcher::Command::Launch(app) => self.launch(app),
+            launcher::Command::Pin(app) => {
+                self.launcher.hide();
+                self.pin_app(app);
+            }
+            launcher::Command::DockSettings => self.show_studio(Page::Settings),
+            launcher::Command::Power(power) => {
+                if let Err(error) = run_power(power) {
+                    self.message("Could not do that", &error);
+                }
+            }
+        }
     }
 
     fn quick_command(&self, command: quick_panel::Command) {
@@ -5421,6 +5565,7 @@ impl Ui {
         freed |= self.resource_monitor.trim_if_hidden(now);
         freed |= self.media_panel.trim_if_hidden(now);
         freed |= self.quick_panel.trim_if_hidden(now);
+        freed |= self.launcher.trim_if_hidden(now);
         freed |= self.panel.trim_if_hidden(now);
         freed |= self.tray_flyout.trim_if_hidden(now);
         freed |= self.wallpaper_browser.trim_if_hidden(now);
@@ -5430,6 +5575,7 @@ impl Ui {
         let any_popup_visible = self.panel.open.get()
             || self.media_panel.visible()
             || self.quick_panel.visible()
+            || self.launcher.visible()
             || self.resource_monitor.visible()
             || self.tray_flyout.visible()
             || self.wallpaper_browser.visible()
@@ -5970,6 +6116,9 @@ impl Ui {
         if !visible && self.quick_dock.get() == Some(dock.hwnd) {
             self.quick_panel.hide();
         }
+        if !visible && self.launcher_dock.get() == Some(dock.hwnd) {
+            self.launcher.hide();
+        }
         if visible == unsafe { IsWindowVisible(dock.hwnd).as_bool() } {
             return;
         }
@@ -6005,7 +6154,10 @@ impl Ui {
                 self.hover_dock.set(None);
                 self.hide_preview();
             }
-            dock.visual.borrow_mut().hover = None;
+            {
+                let mut visual = dock.visual.borrow_mut();
+                (visual.hover, visual.pointer) = (None, None);
+            }
             {
                 let mut tracker = dock.idle.get();
                 tracker.mark_hidden(Instant::now());
@@ -6044,6 +6196,7 @@ impl Ui {
                     || (self.tray_flyout.visible() && self.tray_dock.get() == Some(dock.hwnd))
                     || (self.media_panel.visible() && self.media_dock.get() == Some(dock.hwnd))
                     || (self.quick_panel.visible() && self.quick_dock.get() == Some(dock.hwnd))
+                    || (self.launcher.visible() && self.launcher_dock.get() == Some(dock.hwnd))
                     || (self.hover_dock.get() == Some(dock.hwnd)
                         && self
                             .preview
@@ -6659,7 +6812,8 @@ unsafe extern "system" fn dock_proc(
                     return LRESULT(0);
                 }
                 if let Some(dock) = app.dock_for(hwnd) {
-                    dock.visual.borrow_mut().hover = None;
+                    let mut visual = dock.visual.borrow_mut();
+                    (visual.hover, visual.pointer) = (None, None);
                 }
                 if app.hover_dock.get() == Some(hwnd) {
                     app.hover_dock.set(None);
@@ -6748,7 +6902,8 @@ unsafe extern "system" fn dock_proc(
                 }
             }
             message if message == crate::clipboard::UPDATE_MESSAGE => app.capture_clipboard(),
-            WM_TIMER if wparam.0 == ANIMATION => {
+            FRAME => {
+                app.pacer.arrived();
                 crate::perf::record_timer(crate::perf::TimerKind::DockAnimate);
                 app.animate();
             }
@@ -7013,6 +7168,87 @@ unsafe extern "system" fn media_panel_proc(
         return LRESULT(0);
     }
     unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+}
+
+fn run_power(power: launcher::Power) -> std::result::Result<(), String> {
+    use launcher::Power;
+    use std::os::windows::process::CommandExt;
+    use windows::Win32::System::Power::SetSuspendState;
+    use windows::Win32::System::Shutdown::LockWorkStation;
+    let shutdown = |arguments: &[&str]| {
+        let folder = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+        std::process::Command::new(std::path::Path::new(&folder).join("System32\\shutdown.exe"))
+            .args(arguments)
+            // No console window flashes up.
+            .creation_flags(0x0800_0000)
+            .spawn()
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    };
+    match power {
+        Power::Lock => unsafe { LockWorkStation() }.map_err(|error| error.to_string()),
+        Power::Sleep => {
+            if unsafe { SetSuspendState(false, false, false) } {
+                Ok(())
+            } else {
+                Err("Windows did not let the PC sleep.".to_owned())
+            }
+        }
+        Power::SignOut => shutdown(&["/l"]),
+        Power::Restart => shutdown(&["/r", "/t", "0"]),
+        Power::Shutdown => shutdown(&["/s", "/t", "0"]),
+    }
+}
+
+unsafe extern "system" fn launcher_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if let Some(app) = state() {
+        let panel = &app.launcher;
+        match msg {
+            launcher::ICONS => panel.take_icons(),
+            WM_ACTIVATE if wp.0 & 0xffff == WA_INACTIVE as usize => panel.hide(),
+            WM_CLOSE => panel.hide(),
+            WM_TIMER if wp.0 == launcher::GLASS_TIMER => panel.refresh_glass(),
+            WM_TIMER if wp.0 == launcher::ANIMATE_TIMER => panel.animation_frame(),
+            WM_MOUSEMOVE => {
+                let mut track = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                unsafe {
+                    let _ = TrackMouseEvent(&mut track);
+                }
+                panel.hover(Some(point(lp)));
+            }
+            WM_MOUSELEAVE => panel.hover(None),
+            WM_LBUTTONDOWN => panel.press(point(lp)),
+            WM_LBUTTONUP => {
+                if let Some(command) = panel.release(point(lp)) {
+                    app.launcher_command(command);
+                }
+            }
+            WM_RBUTTONUP => {
+                if let Some(command) = panel.pin(point(lp)) {
+                    app.launcher_command(command);
+                }
+            }
+            WM_MOUSEWHEEL => panel.wheel((wp.0 >> 16) as u16 as i16),
+            WM_CHAR => panel.character(wp.0 as u16),
+            WM_KEYDOWN => {
+                let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+                if let Some(command) = panel.key(wp.0 as u16, shift) {
+                    app.launcher_command(command);
+                }
+            }
+            WM_PAINT => panel.paint(),
+            WM_ERASEBKGND => return LRESULT(1),
+            _ => return unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+        }
+        LRESULT(0)
+    } else {
+        unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+    }
 }
 
 unsafe extern "system" fn quick_panel_proc(
@@ -7566,6 +7802,47 @@ pub(crate) fn edit_menu(edit: HWND, lparam: LPARAM) -> bool {
         SendMessageW(edit, message, Some(wparam), Some(lparam));
     }
     true
+}
+
+/// Wakes the dock once per screen refresh while something moves. A window timer
+/// only ticks every 15.6 ms or so and drifts against the display, which shows
+/// as stutter.
+struct Pacer {
+    wake: std::sync::mpsc::Sender<()>,
+    waiting: Cell<bool>,
+}
+
+impl Pacer {
+    fn new(dock: HWND) -> Self {
+        let (wake, woken) = std::sync::mpsc::channel();
+        let dock = dock.0 as isize;
+        std::thread::spawn(move || {
+            // Ends when the sender goes away with the app.
+            while woken.recv().is_ok() {
+                unsafe {
+                    if windows::Win32::Graphics::Dwm::DwmFlush().is_err() {
+                        std::thread::sleep(std::time::Duration::from_millis(8));
+                    }
+                    let dock = HWND(dock as *mut _);
+                    let _ = PostMessageW(Some(dock), FRAME, WPARAM(0), LPARAM(0));
+                }
+            }
+        });
+        Self {
+            wake,
+            waiting: Cell::new(false),
+        }
+    }
+
+    fn next_frame(&self) {
+        if !self.waiting.replace(true) {
+            let _ = self.wake.send(());
+        }
+    }
+
+    fn arrived(&self) {
+        self.waiting.set(false);
+    }
 }
 
 #[cfg(test)]

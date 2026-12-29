@@ -1735,7 +1735,7 @@ impl CalendarPaint {
             if center {
                 flags |= DT_CENTER;
             }
-            DrawTextW(self.dc, &mut content[..length], &mut bounds, flags);
+            crate::theme::draw_text(self.dc, &mut content[..length], &mut bounds, flags);
             SelectObject(self.dc, old);
             let _ = DeleteObject(font.into());
         }
@@ -1843,7 +1843,7 @@ impl CalendarPaint {
             let old = SelectObject(self.dc, font.into());
             SetBkMode(self.dc, TRANSPARENT);
             SetTextColor(self.dc, color);
-            DrawTextW(
+            crate::theme::draw_text(
                 self.dc,
                 &mut content[..length],
                 &mut bounds,
