@@ -1,5 +1,49 @@
 # GlassDrift changelog
 
+## v0.4.0
+
+### Compatibility, icons and AI Limits
+
+- Improved Windows 10 compatibility across themes, tray flyout, previews, launcher, calendar, media player, quick settings and resource monitor.
+- Updated icons for apps and files.
+- Added switchable provider display for AI Limits (Claude, Codex and Gemini).
+
+### Dock, search and widgets
+
+- Raised the dock pin limit from 8 to 20 so you can pin more apps and widgets together.
+- Added a subtle `· Sample` suffix to dock tooltips for widgets showing placeholder readings.
+- Added configurable custom World Clocks (`LABEL=Windows Time Zone`, up to 3) and custom Search Shortcuts (`key=https://...{query}`), editable from Settings Studio under **Backup & Shortcuts**.
+- Expanded web address detection in search to recognize `localhost[:port]` and additional TLDs, reused shared URL encoding, and removed a leftover calculator alias.
+
+### Power-user polish and docs
+
+- Added **Export settings…** and **Import settings…** under **Backup & Shortcuts** (atomically saved, strictly validated on import, and excluding DPAPI-encrypted `credentials.json`).
+- Added configurable global hotkey modes (`Ctrl+Alt`, `Ctrl+Alt+Shift` or `Off`) for To-do (`T`) and Notes (`N`).
+- Added **Clear clipboard history** under **Backup & Shortcuts** and `Ctrl+P` pin/unpin support for snippets in `clips:` search (up to 10 pinned items, encrypted on disk, left out of exports and preserved across history clears).
+- Updated credential storage documentation in `README.md` and `src/credentials.rs` to match the DPAPI-encrypted `%LOCALAPPDATA%\GlassDrift OSS\credentials.json` store.
+- Added a `composition-probe` build check to Windows CI.
+
+### More from Smooth
+
+- **Lyrics** in the now playing panel, line by line in time with the song. Off until you press the lyrics button; then the song's title and artist are sent to lrclib.net.
+- **QR codes**: `qr text` in search, or the extra result under a typed web address.
+- **Dock on any edge** of the screen (right-click the dock). Upright, widgets take their smallest size.
+- **Alt+Tab** with live pictures of every window. Turn it off from the dock's right-click menu.
+- **Hibernate** in the launcher's power menu.
+- **Windows tools** in search, such as Device Manager and Registry Editor.
+- **End a program** from the resource monitor, or with `kill name` in search.
+- **Drag a file onto an app** on the dock to open it there.
+- **Type to filter** in Alt+Tab.
+- **Run as administrator** from search (Ctrl+Shift+Enter or right-click).
+- **Badges and progress** on the dock's apps. Off until turned on in the dock's right-click menu.
+- **Caps Lock, Num Lock and finished-download notices**, off until turned on there.
+- **Copy text after a screenshot**: a notice to click after Win+Shift+S or Print Screen. Off until turned on in the dock's right-click menu.
+- **Forget a saved Wi-Fi network** by right-clicking it.
+- **Search in settings**.
+- **Copy text from a picture**: select an area of the screen or choose an image file. Windows reads it on the computer.
+
+[Compare v0.3.3 with v0.4.0](https://github.com/Rajsitaula/glassdrift-oss/compare/v0.3.3...v0.4.0)
+
 ## v0.3.3
 
 ### Launcher

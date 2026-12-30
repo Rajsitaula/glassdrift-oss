@@ -11,7 +11,7 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::core::PCWSTR;
 
-pub const MAX_PINS: usize = 8;
+pub const MAX_PINS: usize = 20;
 pub const DOCK_SIZE_RANGE: std::ops::RangeInclusive<u8> = 75..=160;
 const VERSION: u32 = 2;
 
@@ -31,6 +31,26 @@ pub enum GlassFinish {
     Solid,
 }
 
+fn yes() -> bool {
+    true
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DockEdge {
+    #[default]
+    Bottom,
+    Top,
+    Left,
+    Right,
+}
+
+impl DockEdge {
+    /// Whether the dock stands as a column.
+    pub fn upright(self) -> bool {
+        matches!(self, Self::Left | Self::Right)
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(default)]
 pub struct Settings {
@@ -42,6 +62,8 @@ pub struct Settings {
     pub pins: Vec<App>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub widget_sizes: BTreeMap<String, WidgetSize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ai_limits_providers: Vec<crate::ai_usage::AiProvider>,
     pub media_visualizer: Visualizer,
     pub media_visualizer_appearance: crate::widgets::VisualizerAppearance,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -88,9 +110,97 @@ pub struct Settings {
     pub notes: crate::widget_data::productivity::NotesState,
     pub calendar_events: Vec<crate::agenda::Entry>,
     pub calendar_feeds: Vec<crate::agenda::Feed>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub world_clocks: Vec<WorldClock>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub search_shortcuts: BTreeMap<String, String>,
+    #[serde(default)]
+    pub todo_hotkey: HotkeyMode,
+    #[serde(default)]
+    pub notes_hotkey: HotkeyMode,
+    /// Copied text, so it is stored encrypted for this Windows user only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty", with = "sealed")]
+    pub pinned_clips: Vec<String>,
+    /// Whether the player asks LRCLIB for the words of the song.
+    #[serde(default)]
+    pub lyrics: bool,
+    /// The side of the screen the dock stands on.
+    #[serde(default)]
+    pub dock_edge: DockEdge,
+    /// Whether Alt+Tab opens GlassDrift's window switcher.
+    #[serde(default = "yes")]
+    pub alt_tab: bool,
+    /// Short notices for Caps Lock and finished downloads.
+    #[serde(default)]
+    pub notices: bool,
+    /// Offer to copy the words of a screenshot after it is taken.
+    #[serde(default)]
+    pub snip_text: bool,
+    /// Unread counts and progress bars on the dock's apps.
+    #[serde(default)]
+    pub badges: bool,
     pub shortcut: Shortcut,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quick_access_position: Option<[i32; 2]>,
+}
+
+/// DPAPI for text that must not lie on disk as typed.
+mod sealed {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, ser::Error};
+
+    pub fn serialize<S: Serializer>(texts: &[String], to: S) -> Result<S::Ok, S::Error> {
+        texts
+            .iter()
+            .map(|text| crate::agenda::protect(text.as_bytes(), false))
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| S::Error::custom("Windows could not encrypt a pinned clip"))?
+            .serialize(to)
+    }
+
+    /// Entries Windows cannot open, such as another user's, are left out.
+    pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<Vec<String>, D::Error> {
+        Ok(Vec::<Vec<u8>>::deserialize(from)?
+            .iter()
+            .filter_map(|bytes| crate::agenda::protect(bytes, true))
+            .filter_map(|bytes| String::from_utf8(bytes).ok())
+            .collect())
+    }
+}
+
+/// Keybinding mode for the global To-do (`T`) and Notes (`N`) shortcuts.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub enum HotkeyMode {
+    #[default]
+    CtrlAlt,
+    CtrlAltShift,
+    Disabled,
+}
+
+impl HotkeyMode {
+    pub fn next(self) -> Self {
+        match self {
+            Self::CtrlAlt => Self::CtrlAltShift,
+            Self::CtrlAltShift => Self::Disabled,
+            Self::Disabled => Self::CtrlAlt,
+        }
+    }
+
+    pub fn label(self, key: char) -> String {
+        match self {
+            Self::CtrlAlt => format!("Ctrl+Alt+{key}"),
+            Self::CtrlAltShift => format!("Ctrl+Alt+Shift+{key}"),
+            Self::Disabled => "Off".into(),
+        }
+    }
+}
+
+/// Custom entry for the World Clocks widget (up to 3 slots).
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct WorldClock {
+    /// Short label shown under the clock face (e.g. `NYC`, `SFO`, `KTM`).
+    pub label: String,
+    /// Windows dynamic time zone key name (e.g. `Eastern Standard Time`).
+    pub timezone: String,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
@@ -110,6 +220,7 @@ impl Default for Settings {
             accent: String::new(),
             pins: crate::apps::default_pins(),
             widget_sizes: BTreeMap::new(),
+            ai_limits_providers: Vec::new(),
             media_visualizer: Visualizer::default(),
             media_visualizer_appearance: Default::default(),
             social_accounts: BTreeMap::new(),
@@ -141,6 +252,17 @@ impl Default for Settings {
             notes: Default::default(),
             calendar_events: Vec::new(),
             calendar_feeds: Vec::new(),
+            world_clocks: Vec::new(),
+            search_shortcuts: BTreeMap::new(),
+            todo_hotkey: HotkeyMode::default(),
+            notes_hotkey: HotkeyMode::default(),
+            pinned_clips: Vec::new(),
+            lyrics: false,
+            dock_edge: DockEdge::Bottom,
+            alt_tab: true,
+            notices: false,
+            snip_text: false,
+            badges: false,
             shortcut: Shortcut::default(),
             quick_access_position: None,
         }
@@ -198,6 +320,10 @@ impl Settings {
         settings.destinations.truncate(40);
         settings.todos.items.truncate(100);
         settings.notes.entries.truncate(20);
+        settings.world_clocks.truncate(3);
+        settings
+            .pinned_clips
+            .truncate(crate::clipboard::MAX_PINNED_CLIPS);
         settings.opacity = settings.opacity.clamp(65, 100);
         settings.tint = settings.tint.min(100);
         settings.icon_size = settings.icon_size.clamp(23, 34);
@@ -207,6 +333,23 @@ impl Settings {
         settings.dock_width = settings.dock_width.map(|width| width.clamp(1.0, 100.0));
         settings.pins.retain(|pin| !matches!(&pin.target, crate::apps::Target::Action(id) if id == "glassdrift:widget:clock"));
         Ok(settings)
+    }
+
+    /// Exports preferences to a JSON file atomically, without API keys or
+    /// pinned clips.
+    pub fn export_to(&self, path: &Path) -> io::Result<()> {
+        let mut copy: Self = serde_json::from_value(serde_json::to_value(self)?)?;
+        copy.pinned_clips.clear();
+        copy.save(path)
+    }
+
+    /// Strictly reads, validates, and migrates a settings JSON file for import.
+    /// Unlike `load()`, malformed files return an error instead of falling back to defaults.
+    pub fn import_from(path: &Path) -> io::Result<Self> {
+        let contents = fs::read(path)?;
+        let _: Self = serde_json::from_slice(&contents)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        Self::load(path)
     }
 
     pub fn remember(&mut self, app: &App) {
@@ -235,6 +378,29 @@ impl Settings {
         } else {
             self.widget_sizes.insert(widget.uri().into(), size);
         }
+    }
+
+    pub fn ai_limits_providers(&self) -> Vec<crate::ai_usage::AiProvider> {
+        crate::ai_usage::normalize_providers(&self.ai_limits_providers)
+    }
+
+    pub fn toggle_ai_limits_provider(&mut self, provider: crate::ai_usage::AiProvider) -> bool {
+        let mut active = self.ai_limits_providers();
+        if let Some(pos) = active.iter().position(|&item| item == provider) {
+            if active.len() <= 1 {
+                return false;
+            }
+            active.remove(pos);
+        } else {
+            active.push(provider);
+            active.sort();
+        }
+        self.ai_limits_providers = if active == crate::ai_usage::AiProvider::DEFAULT {
+            Vec::new()
+        } else {
+            active
+        };
+        true
     }
 
     pub fn dock_slot_width(&self, app: &App) -> f32 {
@@ -545,6 +711,81 @@ mod tests {
         assert_eq!(loaded.icon_size, 34);
         assert_eq!(loaded.dock_size, 160);
         assert_eq!(loaded.dock_width, Some(100.0));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ai_limits_providers_toggle_and_round_trip() {
+        use crate::ai_usage::AiProvider;
+
+        let mut settings = Settings::default();
+        assert_eq!(settings.ai_limits_providers(), AiProvider::DEFAULT.to_vec());
+
+        let json_default = serde_json::to_string(&settings).unwrap();
+        assert!(!json_default.contains("ai_limits_providers"));
+
+        assert!(settings.toggle_ai_limits_provider(AiProvider::Codex));
+        assert_eq!(
+            settings.ai_limits_providers(),
+            vec![AiProvider::Claude, AiProvider::Gemini]
+        );
+
+        let (dir, path) = temp_settings_path("ai-providers");
+        settings.save(&path).unwrap();
+        let reloaded = Settings::load(&path).unwrap();
+        assert_eq!(
+            reloaded.ai_limits_providers(),
+            vec![AiProvider::Claude, AiProvider::Gemini]
+        );
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(settings.toggle_ai_limits_provider(AiProvider::Claude));
+        assert_eq!(settings.ai_limits_providers(), vec![AiProvider::Gemini]);
+        assert!(!settings.toggle_ai_limits_provider(AiProvider::Gemini));
+        assert_eq!(settings.ai_limits_providers(), vec![AiProvider::Gemini]);
+
+        assert!(settings.toggle_ai_limits_provider(AiProvider::Codex));
+        assert!(settings.toggle_ai_limits_provider(AiProvider::Claude));
+        assert_eq!(settings.ai_limits_providers(), AiProvider::DEFAULT.to_vec());
+        assert!(settings.ai_limits_providers.is_empty());
+    }
+
+    #[test]
+    fn export_import_validates_and_preserves_power_user_fields() {
+        let (dir, path) = temp_settings_path("export-import");
+        let mut settings = Settings {
+            todo_hotkey: HotkeyMode::CtrlAltShift,
+            notes_hotkey: HotkeyMode::Disabled,
+            pinned_clips: vec!["pinned one".into(), "pinned two".into()],
+            ..Default::default()
+        };
+        settings
+            .search_shortcuts
+            .insert("ddg".into(), "https://duckduckgo.com/?q={query}".into());
+        settings.world_clocks.push(WorldClock {
+            label: "NYC".into(),
+            timezone: "Eastern Standard Time".into(),
+        });
+
+        settings.export_to(&path).unwrap();
+        let imported = Settings::import_from(&path).unwrap();
+        assert_eq!(imported.todo_hotkey, HotkeyMode::CtrlAltShift);
+        assert_eq!(imported.notes_hotkey, HotkeyMode::Disabled);
+        assert!(imported.pinned_clips.is_empty());
+
+        settings.save(&path).unwrap();
+        assert!(!fs::read_to_string(&path).unwrap().contains("pinned one"));
+        assert_eq!(
+            Settings::load(&path).unwrap().pinned_clips,
+            settings.pinned_clips
+        );
+        assert_eq!(imported.search_shortcuts, settings.search_shortcuts);
+        assert_eq!(imported.world_clocks, settings.world_clocks);
+
+        let bad_path = dir.join("invalid.json");
+        fs::write(&bad_path, b"{not json").unwrap();
+        assert!(Settings::import_from(&bad_path).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

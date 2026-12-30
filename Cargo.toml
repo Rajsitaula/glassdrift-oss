@@ -1,10 +1,10 @@
 [package]
 name = "glassdrift"
-version = "0.3.3"
+version = "0.4.0"
 edition = "2024"
 publish = false
 license = "GPL-3.0-only"
-description = "A native glass dock and keyboard launcher for Windows 11"
+description = "A native glass dock and keyboard launcher for Windows 10/11"
 
 [features]
 composition-probe = [
@@ -34,6 +34,8 @@ windows = { version = "0.61.3", features = [
     "Foundation_Collections",
     "Media_Control",
     "Storage_Streams",
+    "Graphics_Imaging",
+    "Media_Ocr",
     "Win32_Graphics_Imaging",
     "Win32_System_WinRT",
     "Networking_Connectivity",
@@ -65,6 +67,7 @@ windows = { version = "0.61.3", features = [
     "Win32_System_ProcessStatus",
     "Win32_System_Registry",
     "Win32_System_SystemInformation",
+    "Win32_System_Diagnostics_Debug",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_StationsAndDesktops",
     "Win32_System_RemoteDesktop",

@@ -2,6 +2,7 @@
 //! apps gathered into calm groups, or laid out as a grid or a list, with
 //! search by simply typing.
 
+use crate::settings::DockEdge;
 use crate::{
     apps::{self, App},
     dock::{Dib, Layout},
@@ -224,6 +225,7 @@ mod glyph {
     pub const BACK: char = '\u{E72B}';
     pub const LOCK: char = '\u{E72E}';
     pub const SLEEP: char = '\u{E708}';
+    pub const HIBERNATE: char = '\u{E823}';
     pub const RESTART: char = '\u{E72C}';
     pub const POWER: char = '\u{E7E8}';
     pub const SIGN_OUT: char = '\u{E77B}';
@@ -257,6 +259,7 @@ impl View {
 pub enum Power {
     Lock,
     Sleep,
+    Hibernate,
     SignOut,
     Restart,
     Shutdown,
@@ -641,10 +644,16 @@ impl Launcher {
         mut material: Material,
         motion: bool,
     ) {
+        // Above a bottom dock there is less height than the screen's.
+        let room = match layout.edge {
+            DockEdge::Bottom => layout.origin.y - work.top,
+            DockEdge::Top => work.bottom - layout.origin.y - layout.height,
+            DockEdge::Left | DockEdge::Right => work.bottom - work.top,
+        };
         let scale = layout
             .dpi_scale
             .min((work.right - work.left) as f32 / WIDTH as f32)
-            .min((layout.origin.y - work.top) as f32 / (HEIGHT + 16) as f32)
+            .min(room as f32 / (HEIGHT + 16) as f32)
             .max(0.5);
         self.scale.set(scale);
         let mut idle = self.idle.get();
@@ -659,9 +668,10 @@ impl Launcher {
         self.hover.set(None);
         self.pressed.set(None);
         material.scale = scale;
+        let (left, bottom, work) = layout.popup_bounds(0.0, work, self.px(10));
         self.placement.set(Some(Placement {
-            left: layout.origin.x,
-            bottom: layout.origin.y - self.px(10),
+            left,
+            bottom,
             work,
             material,
         }));
@@ -1297,24 +1307,7 @@ impl<'a> Page<'a> {
             *font
         } else {
             let font = if key.2 {
-                unsafe {
-                    CreateFontW(
-                        height,
-                        0,
-                        0,
-                        0,
-                        400,
-                        0,
-                        0,
-                        0,
-                        DEFAULT_CHARSET,
-                        OUT_DEFAULT_PRECIS,
-                        CLIP_DEFAULT_PRECIS,
-                        ANTIALIASED_QUALITY,
-                        0,
-                        w!("Segoe Fluent Icons"),
-                    )
-                }
+                theme::icon_font(height)
             } else {
                 theme::font(height, key.1)
             };
@@ -1597,6 +1590,7 @@ fn footer(model: &Model, page: &mut Page) {
         let choices = [
             (Power::Lock, glyph::LOCK, "Lock"),
             (Power::Sleep, glyph::SLEEP, "Sleep"),
+            (Power::Hibernate, glyph::HIBERNATE, "Hibernate"),
             (Power::SignOut, glyph::SIGN_OUT, "Sign out"),
             (Power::Restart, glyph::RESTART, "Restart"),
             (Power::Shutdown, glyph::POWER, "Shut down"),

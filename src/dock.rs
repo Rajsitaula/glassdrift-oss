@@ -1,5 +1,6 @@
 use crate::glass::{self, Material, Snapshot};
 use crate::icons::Icon;
+use crate::settings::DockEdge;
 use crate::widget_icons::{self, Icon as WidgetIcon};
 use crate::widget_tiles::{self, TileCanvas};
 use crate::widgets::{Widget, WidgetView};
@@ -48,6 +49,8 @@ pub enum ResizeEdge {
 }
 
 const STATUS_WIDTH: f32 = 168.0;
+/// The same items stacked, in a dock that stands upright.
+const STATUS_HEIGHT: f32 = 128.0;
 const BATTERY_WIDTH: f32 = 51.0;
 #[derive(Clone, Copy)]
 pub struct Layout {
@@ -56,6 +59,8 @@ pub struct Layout {
     pub height: i32,
     pub scale: f32,
     pub dpi_scale: f32,
+    /// The side of the screen the dock stands on.
+    pub edge: DockEdge,
     pub display_left: i32,
     pub display_width: i32,
     count: usize,
@@ -75,11 +80,86 @@ impl Layout {
         [pinned, recent]: [usize; 2],
         battery: bool,
     ) -> Self {
+        Self::row(
+            area,
+            dpi,
+            size,
+            width_percent,
+            pin_widths,
+            [pinned, recent],
+            battery,
+            STATUS_WIDTH,
+        )
+    }
+
+    /// The dock on any side of `area`. An upright one is a row turned on its
+    /// side, with every widget in its smallest form.
+    #[allow(clippy::too_many_arguments)]
+    pub fn on(
+        edge: DockEdge,
+        area: RECT,
+        dpi: u32,
+        size: u8,
+        width_percent: Option<f32>,
+        pin_widths: &[f32],
+        counts: [usize; 2],
+        battery: bool,
+    ) -> Self {
+        if !edge.upright() {
+            let mut layout = Self::new(area, dpi, size, width_percent, pin_widths, counts, battery);
+            if edge == DockEdge::Top {
+                layout.edge = edge;
+                layout.origin.y = area.top + (BOTTOM_MARGIN * layout.scale).round() as i32;
+            }
+            return layout;
+        }
+        let turned = RECT {
+            left: area.top,
+            top: area.left,
+            right: area.bottom,
+            bottom: area.right,
+        };
+        let squares = vec![APP_SLOT_WIDTH; pin_widths.len()];
+        let mut layout = Self::row(
+            turned,
+            dpi,
+            size,
+            width_percent,
+            &squares,
+            counts,
+            battery,
+            STATUS_HEIGHT,
+        );
+        layout.edge = edge;
+        std::mem::swap(&mut layout.width, &mut layout.height);
+        let margin = (BOTTOM_MARGIN * 0.5 * layout.scale).round() as i32;
+        layout.origin = POINT {
+            x: if edge == DockEdge::Left {
+                area.left + margin
+            } else {
+                area.right - layout.width - margin
+            },
+            y: area.top + (area.bottom - area.top - layout.height) / 2,
+        };
+        layout
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn row(
+        area: RECT,
+        dpi: u32,
+        size: u8,
+        width_percent: Option<f32>,
+        pin_widths: &[f32],
+        [pinned, recent]: [usize; 2],
+        battery: bool,
+        status: f32,
+    ) -> Self {
         let dpi_scale = dpi as f32 / 96.0;
         let scale = dpi_scale * f32::from(size) / 100.0;
         let display_width = area.right - area.left;
         let screen_dip = display_width as f32 / scale;
-        let status_width = STATUS_WIDTH + if battery { BATTERY_WIDTH } else { 0.0 };
+        let status_width = status + if battery { BATTERY_WIDTH } else { 0.0 };
         let count = pin_widths.len();
         let boundaries = [pinned, count.saturating_sub(recent), count];
         let gaps = boundaries
@@ -129,6 +209,7 @@ impl Layout {
             height,
             scale,
             dpi_scale,
+            edge: DockEdge::Bottom,
             display_left: area.left,
             display_width,
             count,
@@ -139,15 +220,151 @@ impl Layout {
         }
     }
 
+    pub fn upright(self) -> bool {
+        self.edge.upright()
+    }
+
+    /// The dock's length along its edge, in dock units.
+    pub fn length(self) -> f32 {
+        let pixels = if self.upright() {
+            self.height
+        } else {
+            self.width
+        };
+        pixels as f32 / self.scale
+    }
+
+    /// A point of the window as (along the dock, across it), in dock units.
+    pub fn split(self, point: POINT) -> [f32; 2] {
+        let [x, y] = [point.x, point.y].map(|v| v as f32 / self.scale);
+        if self.upright() { [y, x] } else { [x, y] }
+    }
+
+    /// The window point of a place along and across the dock.
+    fn join(self, along: f32, across: f32) -> [f32; 2] {
+        if self.upright() {
+            [across, along]
+        } else {
+            [along, across]
+        }
+    }
+
+    /// The box covering a stretch along the dock and across it.
+    fn span_box(self, [a, b]: [f32; 2], [c, d]: [f32; 2]) -> [f32; 4] {
+        let [left, top] = self.join(a, c);
+        let [right, bottom] = self.join(b, d);
+        [left, top, right, bottom]
+    }
+
+    /// The line down the middle of the icons. An upright dock leaves room for
+    /// the running marks on the side of the screen's edge.
+    fn cross(self) -> f32 {
+        match self.edge {
+            DockEdge::Left => 38.0,
+            DockEdge::Right => 34.0,
+            _ => 32.0,
+        }
+    }
+
+    /// The sideways middle of an item within the window.
+    pub fn x_of(self, item: Item) -> f32 {
+        if self.upright() {
+            self.cross()
+        } else {
+            self.center(item)
+        }
+    }
+
+    /// Where on the screen a place along the dock is.
+    pub fn screen_at(self, along: f32) -> i32 {
+        let origin = if self.upright() {
+            self.origin.y
+        } else {
+            self.origin.x
+        };
+        origin + (along * self.scale).round() as i32
+    }
+
+    /// The top left corner for a popup belonging to the item at `along`: clear
+    /// of the dock, on the side away from the screen's edge.
+    pub fn popup_at(self, along: f32, [width, height]: [i32; 2], gap: i32) -> POINT {
+        let at = self.screen_at(along);
+        let (x, y) = match self.edge {
+            DockEdge::Bottom => (at - width / 2, self.origin.y - height - gap),
+            DockEdge::Top => (at - width / 2, self.origin.y + self.height + gap),
+            DockEdge::Left => (self.origin.x + self.width + gap, at - height / 2),
+            DockEdge::Right => (self.origin.x - width - gap, at - height / 2),
+        };
+        POINT { x, y }
+    }
+
+    /// For windows that centre on a point, keep their bottom edge and are
+    /// pushed back into the work area: that point, that bottom and the area. The
+    /// area is cut back to clear the dock, which is what holds them beside it.
+    pub fn popup_bounds(self, along: f32, mut work: RECT, gap: i32) -> (i32, i32, RECT) {
+        let at = self.screen_at(along);
+        // Beside an upright dock the window hangs about level with its item.
+        let level = at + (240.0 * self.scale).round() as i32;
+        match self.edge {
+            DockEdge::Bottom => (at, self.origin.y - gap, work),
+            DockEdge::Top => {
+                work.top = (self.origin.y + self.height + gap).min(work.bottom - 1);
+                (at, work.top, work)
+            }
+            DockEdge::Left => {
+                work.left = (self.origin.x + self.width + gap).min(work.right - 1);
+                (work.left, level, work)
+            }
+            DockEdge::Right => {
+                work.right = (self.origin.x - gap).max(work.left + 1);
+                (work.right, level, work)
+            }
+        }
+    }
+
+    /// The dock's window stretched away from the screen's edge by `reach`.
+    pub fn reach_rect(self, reach: i32) -> RECT {
+        let mut rect = RECT {
+            left: self.origin.x,
+            top: self.origin.y,
+            right: self.origin.x + self.width,
+            bottom: self.origin.y + self.height,
+        };
+        match self.edge {
+            DockEdge::Bottom => rect.top -= reach,
+            DockEdge::Top => rect.bottom += reach,
+            DockEdge::Left => rect.right += reach,
+            DockEdge::Right => rect.left -= reach,
+        }
+        rect
+    }
+
+    /// The window area of an item, for its tooltip.
+    pub fn item_rect(self, item: Item) -> RECT {
+        let px = |value: f32| (value * self.scale).round() as i32;
+        let (center, half) = (self.center(item), self.item_half_width(item));
+        let [left, top, right, bottom] = self.span_box([center - half, center + half], [0.0, 72.0]);
+        RECT {
+            left: px(left),
+            top: px(top),
+            right: px(right).min(self.width),
+            bottom: px(bottom).min(self.height),
+        }
+    }
+
     pub fn resize_edge(self, point: POINT) -> Option<ResizeEdge> {
-        let x = point.x as f32 / self.scale;
-        let y = point.y as f32 / self.scale;
-        let width = self.width as f32 / self.scale;
-        if (1.0..=10.0).contains(&y) && (x - width * 0.5).abs() <= 22.0 {
+        let [along, across] = self.split(point);
+        let length = self.length();
+        // The grip for thickness is on the side away from the screen's edge.
+        let grip = match self.edge {
+            DockEdge::Bottom | DockEdge::Right => 1.0..=10.0,
+            DockEdge::Top | DockEdge::Left => 60.0..=69.0,
+        };
+        if grip.contains(&across) && (along - length * 0.5).abs() <= 22.0 {
             Some(ResizeEdge::Top)
-        } else if (20.0..=49.0).contains(&y) && (1.0..=10.0).contains(&x) {
+        } else if (20.0..=49.0).contains(&across) && (1.0..=10.0).contains(&along) {
             Some(ResizeEdge::Left)
-        } else if (20.0..=49.0).contains(&y) && (1.0..=10.0).contains(&(width - x)) {
+        } else if (20.0..=49.0).contains(&across) && (1.0..=10.0).contains(&(length - along)) {
             Some(ResizeEdge::Right)
         } else {
             None
@@ -158,7 +375,7 @@ impl Layout {
         if point.x < 0 || point.x >= self.width || point.y < 0 || point.y >= self.height {
             return None;
         }
-        let x = point.x as f32 / self.scale;
+        let [x, _] = self.split(point);
         Some(
             (0..pinned)
                 .find(|&i| x <= self.center(Item::Pin(i)))
@@ -172,15 +389,22 @@ impl Layout {
             Item::Pin(index) => index,
             Item::Search => self.count,
             Item::Battery => return self.status_start() - 25.0,
-            Item::Hidden => return self.status_start() + 19.0,
-            Item::Date => return self.status_start() + 73.0,
-            Item::Weather => return self.status_start() + 137.0,
+            Item::Hidden => return self.status_start() + if self.upright() { 18.0 } else { 19.0 },
+            Item::Date => return self.status_start() + if self.upright() { 60.0 } else { 73.0 },
+            Item::Weather => {
+                return self.status_start() + if self.upright() { 106.0 } else { 137.0 };
+            }
         };
         self.slot_centers[index]
     }
 
     fn status_start(self) -> f32 {
-        self.width as f32 / self.scale - LEFT - STATUS_WIDTH
+        let status = if self.upright() {
+            STATUS_HEIGHT
+        } else {
+            STATUS_WIDTH
+        };
+        self.length() - LEFT - status
     }
 
     pub fn item_half_width(self, item: Item) -> f32 {
@@ -188,6 +412,7 @@ impl Layout {
             Item::Brand => BRAND_WIDTH * 0.48,
             Item::Battery => 23.0,
             Item::Hidden => 16.0,
+            Item::Date | Item::Weather if self.upright() => 22.0,
             Item::Date => 35.0,
             Item::Weather => 27.0,
             Item::Pin(index) => self.slot_widths[index] * 0.48,
@@ -211,8 +436,7 @@ impl Layout {
     }
 
     pub fn pin_insertion(self, point: POINT, pinned: usize) -> Option<usize> {
-        let x = point.x as f32 / self.scale;
-        let y = point.y as f32 / self.scale;
+        let [x, y] = self.split(point);
         let end = if pinned > 0 {
             self.marker_x(pinned) + 4.0
         } else {
@@ -254,8 +478,7 @@ impl Layout {
     }
 
     pub fn hit(self, point: POINT, visual: &Visual) -> Option<Item> {
-        let x = point.x as f32 / self.scale;
-        let y = point.y as f32 / self.scale;
+        let [x, y] = self.split(point);
         // Against where items rest, never where the animation has them: an icon
         // that moved away from the pointer would drop its own hover and flicker.
         self.items().find(|item| {
@@ -270,10 +493,15 @@ impl Layout {
     }
 
     fn badge_center(self, index: usize) -> [f32; 2] {
-        [
-            self.center(Item::Pin(index)) + (self.slot_widths[index] * 0.5 - 8.0).max(0.0),
-            12.0,
-        ]
+        let center = self.center(Item::Pin(index));
+        if self.upright() {
+            [self.cross() + 18.0, center - 16.0]
+        } else {
+            [
+                center + (self.slot_widths[index] * 0.5 - 8.0).max(0.0),
+                12.0,
+            ]
+        }
     }
 
     pub fn remove_at(self, point: POINT) -> Option<usize> {
@@ -287,6 +515,7 @@ impl Layout {
 
     pub fn hash_into(&self, hasher: &mut impl std::hash::Hasher) {
         use std::hash::Hash;
+        self.edge.hash(hasher);
         self.origin.x.hash(hasher);
         self.origin.y.hash(hasher);
         self.width.hash(hasher);
@@ -306,6 +535,8 @@ impl Layout {
 }
 
 pub struct Visual {
+    /// Badges and progress, one for each pin that has any.
+    pub marks: Vec<crate::badges::Mark>,
     pub hover: Option<Item>,
     pub pressed: Option<Item>,
     pub focus: Option<Item>,
@@ -327,6 +558,7 @@ pub struct Visual {
 impl Default for Visual {
     fn default() -> Self {
         Self {
+            marks: Vec::new(),
             hover: None,
             pressed: None,
             focus: None,
@@ -481,6 +713,7 @@ impl Visual {
     }
 
     pub fn hash_into(&self, hasher: &mut impl std::hash::Hasher) {
+        std::hash::Hash::hash(&self.marks, hasher);
         use std::hash::Hash;
         self.hover.hash(hasher);
         self.pressed.hash(hasher);
@@ -710,26 +943,45 @@ impl Renderer {
             weight: 600,
         };
         canvas.pixels.fill(0);
-        let width = layout.width as f32 / layout.scale;
-        let bounds = [1.0, 1.0, width - 1.0, 69.0];
+        let length = layout.length();
+        let bounds = layout.span_box([1.0, length - 1.0], [1.0, 69.0]);
         lay_glass(&mut self.glass, &mut canvas, &frame, bounds);
         let date = layout.center(Item::Date);
         let weather = layout.center(Item::Weather);
         let [top, bottom] = card_span(frame.icon_size);
-        canvas.card(
-            [date - 35.0, top, weather + 27.0, bottom],
-            frame.material.contrast,
-        );
+        let cross = layout.cross();
         let skin = crate::theme::skin();
-        let seam = date + 36.5;
-        canvas.round([seam, 21.0, seam + 0.6, 47.0], 0.3, skin.line, 68);
-        let brand_divider = LEFT + BRAND_WIDTH + 3.5;
-        canvas.round(
-            [brand_divider - 0.45, 18.0, brand_divider + 0.45, 52.0],
-            0.45,
-            skin.line,
-            108,
-        );
+        // Lines across the dock, at a place along it.
+        let across = if layout.upright() {
+            cross - 17.0..cross + 17.0
+        } else {
+            18.0..52.0
+        };
+        let divider = |canvas: &mut Canvas<'_>, at: f32, opacity| {
+            let line = layout.span_box([at - 0.45, at + 0.45], [across.start, across.end]);
+            canvas.round(line, 0.45, skin.line, opacity);
+        };
+        if layout.upright() {
+            canvas.card(
+                [cross - 29.0, date - 22.0, cross + 29.0, weather + 22.0],
+                frame.material.contrast,
+            );
+            let seam = date + 22.0;
+            canvas.round(
+                [cross - 13.0, seam, cross + 13.0, seam + 0.6],
+                0.3,
+                skin.line,
+                68,
+            );
+        } else {
+            canvas.card(
+                [date - 35.0, top, weather + 27.0, bottom],
+                frame.material.contrast,
+            );
+            let seam = date + 36.5;
+            canvas.round([seam, 21.0, seam + 0.6, 47.0], 0.3, skin.line, 68);
+        }
+        divider(&mut canvas, LEFT + BRAND_WIDTH + 3.5, 108);
         let mut previous = 0;
         for boundary in layout.boundaries {
             if boundary <= previous {
@@ -737,7 +989,7 @@ impl Renderer {
             }
             let x = layout.marker_x(boundary) + 3.5;
             let opacity = if boundary == layout.count { 108 } else { 58 };
-            canvas.round([x - 0.45, 18.0, x + 0.45, 52.0], 0.45, skin.line, opacity);
+            divider(&mut canvas, x, opacity);
             previous = boundary;
         }
 
@@ -753,12 +1005,39 @@ impl Renderer {
         }
         if let Some(insertion) = frame.visual.insertion {
             let x = layout.marker_x(insertion);
-            canvas.round([x - 1.2, 11.0, x + 1.2, 57.0], 1.2, skin.accent, 245);
+            let reach = if layout.upright() {
+                [cross - 23.0, cross + 23.0]
+            } else {
+                [11.0, 57.0]
+            };
+            canvas.round(
+                layout.span_box([x - 1.2, x + 1.2], reach),
+                1.2,
+                skin.accent,
+                245,
+            );
         }
-        let grip = width * 0.5;
-        canvas.round([grip - 13.0, 4.5, grip + 13.0, 7.5], 1.5, skin.line, 140);
-        for x in [5.5, width - 5.5] {
-            canvas.round([x - 1.5, 25.0, x + 1.5, 44.0], 1.5, skin.line, 140);
+        // The thickness grip is on the side away from the screen's edge.
+        let (at, ends) = match layout.edge {
+            DockEdge::Bottom => (4.5, [25.0, 44.0]),
+            DockEdge::Top => (62.5, [25.0, 44.0]),
+            DockEdge::Left => (64.5, [cross - 10.0, cross + 10.0]),
+            DockEdge::Right => (3.0, [cross - 10.0, cross + 10.0]),
+        };
+        let middle = length * 0.5;
+        canvas.round(
+            layout.span_box([middle - 13.0, middle + 13.0], [at, at + 3.0]),
+            1.5,
+            skin.line,
+            140,
+        );
+        for x in [5.5, length - 5.5] {
+            canvas.round(
+                layout.span_box([x - 1.5, x + 1.5], ends),
+                1.5,
+                skin.line,
+                140,
+            );
         }
         if frame.editing {
             for index in 0..frame.items.len() {
@@ -918,7 +1197,7 @@ impl Canvas<'_> {
     fn item(&mut self, item: Item, frame: &Frame<'_>) {
         let lift = frame.visual.lift(item);
         let near = frame.visual.magnify(self.layout, item);
-        let center_x = self.layout.center(item)
+        let along = self.layout.center(item)
             + frame.visual.offset(item)
             + frame.visual.sway(self.layout, item);
         let sink = if frame.visual.pressed == Some(item) {
@@ -926,13 +1205,20 @@ impl Canvas<'_> {
         } else {
             0.0
         };
-        let center_y = 32.0 + sink;
+        let upright = self.layout.upright();
+        let [center_x, center_y] = if upright {
+            [self.layout.cross(), along + sink]
+        } else {
+            [along, 32.0 + sink]
+        };
+        // How far a growing icon moves to stay on the line it rests on.
+        let anchor = if upright { 0.0 } else { 1.0 };
         match item {
             Item::Brand => {
                 let resting = (f32::from(frame.icon_size) + 6.0).clamp(20.0, BRAND_WIDTH - 4.0);
                 let diameter = resting + near * MAGNIFY * 0.7;
                 // Magnified icons stand on the line they rest on and grow upwards.
-                let center_y = center_y + (resting - diameter) * 0.5;
+                let center_y = center_y + anchor * (resting - diameter) * 0.5;
                 // Rasterize once at a fixed crisp cache size per scale so hover animations
                 // scale smoothly via bilinear sampling without churning the SVG raster cache.
                 let base_px = ((BRAND_WIDTH - 2.0) * self.layout.scale).round().max(32.0) as i32;
@@ -940,7 +1226,7 @@ impl Canvas<'_> {
                     widget_icons::pixels(WidgetIcon::GlassDrift, base_px, crate::theme::skin().ink)
                 {
                     let side = base_px as usize;
-                    if !frame.material.contrast {
+                    if !frame.material.contrast && !upright {
                         self.reflect_pixels(
                             &pixels,
                             side,
@@ -954,7 +1240,7 @@ impl Canvas<'_> {
                 }
             }
             Item::Battery | Item::Hidden | Item::Date | Item::Weather => {
-                self.status_item(item, center_x, frame)
+                self.status_item(item, [center_x, center_y], frame)
             }
             Item::Pin(index) => {
                 let Some(entry) = frame.items.get(index) else {
@@ -967,9 +1253,9 @@ impl Canvas<'_> {
                         .min(self.layout.slot_widths[index] - 5.0)
                         .max(1.0);
                     let diameter = resting * (1.0 + near * MAGNIFY / 39.0);
-                    let center_y = center_y + (resting - diameter) * 0.5;
+                    let center_y = center_y + anchor * (resting - diameter) * 0.5;
                     let light_tile = needs_light_icon_backing(icon);
-                    if !frame.material.contrast && !light_tile {
+                    if !frame.material.contrast && !light_tile && !upright {
                         self.reflection(icon, center_x, center_y + diameter * 0.43, diameter);
                     }
                     let icon_diameter = if light_tile {
@@ -1002,34 +1288,18 @@ impl Canvas<'_> {
                     };
                     self.icon(icon, center_x, center_y, icon_diameter);
                 }
+                if let Some(mark) = frame.visual.marks.get(index) {
+                    self.badge_and_bar(mark, center_x, center_y);
+                }
+                let skin = crate::theme::skin();
                 match entry.indicator {
                     Indicator::Active => {
-                        self.round(
-                            [center_x - 8.5, 59.0, center_x + 8.5, 62.0],
-                            1.5,
-                            crate::theme::skin().surface,
-                            240,
-                        );
-                        self.round(
-                            [center_x - 7.0, 59.7, center_x + 7.0, 61.3],
-                            0.8,
-                            crate::theme::skin().accent,
-                            255,
-                        );
+                        self.mark_bar(along, 8.5, 3.0, skin.surface, 240);
+                        self.mark_bar(along, 7.0, 1.6, skin.accent, 255);
                     }
                     Indicator::Running => {
-                        self.round(
-                            [center_x - 2.4, 58.3, center_x + 2.4, 63.1],
-                            2.4,
-                            crate::theme::skin().surface,
-                            230,
-                        );
-                        self.round(
-                            [center_x - 1.45, 59.25, center_x + 1.45, 62.15],
-                            1.45,
-                            crate::theme::skin().ink,
-                            255,
-                        );
+                        self.mark_bar(along, 2.4, 4.8, skin.surface, 230);
+                        self.mark_bar(along, 1.45, 2.9, skin.ink, 255);
                     }
                     Indicator::Hidden => {}
                 }
@@ -1047,18 +1317,22 @@ impl Canvas<'_> {
                     [center_x + 8.5 * grow, center_y + 8.5 * grow],
                 );
                 if frame.panel_open {
-                    self.round(
-                        [center_x - 6.0, 59.0, center_x + 6.0, 61.0],
-                        1.0,
-                        crate::theme::skin().accent,
-                        255,
-                    );
+                    self.mark_bar(along, 6.0, 2.0, crate::theme::skin().accent, 255);
                 }
             }
         }
         if frame.visual.focus == Some(item) {
             let width = self.layout.item_half_width(item).max(2.0) - 1.0;
-            let outline = [center_x - width, 7.0, center_x + width, 54.0];
+            let outline = if upright {
+                [
+                    center_x - 25.0,
+                    center_y - width,
+                    center_x + 25.0,
+                    center_y + width,
+                ]
+            } else {
+                [center_x - width, 7.0, center_x + width, 54.0]
+            };
             self.shape(outline, |p| {
                 (
                     crate::theme::skin().ink,
@@ -1067,6 +1341,57 @@ impl Canvas<'_> {
                 )
             });
         }
+    }
+
+    fn badge_and_bar(&mut self, mark: &crate::badges::Mark, x: f32, y: f32) {
+        use crate::badges::Pace;
+        if let Some((percent, pace)) = mark.progress {
+            let skin = crate::theme::skin();
+            let color = match pace {
+                Pace::Going => [52, 199, 89],
+                Pace::Paused => [245, 183, 50],
+                Pace::Failed => [232, 72, 85],
+            };
+            let [left, right] = [x - 17.0, x + 17.0];
+            self.round([left, y + 17.0, right, y + 22.0], 2.5, skin.surface, 235);
+            let to = left + 34.0 * f32::from(percent.min(100)) / 100.0;
+            if percent > 0 {
+                self.round(
+                    [left, y + 17.0, to.max(left + 5.0), y + 22.0],
+                    2.5,
+                    color,
+                    255,
+                );
+            }
+        }
+        let Some(badge) = &mark.badge else {
+            return;
+        };
+        let (cx, cy) = (x + 13.0, y - 14.0);
+        let red = [232, 72, 85];
+        if badge.is_empty() {
+            self.round([cx - 4.5, cy - 4.5, cx + 4.5, cy + 4.5], 4.5, red, 255);
+            return;
+        }
+        let half = if badge.len() > 1 { 11.0 } else { 8.0 };
+        self.round([cx - half, cy - 8.0, cx + half, cy + 8.0], 8.0, red, 255);
+        let weight = std::mem::replace(&mut self.weight, 700);
+        self.label_sized(cx, cy - 7.5, badge, 10.0, [255; 3], half * 2.0, 15.0);
+        self.weight = weight;
+    }
+
+    /// The mark under a running or open item, on the side of the screen's edge.
+    fn mark_bar(&mut self, along: f32, half: f32, thick: f32, color: Rgb, alpha: u8) {
+        let middle = match self.layout.edge {
+            DockEdge::Left => 5.5,
+            DockEdge::Right => 64.5,
+            _ => 60.5,
+        };
+        let bar = self.layout.span_box(
+            [along - half, along + half],
+            [middle - thick * 0.5, middle + thick * 0.5],
+        );
+        self.round(bar, half.min(thick * 0.5), color, alpha);
     }
 
     /// The liquid battery: its level as water, with the number floating in it.
@@ -1100,11 +1425,23 @@ impl Canvas<'_> {
         self.weight = weight;
     }
 
-    fn status_item(&mut self, item: Item, x: f32, frame: &Frame<'_>) {
+    fn status_item(&mut self, item: Item, [x, y]: [f32; 2], frame: &Frame<'_>) {
         let reading = &frame.status;
         let half = self.layout.item_half_width(item) - 1.0;
         let [top, bottom] = card_span(frame.icon_size);
-        let bounds = [x - half, top, x + half, bottom];
+        let bounds = if self.layout.upright() {
+            let wide = if matches!(item, Item::Date | Item::Weather) {
+                29.0
+            } else {
+                half
+            };
+            let tall = if item == Item::Battery { 20.0 } else { half };
+            [x - wide, y - tall, x + wide, y + tall]
+        } else {
+            [x - half, top, x + half, bottom]
+        };
+        // The contents are placed for a middle 32 down.
+        let down = y - 32.0;
         let hover = frame.visual.hover == Some(item) || frame.visual.focus == Some(item);
         let skin = crate::theme::skin();
         if matches!(item, Item::Battery | Item::Hidden) {
@@ -1132,24 +1469,31 @@ impl Canvas<'_> {
                 }
             }
             Item::Hidden => {
-                self.line([x - 6.0, 35.0], [x, 29.0]);
-                self.line([x, 29.0], [x + 6.0, 35.0]);
+                self.line([x - 6.0, down + 35.0], [x, down + 29.0]);
+                self.line([x, down + 29.0], [x + 6.0, down + 35.0]);
             }
             // Time over date, the way the two are read; weather stands beside them.
             Item::Date => {
                 let time = format!("{} {}", reading.time, reading.meridiem);
-                self.label_sized(x, 16.0, &time, 15.0, ink, 70.0, 21.0);
-                let date = format!("{}, {}", short_weekday(reading.weekday), reading.date);
-                self.label_sized(x, 37.0, &date, 9.5, dim, 70.0, 15.0);
+                let size = if self.layout.upright() { 11.5 } else { 15.0 };
+                let width = if self.layout.upright() { 56.0 } else { 70.0 };
+                self.label_sized(x, down + 16.0, &time, size, ink, width, 21.0);
+                // A column has no room for the weekday beside the date.
+                let date = if self.layout.upright() {
+                    reading.date.to_string()
+                } else {
+                    format!("{}, {}", short_weekday(reading.weekday), reading.date)
+                };
+                self.label_sized(x, down + 37.0, &date, 9.5, dim, width, 15.0);
             }
             Item::Weather => {
                 if let Some(condition) = reading.condition {
-                    self.weather_icon(x, 25.0, condition);
-                    self.label_sized(x, 34.0, reading.weather, 11.0, ink, 52.0, 18.0);
+                    self.weather_icon(x, down + 25.0, condition);
+                    self.label_sized(x, down + 34.0, reading.weather, 11.0, ink, 52.0, 18.0);
                 } else {
                     // Nothing set up yet, or no answer yet: a quiet cloud, not a sentence.
-                    self.weather_icon(x, 27.0, "Cloudy");
-                    self.label_sized(x, 37.0, "Weather", 9.0, dim, 52.0, 15.0);
+                    self.weather_icon(x, down + 27.0, "Cloudy");
+                    self.label_sized(x, down + 37.0, "Weather", 9.0, dim, 52.0, 15.0);
                 }
             }
             _ => {}
@@ -1268,7 +1612,11 @@ impl Canvas<'_> {
             (widget_tiles::COMPACT_SIZE, widget_tiles::compact)
         };
         let [mut width, height] = size.map(|value| value as f32);
-        let card_height = (f32::from(frame.icon_size) + 20.0).clamp(43.0, WIDGET_CARD_HEIGHT);
+        let card_height = if self.layout.upright() {
+            available
+        } else {
+            (f32::from(frame.icon_size) + 20.0).clamp(43.0, WIDGET_CARD_HEIGHT)
+        };
         let scale = (available / width).min(card_height / height);
         let stretched = widget.kind == Widget::QuickToggles && available >= 105.0;
         if stretched {
@@ -1919,6 +2267,57 @@ mod tests {
     use super::*;
 
     #[test]
+    fn popups_open_on_the_inner_side_of_every_edge() {
+        let area = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        for edge in [
+            DockEdge::Bottom,
+            DockEdge::Top,
+            DockEdge::Left,
+            DockEdge::Right,
+        ] {
+            let layout = Layout::on(
+                edge,
+                area,
+                96,
+                100,
+                None,
+                &[232.0, APP_SLOT_WIDTH],
+                [2, 0],
+                true,
+            );
+            assert!(layout.origin.x >= 0 && layout.origin.x + layout.width <= 1920);
+            assert!(layout.origin.y >= 0 && layout.origin.y + layout.height <= 1040);
+            assert_eq!(layout.height > layout.width, edge.upright());
+            let at = layout.popup_at(300.0, [200, 100], 8);
+            assert!(match edge {
+                DockEdge::Bottom => at.y + 100 <= layout.origin.y,
+                DockEdge::Top => at.y >= layout.origin.y + layout.height,
+                DockEdge::Left => at.x >= layout.origin.x + layout.width,
+                DockEdge::Right => at.x + 200 <= layout.origin.x,
+            });
+            // Every item is hit where it is drawn, and none overlaps the next.
+            let mut reached = 0.0;
+            for item in layout.items() {
+                let (center, half) = (layout.center(item), layout.item_half_width(item));
+                assert!(center - half >= reached - 1.0, "{edge:?} {item:?}");
+                reached = center + half;
+                let [x, y] = layout.join(center, 32.0);
+                let point = POINT {
+                    x: (x * layout.scale) as i32,
+                    y: (y * layout.scale) as i32,
+                };
+                assert_eq!(layout.hit(point, &Visual::default()), Some(item));
+            }
+            assert!(reached <= layout.length());
+        }
+    }
+
+    #[test]
     #[ignore = "renders a full-width README dock preview with synthetic data"]
     fn render_full_dock_demo_frames() {
         use crate::{
@@ -2134,13 +2533,20 @@ mod tests {
         }
     }
 
-    const STAGE: [i32; 2] = [720, 300];
-    const DOCK_TOP: i32 = 200;
+    const STAGE: [i32; 2] = [1280, 360];
+    const DOCK_TOP: i32 = 260;
+    /// The widgets beside the apps on the README's dock.
+    const SHOWN: [crate::widgets::Widget; 3] = [
+        crate::widgets::Widget::SystemMonitor,
+        crate::widgets::Widget::QuickToggles,
+        crate::widgets::Widget::NowPlaying,
+    ];
 
     /// The dock with well-known programs on it, and nothing of anyone's own.
     struct Demo {
         layout: Layout,
         icons: Vec<Icon>,
+        widgets: Vec<crate::widgets::WidgetView>,
         renderer: Renderer,
     }
 
@@ -2174,22 +2580,23 @@ mod tests {
             })
             .collect();
             let display = RECT {
-                right: 900,
+                right: STAGE[0],
                 bottom: 900,
                 ..Default::default()
             };
-            let layout = Layout::new(
-                display,
-                96,
-                100,
-                None,
-                &vec![53.0; icons.len()],
-                [icons.len(), 0],
-                false,
-            );
+            let held = crate::widgets::Widgets::default();
+            let widgets: Vec<_> = SHOWN
+                .iter()
+                .map(|&kind| held.view(kind, crate::widgets::Visualizer::Off, Default::default()))
+                .collect();
+            let widths: Vec<f32> = std::iter::repeat_n(53.0, icons.len())
+                .chain(SHOWN.iter().map(|kind| kind.default_size().slot_width()))
+                .collect();
+            let layout = Layout::new(display, 96, 100, None, &widths, [widths.len(), 0], false);
             Self {
                 layout,
                 icons,
+                widgets,
                 renderer: Renderer::new(),
             }
         }
@@ -2213,6 +2620,11 @@ mod tests {
                     },
                     widget: None,
                 })
+                .chain(self.widgets.iter().map(|view| EntryFrame {
+                    icon: None,
+                    indicator: Indicator::Hidden,
+                    widget: Some(view.clone()),
+                }))
                 .collect();
             let status = crate::status::Reading {
                 battery: crate::status::Battery {
@@ -2428,14 +2840,14 @@ mod tests {
         script.extend([(0.0, 0.0); 6]);
         for (n, (down, flood)) in script.into_iter().enumerate() {
             let mut stage = wallpaper();
-            let bottom = (20.0 + down * 260.0) as i32;
+            let bottom = (20.0 + down * 320.0) as i32;
             for y in 0..bottom.min(STAGE[1]) {
-                for x in 70..650 {
+                for x in 130..1150 {
                     // A plain window: a title bar, then lines of text.
                     let from_end = bottom - y;
                     let color = if (150..178).contains(&from_end) {
                         [52, 61, 84]
-                    } else if from_end < 150 && from_end % 26 < 9 && (100..560).contains(&x) {
+                    } else if from_end < 150 && from_end % 26 < 9 && (180..1020).contains(&x) {
                         [108, 122, 160]
                     } else if from_end < 178 {
                         [232, 236, 244]
@@ -2717,5 +3129,191 @@ mod tests {
                 .write_image_data(&rgb)
                 .unwrap();
         }
+    }
+
+    #[test]
+    #[ignore = "renders README frames from synthetic data; run with --test-threads=1"]
+    fn render_readme_badge_frames() {
+        use crate::badges::{Mark, Pace};
+        let mut demo = Demo::new();
+        let count = demo.icons.len();
+        for n in 0..24 {
+            let mut marks = vec![Mark::default(); count];
+            let percent = (n * 6).min(100) as u8;
+            if percent < 100 {
+                marks[1 % count].progress = Some((percent, Pace::Going));
+            }
+            marks[2 % count].progress = Some((60, Pace::Paused));
+            marks[0].badge = Some(if n < 10 { "3" } else { "4" }.to_owned());
+            if n >= 16 {
+                marks[1 % count].badge = Some(String::new());
+            }
+            marks[3 % count].badge = Some("99+".to_owned());
+            let visual = Visual {
+                marks,
+                ..Default::default()
+            };
+            let mut stage = wallpaper();
+            demo.draw(&mut stage, &visual, &[0, 1, 2, 3]);
+            save_stage(&format!("readme-badges-{n:02}.png"), &stage);
+        }
+    }
+
+    #[test]
+    #[ignore = "renders a README picture from synthetic data; run with --test-threads=1"]
+    fn render_readme_edge_picture() {
+        use crate::widgets::{Visualizer, Widgets};
+        const CANVAS: [i32; 2] = [1440, 920];
+        crate::theme::register_fonts();
+        crate::theme::set_accent("#a78bfa");
+        let demo = Demo::new();
+        let widgets = Widgets::default();
+        let mut picture: Vec<u32> = (0..CANVAS[0] * CANVAS[1])
+            .map(|i| {
+                let at = [i % CANVAS[0], i / CANVAS[0]];
+                0xff00_0000 | glass::packed(glass::stage::wallpaper(at, CANVAS))
+            })
+            .collect();
+        let whole = RECT {
+            right: CANVAS[0],
+            bottom: CANVAS[1],
+            ..Default::default()
+        };
+        // Between the docks along the top and the bottom.
+        let between = RECT {
+            top: 92,
+            bottom: CANVAS[1] - 92,
+            ..whole
+        };
+        let docks: [(DockEdge, RECT, usize, &[Widget]); 4] = [
+            (
+                DockEdge::Bottom,
+                whole,
+                6,
+                &[Widget::SystemMonitor, Widget::AiLimits, Widget::NowPlaying],
+            ),
+            (
+                DockEdge::Top,
+                whole,
+                4,
+                &[
+                    Widget::DockWeather,
+                    Widget::StockChart,
+                    Widget::Todos,
+                    Widget::Calendar,
+                ],
+            ),
+            (
+                DockEdge::Left,
+                between,
+                3,
+                &[
+                    Widget::SystemMonitor,
+                    Widget::DockWeather,
+                    Widget::Pomodoro,
+                    Widget::Crypto,
+                    Widget::Calendar,
+                ],
+            ),
+            (
+                DockEdge::Right,
+                between,
+                3,
+                &[
+                    Widget::NowPlaying,
+                    Widget::AiLimits,
+                    Widget::Todos,
+                    Widget::YouTube,
+                    Widget::Notes,
+                ],
+            ),
+        ];
+        for (edge, area, apps, kinds) in docks {
+            let views: Vec<_> = kinds
+                .iter()
+                .map(|&kind| {
+                    let mut view = widgets.view(kind, Visualizer::Off, Default::default());
+                    (view.hour, view.minute, view.second) = (14, 47, 12);
+                    view
+                })
+                .collect();
+            let apps = apps.min(demo.icons.len());
+            let widths: Vec<f32> = std::iter::repeat_n(53.0, apps)
+                .chain(kinds.iter().map(|kind| kind.default_size().slot_width()))
+                .collect();
+            let layout = Layout::on(edge, area, 96, 100, None, &widths, [widths.len(), 0], false);
+            let entries: Vec<_> = (0..widths.len())
+                .map(|index| EntryFrame {
+                    icon: demo.icons.get(index).filter(|_| index < apps),
+                    indicator: if index < apps && index % 2 == 0 {
+                        Indicator::Running
+                    } else {
+                        Indicator::Hidden
+                    },
+                    widget: index.checked_sub(apps).map(|i| views[i].clone()),
+                })
+                .collect();
+            let behind = glass::stage::snapshot(
+                [layout.origin.x, layout.origin.y],
+                [layout.width, layout.height],
+                CANVAS,
+            );
+            let mut renderer = Renderer::new();
+            let visual = Visual::default();
+            let _ = renderer.draw(
+                HWND::default(),
+                Frame {
+                    layout,
+                    material: Material {
+                        scale: 1.0,
+                        contrast: false,
+                        opacity: 70,
+                        tint: 65,
+                    },
+                    backdrop: Some(&behind),
+                    backdrop_revision: 0,
+                    visual: &visual,
+                    items: &entries,
+                    icon_size: 29,
+                    panel_open: false,
+                    editing: false,
+                    status: crate::status::Reading {
+                        battery: crate::status::Battery {
+                            level: Some(83),
+                            charging: false,
+                            plugged: false,
+                        },
+                        wave: 0.62,
+                        weekday: "Monday",
+                        date: "Dec 28".into(),
+                        time: "2:47".into(),
+                        meridiem: "PM",
+                        weather: "24\u{b0}",
+                        condition: Some("Partly cloudy"),
+                    },
+                },
+            );
+            let dock = renderer.dib.as_mut().unwrap().pixels();
+            for y in 0..layout.height {
+                for x in 0..layout.width {
+                    let [at_x, at_y] = [layout.origin.x + x, layout.origin.y + y];
+                    if (0..CANVAS[0]).contains(&at_x) && (0..CANVAS[1]).contains(&at_y) {
+                        let over = dock[(y * layout.width + x) as usize];
+                        let under = &mut picture[(at_y * CANVAS[0] + at_x) as usize];
+                        *under = composite(*under, over, over >> 24);
+                    }
+                }
+            }
+        }
+        let folder = std::path::PathBuf::from(std::env::var_os("GLASSDRIFT_PREVIEWS").unwrap());
+        let file = std::fs::File::create(folder.join("readme-edges.png")).unwrap();
+        let mut encoder = png::Encoder::new(file, CANVAS[0] as u32, CANVAS[1] as u32);
+        encoder.set_color(png::ColorType::Rgb);
+        let rgb: Vec<u8> = picture.iter().flat_map(|p| glass::rgb(*p)).collect();
+        encoder
+            .write_header()
+            .unwrap()
+            .write_image_data(&rgb)
+            .unwrap();
     }
 }

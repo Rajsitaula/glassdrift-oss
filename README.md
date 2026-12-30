@@ -1,6 +1,6 @@
 <p align="center"><img src="docs/previews/dock-complete-in-motion.gif" width="100%" alt="The GlassDrift dock with app icons and widgets that change between pictures: system monitor, AI limits, music, weather, stocks, to-dos, revenue, visitors, calendar, GitHub, timer, crypto, notes and YouTube, with sample readings"></p>
 <h1 align="center">GlassDrift</h1>
-<p align="center">A liquid-glass dock, widget shelf, quick settings and keyboard launcher for Windows 11.</p>
+<p align="center">A liquid-glass dock, widget shelf, quick settings and keyboard launcher for Windows 10 (2004+) and Windows 11.</p>
 <p align="center">
   <a href="https://github.com/Rajsitaula/glassdrift-oss/releases/latest"><strong>Download for Windows</strong></a>
   · <a href="#what-it-does">What it does</a>
@@ -10,7 +10,9 @@
 
 GlassDrift is one native program written in Rust. No browser engine, no account, no telemetry.
 
-> The pictures on this page are drawn by GlassDrift's own renderer with sample readings, so they show no real account, network or device. The app icons are those of programs installed on the PC that drew them.
+> The pictures on this page are drawn by GlassDrift's own renderer with sample readings, so they show no real account, network or device. The app icons are those of programs installed on the PC that drew them. The windows in the Alt+Tab and screenshot pictures are drawn stand-ins.
+
+**New:** [dock on any edge](#the-dock) · [badges and progress](#badges-and-progress) · [Alt+Tab](#alttab) · [copy text from the screen](#copy-text-from-the-screen) · [QR codes](#search) · [lyrics](#media-and-audio) · [search in settings](#themes) · [everyday shortcuts](#small-things-that-save-a-trip)
 
 ## What it does
 
@@ -20,16 +22,26 @@ GlassDrift is one native program written in Rust. No browser engine, no account,
 - **Magnification:** icons grow smoothly as the pointer passes, and their neighbours make room.
 - **Running apps** are marked, and pointing at one shows live previews of its windows. Right-click one and choose **Close app** to close it; it can still ask you to save.
 - **Displays:** follow one you choose or appear on all of them.
+- **Any edge:** right-click the dock and choose **Move dock to** the bottom, top, left or right. Popups open on the inner side. On the left or right, widgets show in their smallest size.
+- **Drop a file on an app** to open it there.
 - **Out of the way:** it can hide in full-screen apps or when a window covers it.
 - **Over windows:** the glass turns solid when a window slides under the dock, and flows back slowly when it leaves.
 - **Left end:** the GlassDrift button opens the [launcher](#launcher); right-click it for the Windows quick menu.
 - **Right end:** search, battery, tray icons, clock, date and weather. Clicking the date opens the calendar, the weather opens its city setting and the battery opens Windows power settings.
 
-<p align="center"><img src="docs/previews/dock-magnify.gif" width="720" alt="The pointer passing along the dock while the icons under it grow"></p>
+<p align="center"><img src="docs/previews/dock-magnify.gif" width="100%" alt="The pointer passing along a dock of apps and widgets while the icons under it grow"></p>
 
-<p align="center"><img src="docs/previews/close-app.gif" width="720" alt="Right-clicking a running app on the dock and choosing Close app"></p>
+<p align="center"><img src="docs/previews/close-app.gif" width="100%" alt="Right-clicking a running app on the dock and choosing Close app"></p>
 
-<p align="center"><img src="docs/previews/liquid-flow.gif" width="720" alt="A window sliding behind the dock turns it solid; when the window leaves, clear glass flows back"></p>
+<p align="center"><img src="docs/previews/liquid-flow.gif" width="100%" alt="A window sliding behind the dock turns it solid; when the window leaves, clear glass flows back"></p>
+
+<p align="center"><img src="docs/previews/dock-edges.png" width="100%" alt="Docks with apps and widgets along the bottom, top, left and right edges of a screen, shown together to compare the four positions"></p>
+
+#### Badges and progress
+
+<p align="center"><img src="docs/previews/dock-badges.gif" width="100%" alt="Unread counts on the dock's apps and progress bars filling under them"></p>
+
+Turn on **Badges and progress on the dock** in the dock's right-click menu; it is off until you do. Store apps show their unread counts, and desktop programs show the badges and progress bars they give the Windows taskbar.
 
 ### Launcher
 
@@ -39,7 +51,7 @@ The GlassDrift button opens the dock's own launcher. It starts on an A to Z list
 
 - **Type** to search, move with the arrow keys and press <kbd>Enter</kbd>. <kbd>Tab</kbd> changes the view and <kbd>Esc</kbd> closes it.
 - **Right-click** an app to pin it to the dock.
-- **Bottom row:** Files, Downloads, Windows Settings, dock settings and power. Sign out, Restart and Shut down ask for a second click.
+- **Bottom row:** Files, Downloads, Windows Settings, dock settings and power. Sign out, Restart and Shut down ask for a second click. Power also has Lock, Sleep and Hibernate.
 
 The <kbd>Win</kbd> key still opens Windows Start.
 
@@ -49,7 +61,7 @@ The <kbd>Win</kbd> key still opens Windows Start.
 
 Click the **Quick Toggles** widget to open GlassDrift's own panel above the dock. On the wider tile, the Wi-Fi and Bluetooth icons switch the radio, their arrows open the matching page and the last button changes between dark and light. With the Liquid finish, what is switched on shows as a bead of glass.
 
-- **Wi-Fi:** switch it, see networks, join one with a password, disconnect.
+- **Wi-Fi:** switch it, see networks, join one with a password, disconnect. Right-click a saved network to forget it.
 - **Bluetooth:** switch it, see paired devices and their battery.
 - **Sound:** volume, mute, choose the output, and set the volume of each app.
 - **Brightness:** laptop panels and monitors that accept it.
@@ -70,13 +82,49 @@ Press <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Space</kbd>, or click the dock's searc
 | `windows:` | search open windows |
 | `clips:` | find copied text and paste it into the previous app |
 | `yt` `gh` `wiki` `maps` `so` `crates` | search that site |
-| a web address | open it |
+| a web address | open it, or show it as a QR code for your phone |
+| `qr some text` | a QR code of the text (`qr` alone: the text copied last) |
+| `regedit`, `device`, `services` | Windows tools the Start menu does not list |
+| `kill note` | end a running program, after asking |
+
+### Alt+Tab
+
+Alt+Tab shows a live picture of every window, the last used first. Let go of <kbd>Alt</kbd> to switch, hold <kbd>Shift</kbd> to go backwards, use the arrows or <kbd>1</kbd> to <kbd>9</kbd> to choose, type part of a title to narrow the list, <kbd>Delete</kbd> or the × to close a window and <kbd>Esc</kbd> to stay where you are. To keep the Windows one, right-click the dock and choose **Use the Windows Alt+Tab**.
+
+While a program running as administrator is in front, Windows shows its own.
+
+<p align="center"><img src="docs/previews/alt-tab.gif" width="620" alt="The Alt+Tab grid moving from window to window, then narrowing to those whose title matches what is typed"></p>
+
+### Copy text from the screen
+
+<p align="center"><img src="docs/previews/copy-text.gif" width="560" alt="An area of the screen is selected, a notice offers to copy its text, and then says it is copied"></p>
+
+- **From search:** type `copy text`, choose **Copy text from picture** and select an area.
+- **After <kbd>Win</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd> or Print Screen:** turn on **Offer to copy text after a screenshot** in the dock's right-click menu, then click the notice that appears. Ignore it and the screenshot stays on your clipboard.
+- **From a file:** choose **Copy text from image file**.
+
+Windows reads the words on this computer.
+
+### Small things that save a trip
+
+| What | How |
+| --- | --- |
+| Open a file in an app | drag it onto the app on the dock |
+| Run as administrator | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Enter</kbd> on a search result, or its right-click menu |
+| Forget a Wi-Fi network | right-click a saved network in the Wi-Fi panel |
+| Find a setting | type in the box beside the dock settings |
+| Caps Lock, Num Lock and finished downloads | turn on **Caps Lock and download notices** in the dock's right-click menu |
+| Copy the words on screen | search `copy text`, see [above](#copy-text-from-the-screen) |
 
 ### Themes
 
 <p align="center"><img src="docs/previews/themes.gif" width="100%" alt="The settings window in several accent colours, dark and light"></p>
 
 The accent colour follows your wallpaper, follows Windows, or is one you pick, and every surface takes its hue. Choose System, Light or Dark, and Liquid, Frosted or Solid glass. Dock size, glass opacity and tint are adjustable, with reduced motion and high contrast options.
+
+**Find a setting** by typing beside the settings; matches light up.
+
+<p align="center"><img src="docs/previews/settings-search.png" width="720" alt="The settings window with auto-hide typed and the two auto-hide settings highlighted"></p>
 
 ### Widgets
 
@@ -134,7 +182,7 @@ Many PCs do not report a CPU temperature to apps, and desktops have no battery. 
 
 <p align="center"><img src="docs/previews/resource-monitor.gif" width="520" alt="The resource monitor moving through its overview, CPU, GPU, memory, storage and network tabs, with sample readings"></p>
 
-Click System Monitor, CPU, RAM or Temperature for live charts, per-core load, the busiest processes, drives and network adapters.
+Click System Monitor, CPU, RAM or Temperature for live charts, per-core load, the busiest processes, drives and network adapters. The **×** beside a process on the CPU or Memory tab ends it, after asking. Windows' own processes have none.
 
 ### Media and audio
 
@@ -143,6 +191,10 @@ Click System Monitor, CPU, RAM or Temperature for live charts, per-core load, th
 Now Playing follows whatever Windows says is playing: click to play or pause, and use the skip button on Now Playing Bar. Its panel shows the cover, a line you can seek on, the volume, shuffle, repeat and the visualizer's settings, where the player supports them.
 
 <p align="center"><img src="docs/previews/now-playing.png" width="380" alt="The player: a drawn sunset cover melting into its own colour, with the title, seek line, play buttons and volume"></p>
+
+**Lyrics:** press the lyrics button at the top of the panel to follow the song line by line. It is off until you press it; while on, the song's title and artist are sent to [LRCLIB](https://lrclib.net). Not every song has timed words.
+
+<p align="center"><img src="docs/previews/lyrics.png" width="380" alt="The player with three lines of made-up lyrics over the cover"></p>
 
 Audio Output opens the sound page. On Microphone, the left button mutes your microphone and the right one mutes your speakers.
 
@@ -204,11 +256,11 @@ X, YouTube, Instagram and Facebook take an account and, where the service requir
 
 ### Connecting your accounts
 
-Click a widget, or right-click it and choose **Connect** or **Set account**. Keys are kept in Windows Credential Manager. For anything without a direct connection, GlassDrift reads `%LOCALAPPDATA%\GlassDrift OSS\ai-usage.json`.
+Click a widget, or right-click it and choose **Connect** or **Set account**. Keys are encrypted with Windows DPAPI and kept in `%LOCALAPPDATA%\GlassDrift OSS\credentials.json`. For anything without a direct connection, GlassDrift reads `%LOCALAPPDATA%\GlassDrift OSS\ai-usage.json`.
 
 ### Clipboard
 
-Clipboard history is optional, stays in memory, is never written to disk, and leaves out content that apps mark as sensitive.
+Clipboard history is optional, stays in memory, and leaves out content that apps mark as sensitive. Only a snippet you pin with <kbd>Ctrl</kbd>+<kbd>P</kbd> in `clips:` search is written to disk, encrypted for your Windows user and left out of settings exports.
 
 ### Dock settings and widget library
 
@@ -239,9 +291,11 @@ Clipboard history is optional, stays in memory, is never written to disk, and le
 | middle click on an app | new window |
 | right click | menu |
 
-## Install on Windows 11
+## Install on Windows 10 / 11
 
 Run **Windows x64 Setup** from the [latest release](https://github.com/Rajsitaula/glassdrift-oss/releases/latest), or extract the portable ZIP and open `glassdrift.exe`. Uninstall from **Settings → Apps → Installed apps**. The installer is unsigned, so Windows may warn about it. To update, choose **Check for updates** (right-click the dock, or Settings): it opens the releases page in your browser. GlassDrift does not check by itself.
+
+To try it without installing, use the portable ZIP. **Quit GlassDrift** in the dock's right-click menu closes it and brings the Windows taskbar back. To remove it, delete the folder and `%LOCALAPPDATA%\GlassDrift OSS`.
 
 To build it, install [Rust](https://rustup.rs/) and Visual Studio Build Tools with **Desktop development with C++** and the Windows SDK.
 
@@ -266,10 +320,13 @@ $env:GLASSDRIFT_PREVIEWS = "$PWD\target\previews"; New-Item -ItemType Directory 
 
 - Windows shows the Wi-Fi network list to desktop apps only with location access allowed.
 - Networks that need a company sign-in (802.1X) are joined through Windows settings.
-- GlassDrift's launcher does not take over the <kbd>Win</kbd> key, and GlassDrift does not replace Alt+Tab or notifications.
+- GlassDrift's launcher does not take over the <kbd>Win</kbd> key, and GlassDrift does not replace Windows notifications.
+- Badges and progress are off by default. To get them, GlassDrift stands between desktop programs and the Windows taskbar and passes everything on; it gives the place back when you turn them off or quit. Unread counts of Store apps are read from Windows' notification database, the counts only.
 - GlassDrift hides the Windows taskbar by default, so only the dock appears at the bottom of the screen. To get the taskbar back, right-click the dock and choose **Show Windows taskbar**; choose **Hide Windows taskbar** to turn hiding on again (also in Settings). The taskbar also returns when you quit or hide the dock.
 - The Start menu always opens above the dock; Windows does not let other apps draw over it.
 
 ## Privacy and license
+
+With lyrics turned on, the title and artist of the playing song are sent to lrclib.net. They are off by default.
 
 GlassDrift is [GPLv3](LICENSE). See [Privacy](docs/PRIVACY.md) and [third-party notices](THIRD_PARTY_NOTICES.md), including code adapted from [Smooth](https://github.com/fursonek/smooth) and the Poppins font license.

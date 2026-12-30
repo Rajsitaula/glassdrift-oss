@@ -1,5 +1,5 @@
 #ifndef Version
-  #define Version "0.3.3"
+  #define Version "0.4.0"
 #endif
 #ifndef PublishUrl
   #define PublishUrl "https://github.com/Rajsitaula/glassdrift-oss"
@@ -16,7 +16,7 @@ AppUpdatesURL={#PublishUrl}/releases
 DefaultDirName={localappdata}\Programs\GlassDrift OSS
 DefaultGroupName=GlassDrift
 DisableProgramGroupPage=yes
-MinVersion=10.0.22000
+MinVersion=10.0.19041
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=lowest

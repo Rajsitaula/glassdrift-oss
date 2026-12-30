@@ -136,7 +136,7 @@ mod tests {
 
         let actions = apps::actions();
         let summary = apps_summary(&actions, &actions[..2]);
-        assert_eq!(summary.rows[0].value, "9");
+        assert_eq!(summary.rows[0].value, "11");
         assert_eq!(summary.rows[1].value, "2");
 
         let recent = recently_opened_data(&actions[..1], &actions[1..2]);
@@ -144,7 +144,7 @@ mod tests {
         assert_eq!(recent.rows[0].value, "Windows Settings");
 
         let cmds = commands_data(&actions);
-        assert_eq!(cmds.rows[0].value, "9");
+        assert_eq!(cmds.rows[0].value, "11");
     }
 
     #[test]

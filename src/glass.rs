@@ -88,11 +88,25 @@ impl Sampler {
         monitor: RECT,
         scale: f32,
     ) -> bool {
-        let strip_height = surface_height.min((56.0 * scale).round() as i32);
+        // Upright, the live source is the column beside it, towards the middle.
+        let upright = surface_height > width;
+        let strip_height = if upright {
+            surface_height
+        } else {
+            surface_height.min((56.0 * scale).round() as i32)
+        };
         let panel_bottom = origin.y + surface_height;
         let above = origin.y - monitor.top;
         let below = monitor.bottom - panel_bottom;
-        let (source_y, height) = if above >= strip_height || above >= below {
+        let beside = if origin.x - monitor.left < monitor.right - origin.x - width {
+            origin.x + width
+        } else {
+            origin.x - width
+        };
+        let source_x = if upright { beside } else { origin.x };
+        let (source_y, height) = if upright {
+            (origin.y, surface_height)
+        } else if above >= strip_height || above >= below {
             let height = strip_height.min(above);
             (origin.y - height, height)
         } else {
@@ -119,7 +133,7 @@ impl Sampler {
                 width,
                 height,
                 Some(desktop),
-                origin.x,
+                source_x,
                 source_y,
                 SRCCOPY,
             );

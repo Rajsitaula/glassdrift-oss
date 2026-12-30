@@ -41,7 +41,7 @@ const MOST_ITEMS: usize = 100;
 const TODO_LENGTH: usize = 200;
 const NOTE_LENGTH: usize = 500;
 
-/// Segoe Fluent Icons, part of Windows 11.
+/// Segoe Fluent Icons on Windows 11, falling back to Segoe MDL2 Assets on Windows 10.
 mod glyph {
     pub const WIFI: char = '\u{E701}';
     pub const BLUETOOTH: char = '\u{E702}';
@@ -402,6 +402,37 @@ impl QuickPanel {
         }));
     }
 
+    /// The name and profile of the saved network whose row is at `point`.
+    pub fn saved_network_at(&self, point: POINT) -> Option<(String, String)> {
+        let ssid = {
+            let controls = self.controls.borrow();
+            match &controls.get(self.hit(point)?)?.act {
+                Act::Connect(ssid, _) => ssid.clone(),
+                Act::Disconnect => self
+                    .model
+                    .borrow()
+                    .net
+                    .networks
+                    .iter()
+                    .find(|network| network.connected)?
+                    .ssid
+                    .clone(),
+                _ => return None,
+            }
+        };
+        let model = self.model.borrow();
+        let network = model
+            .net
+            .networks
+            .iter()
+            .find(|network| network.ssid == ssid && network.known)?;
+        Some((ssid, network.profile.clone()))
+    }
+
+    pub fn forget_network(&self, profile: String) {
+        self.net(net::Cmd::Forget(profile));
+    }
+
     fn net(&self, command: net::Cmd) {
         if let Some(workers) = self.workers.borrow().as_ref() {
             let _ = workers.net.send(command);
@@ -520,9 +551,10 @@ impl QuickPanel {
         self.motion.set(motion);
         self.glass.borrow_mut().clear(self.hwnd);
         material.scale = scale;
+        let (center, bottom, work) = layout.popup_bounds(center, work, self.px(7));
         self.placement.set(Some(Placement {
-            center: layout.origin.x + (center * layout.scale).round() as i32,
-            bottom: layout.origin.y - self.px(7),
+            center,
+            bottom,
             work,
             material,
         }));
@@ -1273,24 +1305,7 @@ impl Painter {
         }
         let height = -self.px(size);
         let font = if icons {
-            unsafe {
-                CreateFontW(
-                    height,
-                    0,
-                    0,
-                    0,
-                    400,
-                    0,
-                    0,
-                    0,
-                    DEFAULT_CHARSET,
-                    OUT_DEFAULT_PRECIS,
-                    CLIP_DEFAULT_PRECIS,
-                    ANTIALIASED_QUALITY,
-                    0,
-                    w!("Segoe Fluent Icons"),
-                )
-            }
+            theme::icon_font(height)
         } else {
             theme::font(height, weight)
         };
@@ -1915,7 +1930,7 @@ fn wifi_page(model: &Model, p: &mut Painter) {
                 } else if net.failed.as_deref() == Some(network.ssid.as_str()) {
                     Some(("Could not connect", warn))
                 } else if network.known {
-                    Some(("Saved", muted))
+                    Some(("Saved · right-click to forget", muted))
                 } else {
                     None
                 };

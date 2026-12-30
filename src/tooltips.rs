@@ -1,7 +1,7 @@
 use crate::dock::{Item, Layout};
 use crate::theme;
 use crate::wide;
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{DeleteObject, HFONT};
 use windows::Win32::UI::Controls::{
     SetWindowTheme, TOOLTIPS_CLASSW, TTDT_INITIAL, TTF_ABSOLUTE, TTF_SUBCLASS, TTF_TRACK,
@@ -103,20 +103,13 @@ impl Tooltips {
                 Item::Date => "Open calendar".to_owned(),
                 Item::Weather => "Time and weather · Configure city".to_owned(),
             };
-            let center = layout.center(item);
-            let px = |value: f32| (value * layout.scale).round() as i32;
             let mut label = wide(&name);
             let tool = TTTOOLINFOW {
                 cbSize: std::mem::size_of::<TTTOOLINFOW>() as u32,
                 uFlags: TTF_SUBCLASS,
                 hwnd: self.dock,
                 uId: id + 1,
-                rect: RECT {
-                    left: px(center - layout.item_half_width(item)),
-                    top: px(4.0),
-                    right: px(center + layout.item_half_width(item)),
-                    bottom: px(56.0),
-                },
+                rect: layout.item_rect(item),
                 lpszText: PWSTR(label.as_mut_ptr()),
                 ..Default::default()
             };
@@ -154,8 +147,8 @@ impl Tooltips {
             ..Default::default()
         };
         let info = LPARAM((&tool as *const TTTOOLINFOW) as isize);
-        let x = layout.origin.x + (layout.center(item) * layout.scale).round() as i32 - 38;
-        let y = layout.origin.y - (29.0 * layout.scale).round() as i32;
+        let px = |value: f32| (value * layout.scale).round() as i32;
+        let POINT { x, y } = layout.popup_at(layout.center(item), [px(76.0), px(22.0)], px(7.0));
         let point = LPARAM((u32::from(x as u16) | (u32::from(y as u16) << 16)) as isize);
         unsafe {
             SendMessageW(self.hwnd, TTM_ADDTOOLW, None, Some(info));

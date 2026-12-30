@@ -8,6 +8,8 @@ Smooth by fursonek and contributors is GPL-3.0-only. GlassDrift adapts Windows e
 
 The Quick Toggles flyout follows the page structure of Smooth's [quick settings](https://github.com/fursonek/smooth/blob/main/crates/shell/src/views/quick.rs). The Wi-Fi, Bluetooth, sound, power and brightness code in `src/system_control/` is adapted from Smooth's [platform modules](https://github.com/fursonek/smooth/tree/main/crates/platform/src) under GPL-3.0-only. The accent colour maths in `src/accent.rs` is adapted from Smooth's [`shapes` crate](https://github.com/fursonek/smooth/blob/main/crates/shapes/src/color.rs), licensed MIT OR Apache-2.0.
 
+The timed lyrics in `src/lyrics.rs` and the QR code encoder in `src/qr.rs` come from Smooth's [`core` crate](https://github.com/fursonek/smooth/tree/main/crates/core/src) under GPL-3.0-only. The window switcher in `src/switcher.rs` follows its [Alt+Tab](https://github.com/fursonek/smooth/blob/main/crates/shell/src/views/switcher.rs), with the grid layout adapted from it. Lyrics are served by [LRCLIB](https://lrclib.net). Badges and progress (`src/badges.rs`), the download and lock-key notices (`src/notices.rs`) and reading text from pictures (`src/ocr.rs`) follow Smooth's [platform modules](https://github.com/fursonek/smooth/tree/main/crates/platform/src).
+
 Quick Access uses the [calculator parser from Smooth](https://github.com/fursonek/smooth/blob/f8599a83c7216d11eca02cb884f4af203839281f/crates/core/src/calc.rs) in `src/calculator.rs` under GPL-3.0-only.
 
 ## Icons, fonts and optional content

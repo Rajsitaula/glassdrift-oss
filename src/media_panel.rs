@@ -46,6 +46,7 @@ pub enum Action {
     Volume(u32),
     Shuffle(bool),
     Repeat(crate::media::Repeat),
+    Lyrics(bool),
     Output,
     Size(WidgetSize),
     Remove,
@@ -57,6 +58,7 @@ pub struct Selection {
     pub appearance: VisualizerAppearance,
     pub size: WidgetSize,
     pub playing: Option<bool>,
+    pub lyrics: bool,
 }
 
 struct Control {
@@ -181,9 +183,10 @@ impl MediaPanel {
         self.expanded.set(false);
         self.glass.borrow_mut().clear(self.hwnd);
         material.scale = scale;
+        let (center, bottom, work) = layout.popup_bounds(center, work, self.px(7));
         self.placement.set(Some(Placement {
-            center: layout.origin.x + (center * layout.scale).round() as i32,
-            bottom: layout.origin.y - self.px(7),
+            center,
+            bottom,
             work,
             material,
         }));
@@ -363,6 +366,12 @@ impl MediaPanel {
         let expanded = self.expanded.get();
         push(Close, "\u{E8BB}", [316, 12, 348, 44], false);
         if !expanded {
+            push(
+                Lyrics(!selected.lyrics),
+                "\u{E8D2}",
+                [278, 12, 310, 44],
+                selected.lyrics,
+            );
             push(Previous, "\u{E892}", [86, 428, 126, 468], false);
             push(
                 Playback,
@@ -781,22 +790,7 @@ impl MediaPanel {
             }
         };
         let sign = |value: &str, bounds: [i32; 4], size: i32, color: [u8; 3]| unsafe {
-            let font = CreateFontW(
-                -self.px(size),
-                0,
-                0,
-                0,
-                400,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET,
-                OUT_DEFAULT_PRECIS,
-                CLIP_DEFAULT_PRECIS,
-                ANTIALIASED_QUALITY,
-                0,
-                w!("Segoe Fluent Icons"),
-            );
+            let font = theme::icon_font(-self.px(size));
             let old = SelectObject(dc, font.into());
             caption(dc, value, self.rect(bounds), color, DT_CENTER);
             SelectObject(dc, old);
@@ -805,8 +799,61 @@ impl MediaPanel {
         unsafe {
             SetBkMode(dc, TRANSPARENT);
         }
-        if cover.is_none() {
+        let words = media
+            .as_ref()
+            .filter(|_| !self.expanded.get() && self.selection.get().is_some_and(|s| s.lyrics))
+            .map(|media| {
+                let lines = crate::lyrics::current(&media.title, &media.artist, media.duration);
+                (lines, f64::from(media.elapsed()))
+            });
+        if cover.is_none() && words.is_none() {
             sign("\u{E8D6}", [0, 90, WIDTH, 230], 84, soft(0.35));
+        }
+        if let Some((lines, at)) = &words {
+            // A dark band, so the words read over any cover.
+            let card = self.rect([0, 192, WIDTH, 316]);
+            theme::veil(dc, card, [16, 16, 20], 0.62);
+            let row = |value: &str, top: i32, size, weight, color| {
+                text(
+                    value,
+                    [24, top, 336, top + 30],
+                    size,
+                    weight,
+                    color,
+                    DT_CENTER | DT_END_ELLIPSIS,
+                );
+            };
+            match lines {
+                None => row("Looking for the words…", 238, 13, 400, soft(0.72)),
+                Some(lines) if lines.is_empty() => {
+                    row("No timed words for this song", 238, 13, 400, soft(0.72));
+                }
+                Some(lines) => {
+                    let now = crate::lyrics::line_at(lines, *at);
+                    let line = |index: Option<usize>| {
+                        index
+                            .and_then(|i| lines.get(i))
+                            .map_or("", |line| line.text.as_str())
+                    };
+                    row(
+                        line(now.and_then(|i| i.checked_sub(1))),
+                        202,
+                        13,
+                        400,
+                        soft(0.55),
+                    );
+                    let sung = line(now);
+                    let sung = if sung.is_empty() { "♪" } else { sung };
+                    row(sung, 238, 17, 600, [255; 3]);
+                    row(
+                        line(Some(now.map_or(0, |i| i + 1))),
+                        274,
+                        13,
+                        400,
+                        soft(0.55),
+                    );
+                }
+            }
         }
         let (track, artist) = media.as_ref().map_or_else(
             || ("Nothing playing", "Play something on this PC"),
@@ -1351,6 +1398,7 @@ mod tests {
         };
         let panel = MediaPanel::new(instance, HWND::default(), Some(proc)).unwrap();
         panel.update(Selection {
+            lyrics: false,
             style: Visualizer::Bars,
             appearance: Default::default(),
             size: WidgetSize::Medium,
@@ -1364,6 +1412,32 @@ mod tests {
         panel.paint_player(&mut buffer);
         stage::save(
             &folder.join("readme-player.png"),
+            buffer.pixels(),
+            [WIDTH, HEIGHT],
+            [50, 30],
+            canvas,
+            RADIUS as f32,
+        );
+        crate::lyrics::preview(
+            "Liquid Light",
+            "glassdrift",
+            200.0,
+            &[
+                (8.0, "Morning on the water"),
+                (18.0, "Glass the colour of the sky"),
+                (30.0, "Drifting where the light goes"),
+            ],
+        );
+        panel.update(Selection {
+            lyrics: true,
+            style: Visualizer::Bars,
+            appearance: Default::default(),
+            size: WidgetSize::Medium,
+            playing: Some(true),
+        });
+        panel.paint_player(&mut buffer);
+        stage::save(
+            &folder.join("readme-lyrics.png"),
             buffer.pixels(),
             [WIDTH, HEIGHT],
             [50, 30],

@@ -158,10 +158,11 @@ impl Preview {
             self.thumbnails = registered;
             let title = wide(&format!("{app_name}  ·  {count} windows"));
             let _ = SetWindowTextW(self.hwnd, PCWSTR(title.as_ptr()));
-            let x = (layout.origin.x + (layout.center(item) * scale).round() as i32
-                - outer_width / 2)
-                .clamp(work.left, (work.right - outer_width).max(work.left));
-            let y = (layout.origin.y - outer_height - px(8.0)).max(work.top);
+            let at = layout.popup_at(layout.center(item), [outer_width, outer_height], px(8.0));
+            let x =
+                at.x.clamp(work.left, (work.right - outer_width).max(work.left));
+            let y =
+                at.y.clamp(work.top, (work.bottom - outer_height).max(work.top));
             TARGETS.with(|map| {
                 map.borrow_mut().insert(
                     self.hwnd.0 as isize,
@@ -190,6 +191,17 @@ impl Preview {
             {
                 self.hide();
                 return;
+            }
+            let preference = DWMWCP_ROUND;
+            if DwmSetWindowAttribute(
+                self.hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                (&preference as *const DWM_WINDOW_CORNER_PREFERENCE).cast(),
+                4,
+            )
+            .is_err()
+            {
+                crate::theme::apply_round_region(self.hwnd, px(16.0));
             }
             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
             let _ = InvalidateRect(Some(self.hwnd), None, false);

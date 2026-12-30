@@ -38,6 +38,7 @@ pub const WALLPAPER: usize = 35;
 pub const AUTO_WIDTH: usize = 36;
 pub const DISPLAY: usize = 37;
 pub const UPDATES: usize = 38;
+pub const TOOLS: usize = 39;
 pub const THEME: usize = 200;
 pub const THEME_END: usize = THEME + APPEARANCES.len() - 1;
 pub const GLASS: usize = 203;
@@ -107,6 +108,8 @@ const BEHAVIOR_ROW_GAP: i32 = 37;
 const MATERIAL_FIRST_Y: i32 = 324;
 const MATERIAL_ROW_GAP: i32 = 42;
 const SEARCH_FIELD: [i32; 4] = [24, 170, 266, 208];
+/// The same field on the settings page, under the sidebar's buttons.
+const SETTINGS_SEARCH_FIELD: [i32; 4] = [24, 328, 266, 366];
 const PREVIEW_TIMER: usize = 1;
 const GLASS_TIMER: usize = 2;
 
@@ -175,6 +178,68 @@ fn behavior_row(id: usize) -> usize {
         HIDE_TASKBAR => 7,
         _ => id - SAMPLE,
     }
+}
+
+/// The words each setting is found by, and where it is on the page.
+fn settings_places() -> Vec<(&'static str, [i32; 4])> {
+    let label = |x: i32, y: i32, w: i32, h: i32| [x, y, x + w, y + h];
+    let mut places = vec![
+        (
+            "theme appearance dark light system",
+            label(40, 148, 132, 34),
+        ),
+        (
+            "glass finish liquid clear frosted blur",
+            label(40, 192, 132, 34),
+        ),
+        ("accent colour color", label(40, 232, 232, 30)),
+        ("display monitor screen", label(48, 462, 431, 36)),
+        ("edit dock pins arrange", label(551, 462, 208, 36)),
+        ("restore defaults reset", label(771, 462, 211, 36)),
+        (
+            "quick access search shortcut hotkey keyboard",
+            label(315, 582, 405, 36),
+        ),
+        ("taskbar windows", label(24, 582, 164, 36)),
+        ("wallpaper photo background", label(842, 582, 164, 36)),
+    ];
+    for (i, words) in ["glass opacity transparency", "glass tint", "icon size dock"]
+        .into_iter()
+        .enumerate()
+    {
+        let y = MATERIAL_FIRST_Y + MATERIAL_ROW_GAP * i as i32;
+        places.push((words, label(40, y, 280, 34)));
+    }
+    for (i, words) in [
+        "sample dock glass",
+        "reduce motion animation",
+        "high contrast accessibility",
+        "show recently closed apps",
+        "auto-hide full-screen apps",
+        "auto-hide window covers dock",
+        "keep clipboard history memory",
+        "hide windows taskbar",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let y = BEHAVIOR_FIRST_Y + BEHAVIOR_ROW_GAP * i as i32;
+        places.push((words, label(543, y, 372, 27)));
+    }
+    places
+}
+
+fn found_settings(query: &str) -> Vec<[i32; 4]> {
+    let query = query.to_lowercase();
+    let words: Vec<&str> = query.split_whitespace().collect();
+    if words.is_empty() {
+        return Vec::new();
+    }
+    settings_places()
+        .into_iter()
+        .filter(|(keywords, _)| words.iter().all(|word| keywords.contains(word)))
+        .map(|(_, place)| place)
+        .collect()
 }
 
 impl View {
@@ -296,6 +361,7 @@ impl Studio {
                     AUTO_WIDTH,
                     DISPLAY,
                     UPDATES,
+                    TOOLS,
                     CALENDAR,
                 ];
                 ids.extend(WIDGET..=WIDGET_END);
@@ -637,8 +703,12 @@ impl Studio {
                 SETTINGS_TAB => Some([24, 72, 242, 36]),
                 WIDGETS_TAB => Some([24, 114, 242, 36]),
                 CLOSE => Some([CONTENT_WIDTH - 60, 24, 36, 36]),
-                SEARCH if gallery => {
-                    let [left, top, right, _] = SEARCH_FIELD;
+                SEARCH => {
+                    let [left, top, right, _] = if gallery {
+                        SEARCH_FIELD
+                    } else {
+                        SETTINGS_SEARCH_FIELD
+                    };
                     Some([left + 34, top + 9, right - left - 44, 20])
                 }
                 ALL_WIDGETS if gallery => Some([24, 220, 242, 36]),
@@ -650,6 +720,7 @@ impl Studio {
                 }
                 AUTO_WIDTH if !gallery => Some([24, 170, 242, 36]),
                 UPDATES if !gallery => Some([24, 214, 242, 36]),
+                TOOLS if !gallery => Some([24, 258, 242, 36]),
                 CALENDAR if gallery => Some([860, 594, 146, 34]),
                 PREVIOUS_PAGE if gallery => Some([397, 594, 90, 34]),
                 NEXT_PAGE if gallery => Some([543, 594, 90, 34]),
@@ -708,6 +779,7 @@ impl Studio {
                             | SEARCH
                             | AUTO_WIDTH
                             | UPDATES
+                            | TOOLS
                             | FIRST_CATEGORY..=LAST_CATEGORY
                     ) {
                         x
@@ -792,6 +864,8 @@ impl Studio {
                         };
                         let changed = self.view.borrow().page != page;
                         if changed && let Some((area, dock_y, scale)) = self.anchor.get() {
+                            let _ = unsafe { SetWindowTextW(self.control(SEARCH), w!("")) };
+                            self.view.borrow_mut().query.clear();
                             self.show(page, area, dock_y, scale);
                         }
                     }
@@ -1060,10 +1134,21 @@ impl Studio {
         );
         surface.text("GlassDrift", [68, 24, 246, 56], 18, 600, p.ink, DT_LEFT);
         surface.card([24, 160, 266, 161], 0, p.edge, p.edge);
-        if view.page == Page::Widgets {
-            theme::field(dc, surface.rect(SEARCH_FIELD), self.control(SEARCH), &p, s);
-            surface.icon(NavIcon::Search, 34, 181, p.muted);
-        }
+        let field = if view.page == Page::Widgets {
+            SEARCH_FIELD
+        } else {
+            surface.text(
+                "Find a setting",
+                [24, 300, 266, 322],
+                12,
+                500,
+                p.muted,
+                DT_LEFT,
+            );
+            SETTINGS_SEARCH_FIELD
+        };
+        theme::field(dc, surface.rect(field), self.control(SEARCH), &p, s);
+        surface.icon(NavIcon::Search, 34, field[1] + 11, p.muted);
         let saved = unsafe { SaveDC(dc) };
         unsafe {
             let _ = SetViewportOrgEx(dc, self.px(SIDEBAR), 0, None);
@@ -1080,6 +1165,25 @@ impl Studio {
             );
             for bounds in [[24, 96, 503, 520], [527, 96, 1006, 520]] {
                 surface.card(bounds, 40, p.card, p.rim);
+            }
+            let found = found_settings(&view.query);
+            for [left, top, right, bottom] in &found {
+                surface.card(
+                    [left - 3, top - 3, right + 3, bottom + 3],
+                    16,
+                    p.selected,
+                    p.accent,
+                );
+            }
+            if found.is_empty() && !view.query.trim().is_empty() {
+                surface.text(
+                    "No setting matches",
+                    [400, 23, 1006, 54],
+                    13,
+                    600,
+                    p.accent,
+                    DT_LEFT,
+                );
             }
             surface.text("Appearance", [48, 108, 400, 138], 18, 600, p.ink, DT_LEFT);
             for (name, y) in [("Theme", 148), ("Glass", 192)] {
@@ -1958,6 +2062,7 @@ fn label(id: usize, v: &View) -> String {
         WALLPAPER => "Photo wallpaper",
         AUTO_WIDTH => "Fit width to apps",
         UPDATES => "Check for updates",
+        TOOLS => "Backup & Shortcuts",
         DISPLAY if v.display == "all" => "Display: All screens",
         THEME..=THEME_END => ["System", "Light", "Dark"][id - THEME],
         GLASS..=GLASS_END => ["Liquid", "Frosted", "Solid"][id - GLASS],
@@ -2382,6 +2487,13 @@ mod widget_render_tests {
     /// Lays the settings window out without showing it, checks that no two
     /// controls overlap, and writes a picture when GLASSDRIFT_PREVIEWS is set.
     #[test]
+    fn a_setting_is_found_by_any_of_its_words() {
+        assert_eq!(found_settings("dark").len(), 1);
+        assert_eq!(found_settings("auto-hide").len(), 2);
+        assert!(found_settings("  ").is_empty());
+    }
+
+    #[test]
     fn settings_controls_never_overlap() {
         theme::register_fonts();
         let instance = unsafe { windows::Win32::System::LibraryLoader::GetModuleHandleW(None) };
@@ -2473,6 +2585,34 @@ mod widget_render_tests {
                 ..Default::default()
             });
         }
+        // The words in the search box are drawn by Windows, which is not asked here.
+        let query = studio.view.borrow().query.clone();
+        if !query.is_empty() {
+            let [left, top, right, bottom] = SETTINGS_SEARCH_FIELD;
+            let mut units = crate::wide(&query);
+            let length = units.len() - 1;
+            let mut bounds = RECT {
+                left: left + 38,
+                top,
+                right,
+                bottom,
+            };
+            unsafe {
+                let _ = SetViewportOrgEx(page.dc, 0, 0, None);
+                let font = theme::font(-15, 500);
+                let old = SelectObject(page.dc, font.into());
+                SetBkMode(page.dc, TRANSPARENT);
+                SetTextColor(page.dc, Palette::new(false).ink);
+                theme::draw_text(
+                    page.dc,
+                    &mut units[..length],
+                    &mut bounds,
+                    DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+                );
+                SelectObject(page.dc, old);
+                let _ = DeleteObject(font.into());
+            }
+        }
         unsafe {
             let _ = SetViewportOrgEx(page.dc, 0, 0, None);
             let _ = GdiFlush();
@@ -2514,6 +2654,20 @@ mod widget_render_tests {
         theme::set_accent("#7aa2f7");
         theme::configure(Dark, Settings::default().glass_finish);
         let settings = Settings::default();
+        {
+            let values =
+                Widget::ALL.map(|kind| widgets.view(kind, Visualizer::Off, Default::default()));
+            studio.sync(&settings, values, false, false);
+            {
+                let mut view = studio.view.borrow_mut();
+                view.page = Page::Settings;
+                view.query = "auto-hide".to_owned();
+            }
+            let _ = unsafe { SetWindowTextW(studio.control(SEARCH), w!("auto-hide")) };
+            studio.layout();
+            picture(&studio, &folder.join("readme-find.png"));
+            studio.view.borrow_mut().query.clear();
+        }
         let values =
             Widget::ALL.map(|kind| widgets.view(kind, Visualizer::Off, Default::default()));
         studio.sync(&settings, values, false, false);

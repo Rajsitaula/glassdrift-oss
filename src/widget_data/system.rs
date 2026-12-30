@@ -679,11 +679,13 @@ mod tests {
 
         let procs = vec![
             Process {
+                pid: 4000,
                 name: "rust-analyzer".into(),
                 cpu: Some(42.5),
                 ram: Some(2 * 1024 * 1024 * 1024),
             },
             Process {
+                pid: 4000,
                 name: "chrome".into(),
                 cpu: Some(12.0),
                 ram: Some(512 * 1024 * 1024),

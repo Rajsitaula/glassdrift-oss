@@ -36,6 +36,7 @@ pub struct Sample {
 
 #[derive(Clone)]
 pub struct Process {
+    pub pid: u32,
     pub name: String,
     pub cpu: Option<f32>,
     pub ram: Option<u64>,
@@ -425,6 +426,7 @@ fn read_processes(previous: &mut ProcessTimes, elapsed: Option<f64>, logical: u3
                     .then_some(memory.WorkingSetSize as u64);
                 let _ = CloseHandle(handle);
                 readings.push(Process {
+                    pid,
                     name: utf16(&entry.szExeFile),
                     cpu,
                     ram,

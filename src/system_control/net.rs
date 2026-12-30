@@ -63,6 +63,8 @@ pub enum Cmd {
     /// See whether joining this network has worked; so many looks are left, and whether to forget on failure.
     Check(GUID, String, u8, bool),
     Disconnect,
+    /// Remove a saved network, by the name of its profile.
+    Forget(String),
 }
 
 fn radio(kind: RadioKind) -> Option<Radio> {
@@ -547,6 +549,12 @@ pub fn start(post: Post<Net>) -> Sender<Cmd> {
                             later(&own, 0, Cmd::Scan);
                         }
                     }
+                }
+                Cmd::Forget(profile) => {
+                    if let Some(w) = Wlan::open() {
+                        w.forget(&profile);
+                    }
+                    later(&own, 0, Cmd::Scan);
                 }
                 Cmd::Disconnect => unsafe {
                     if let Some(w) = Wlan::open() {

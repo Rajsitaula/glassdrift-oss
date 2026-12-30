@@ -72,6 +72,21 @@ pub struct OpenWindow {
     explorer: bool,
 }
 
+#[cfg(test)]
+impl OpenWindow {
+    /// A made-up window for the README's pictures.
+    pub(crate) fn sample(handle: isize, title: &str) -> Self {
+        Self {
+            handle,
+            pid: 0,
+            title: title.to_owned(),
+            id: None,
+            image: None,
+            explorer: false,
+        }
+    }
+}
+
 impl App {
     pub fn key(&self) -> String {
         match &self.target {
@@ -161,7 +176,7 @@ impl App {
         !has_known_arguments || self.name.eq_ignore_ascii_case(&other.name)
     }
 
-    fn app_id(&self) -> Option<&str> {
+    pub fn app_id(&self) -> Option<&str> {
         match &self.target {
             Target::Path { id, .. } | Target::Shell { id, .. } => id.as_deref(),
             Target::Action(_) => None,
@@ -392,7 +407,7 @@ pub fn action(name: &str, uri: &str) -> App {
     }
 }
 
-pub fn actions() -> [App; 9] {
+pub fn actions() -> [App; 11] {
     [
         action("Windows Settings", "ms-settings:"),
         action("Windows volume mixer", "ms-settings:apps-volume"),
@@ -402,6 +417,8 @@ pub fn actions() -> [App; 9] {
         action("Widgets", "glassdrift:widget-picker"),
         action("Calendar", "glassdrift:calendar"),
         action("Set photo wallpaper", "glassdrift:photo-wallpaper"),
+        action("Copy text from picture", "glassdrift:ocr"),
+        action("Copy text from image file", "glassdrift:ocr-file"),
         action("Refresh app index", "glassdrift:refresh-apps"),
     ]
 }
@@ -722,6 +739,91 @@ pub fn hurry() {
             std::mem::size_of_val(&state) as u32,
         );
     }
+}
+
+/// Whether dropping these on an app should open them in it: programs and
+/// shortcuts are pinned instead.
+pub fn opens_in_app(paths: &[String]) -> bool {
+    !paths.is_empty()
+        && paths.iter().all(|path| {
+            !Path::new(path).extension().is_some_and(|extension| {
+                extension.eq_ignore_ascii_case("exe") || extension.eq_ignore_ascii_case("lnk")
+            })
+        })
+}
+
+/// What a program can be started from with arguments or rights of its own.
+fn program(app: &App) -> Option<&str> {
+    match &app.target {
+        Target::Path { file, .. } => Some(file),
+        Target::Shell {
+            executable: Some(executable),
+            ..
+        } => Some(executable),
+        Target::Shell { parsing, .. } if Path::new(parsing).is_file() => Some(parsing),
+        _ => None,
+    }
+}
+
+fn execute_with(verb: PCWSTR, file: &str, arguments: &str) -> windows::core::Result<()> {
+    let (file, arguments) = (wide(file), wide(arguments));
+    let mut execute = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+        lpVerb: verb,
+        lpFile: PCWSTR(file.as_ptr()),
+        lpParameters: PCWSTR(arguments.as_ptr()),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    // Both strings live until the call returns.
+    unsafe { ShellExecuteExW(&mut execute) }
+}
+
+fn unsupported(message: &str) -> windows::core::Error {
+    windows::core::Error::new(windows::core::HRESULT(0x80004001u32 as i32), message)
+}
+
+/// Opens files in an app, as when they are dropped on it.
+pub fn open_with(app: &App, files: &[String]) -> windows::core::Result<()> {
+    let _apartment = Apartment::enter()?;
+    if let Target::Shell { id: Some(id), .. } = &app.target
+        && id.contains('!')
+    {
+        let mut ids = Vec::new();
+        for file in files {
+            let file = wide(file);
+            let mut item = std::ptr::null_mut();
+            unsafe { SHParseDisplayName(PCWSTR(file.as_ptr()), None, &mut item, 0, None) }?;
+            ids.push(item.cast_const());
+        }
+        let id = wide(id);
+        let result = unsafe {
+            use windows::Win32::System::Com::{CLSCTX_LOCAL_SERVER, CoCreateInstance};
+            SHCreateShellItemArrayFromIDLists(&ids).and_then(|items| {
+                let manager: IApplicationActivationManager =
+                    CoCreateInstance(&ApplicationActivationManager, None, CLSCTX_LOCAL_SERVER)?;
+                manager
+                    .ActivateForFile(PCWSTR(id.as_ptr()), &items, windows::core::w!("open"))
+                    .map(|_| ())
+            })
+        };
+        for item in ids {
+            unsafe { CoTaskMemFree(Some(item.cast())) };
+        }
+        return result;
+    }
+    let program = program(app).ok_or_else(|| unsupported("This app cannot be given a file."))?;
+    let arguments: Vec<String> = files.iter().map(|file| format!("\"{file}\"")).collect();
+    execute_with(PCWSTR::null(), program, &arguments.join(" "))
+}
+
+/// Starts a program with administrator rights, after Windows has asked.
+pub fn run_as_admin(app: &App) -> windows::core::Result<()> {
+    let _apartment = Apartment::enter()?;
+    let program = program(app)
+        .ok_or_else(|| unsupported("Store apps cannot be started as administrator."))?;
+    execute_with(windows::core::w!("runas"), program, "")
 }
 
 pub fn launch(app: &App) -> windows::core::Result<()> {

@@ -40,6 +40,7 @@ pub enum Action {
     None,
     Close,
     TaskManager,
+    End(u32, String),
 }
 
 pub struct Monitor {
@@ -54,6 +55,8 @@ pub struct Monitor {
     buffer: RefCell<Option<Dib>>,
     glass: RefCell<crate::glass::LiveGlass>,
     idle: Cell<crate::perf::BufferIdleTracker>,
+    /// The end buttons as last painted; the list reorders under the pointer.
+    ends: RefCell<Vec<(BoxRect, u32, String)>>,
 }
 
 impl Monitor {
@@ -96,6 +99,7 @@ impl Monitor {
                 buffer: Default::default(),
                 glass: RefCell::new(crate::glass::LiveGlass::new()),
                 idle: Cell::new(crate::perf::BufferIdleTracker::new()),
+                ends: Default::default(),
             })
         }
     }
@@ -281,6 +285,15 @@ impl Monitor {
         if within(point, TASK_MANAGER) {
             return Action::TaskManager;
         }
+        let end = self
+            .ends
+            .borrow()
+            .iter()
+            .find(|(bounds, ..)| within(point, *bounds))
+            .map(|(_, pid, name)| Action::End(*pid, name.clone()));
+        if let Some(end) = end {
+            return end;
+        }
         if let Some(page) = PAGES
             .iter()
             .copied()
@@ -306,6 +319,7 @@ impl Monitor {
     }
 
     fn change_page(&self, page: Page) {
+        self.ends.borrow_mut().clear();
         self.page.set(page);
         self.offset.set(0);
         self.invalidate();
@@ -334,6 +348,7 @@ impl Monitor {
         let usage = self.resources.get();
         let page = self.page.get();
         let area = surface.rect([0, 0, WIDTH, HEIGHT]);
+        self.ends.borrow_mut().clear();
         let palette = Palette::current();
         match self.glass.borrow().image() {
             Some(glass) if !palette.high => {
@@ -624,7 +639,8 @@ impl Monitor {
                 ink(),
             );
         }
-        p.processes(
+        self.processes(
+            p,
             [20, 450, 540, 603],
             "Top processes by CPU",
             &data.cpu_processes[self
@@ -745,7 +761,8 @@ impl Monitor {
                 DT_LEFT,
             );
         }
-        p.processes(
+        self.processes(
+            p,
             [20, 439, 540, 603],
             "Top processes by working set",
             &data.ram_processes[self
@@ -838,6 +855,30 @@ impl Monitor {
                 muted(),
                 DT_LEFT,
             );
+        }
+    }
+
+    /// A process list whose rows can be ended.
+    fn processes(
+        &self,
+        p: &Surface,
+        bounds: BoxRect,
+        heading: &str,
+        processes: &[crate::resource_data::Process],
+        cpu: bool,
+        limit: usize,
+    ) {
+        p.processes(bounds, heading, processes, cpu, limit);
+        let [_, t, r, _] = bounds;
+        for (i, process) in processes.iter().take(limit).enumerate() {
+            if crate::end_task::allowed(process.pid, &process.name) {
+                let y = t + 36 + i as i32 * 26;
+                let button = [r - 38, y + 2, r - 12, y + 25];
+                p.icon("\u{E8BB}", button, 9, muted());
+                self.ends
+                    .borrow_mut()
+                    .push((button, process.pid, process.name.clone()));
+            }
         }
     }
 
@@ -1048,22 +1089,7 @@ impl Surface {
         let units = wide(glyph);
         let mut rect = self.rect(bounds);
         unsafe {
-            let font = CreateFontW(
-                -self.px(size),
-                0,
-                0,
-                0,
-                400,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET,
-                OUT_DEFAULT_PRECIS,
-                CLIP_DEFAULT_PRECIS,
-                ANTIALIASED_QUALITY,
-                0,
-                w!("Segoe Fluent Icons"),
-            );
+            let font = theme::icon_font(-self.px(size));
             let old = SelectObject(self.dc, font.into());
             SetBkMode(self.dc, TRANSPARENT);
             SetTextColor(self.dc, color);
@@ -1312,7 +1338,7 @@ impl Surface {
             self.line([l + 15, y], [r - 15, y], edge(), 1);
             self.text(
                 &process.name,
-                [l + 15, y + 1, r - 121, y + 26],
+                [l + 15, y + 1, r - 145, y + 26],
                 13,
                 500,
                 ink(),
@@ -1320,7 +1346,7 @@ impl Surface {
             );
             self.text(
                 &value,
-                [r - 115, y + 1, r - 15, y + 26],
+                [r - 139, y + 1, r - 44, y + 26],
                 13,
                 600,
                 muted(),
@@ -1473,6 +1499,7 @@ mod pictures {
             })
             .collect();
         let process = |name: &str, cpu: f32, ram: u64| Process {
+            pid: 4000,
             name: name.into(),
             cpu: Some(cpu),
             ram: Some(ram),

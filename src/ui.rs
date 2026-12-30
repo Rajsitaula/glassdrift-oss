@@ -8,6 +8,7 @@ use crate::panel::{Panel, QUERY, RESULTS, Row};
 use crate::preview::Preview;
 use crate::quick_panel::{self, QuickPanel};
 use crate::resource_monitor::{self, Monitor as ResourceMonitor};
+use crate::settings::DockEdge;
 use crate::settings::{DOCK_SIZE_RANGE, MAX_PINS, Settings, Shortcut};
 use crate::studio::{self, Page, Studio};
 use crate::tooltips::Tooltips;
@@ -463,6 +464,8 @@ struct Ui {
     index_status: Cell<IndexStatus>,
     entries: RefCell<Vec<App>>,
     running: RefCell<Vec<(App, Indicator)>>,
+    /// Which open window belongs to which app, for badges and progress.
+    window_apps: RefCell<Vec<(App, isize)>>,
     windows: RefCell<Vec<OpenWindow>>,
     widgets: RefCell<Widgets>,
     screen_time_dirty: Cell<bool>,
@@ -662,7 +665,8 @@ pub fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
             WallpaperBrowser::new(instance, dock, Some(wallpaper_browser_proc))?;
 
         let battery = Battery::read();
-        let initial_layout = Layout::new(
+        let initial_layout = Layout::on(
+            settings.dock_edge,
             initial_display.work,
             initial_display.dpi,
             settings.dock_size,
@@ -720,6 +724,7 @@ pub fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
             index: RefCell::new(Vec::new()),
             index_status: Cell::new(IndexStatus::Loading),
             running: RefCell::new(Vec::new()),
+            window_apps: RefCell::new(Vec::new()),
             windows: RefCell::new(Vec::new()),
             widgets: RefCell::new(Widgets::default()),
             screen_time_dirty: Cell::new(false),
@@ -773,21 +778,19 @@ pub fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
         app.sync_auto_hide_timer();
         app.sync_taskbar();
         app.local_widget_tick();
+        crate::switcher::set(app.settings.borrow().alt_tab);
+        crate::notices::set(app.settings.borrow().notices);
+        crate::notices::set_snips(app.settings.borrow().snip_text);
+        // Repairs what a copy that was ended by force may have left.
+        crate::badges::give_back();
+        crate::badges::set(app.settings.borrow().badges, app.dock);
         if crate::perf::enabled() {
             SetTimer(Some(app.dock), STATS_TICK, 10_000, None);
         }
         app.schedule_widgets();
         app.request_weather();
         let shortcut = app.settings.borrow().shortcut;
-        for (id, key) in [(TODO_HOTKEY, b'T'), (NOTES_HOTKEY, b'N')] {
-            // Another program may own the combination; the tiles still work.
-            let _ = RegisterHotKey(
-                Some(app.dock),
-                id,
-                MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
-                u32::from(key),
-            );
-        }
+        app.sync_list_hotkeys();
         if !app.set_hotkey(shortcut) {
             app.message("Shortcut unavailable", &format!("{} is already in use or unavailable. Open the GlassDrift menu and choose a different shortcut.", shortcut.label()));
         }
@@ -909,6 +912,7 @@ pub fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
         app.tray_flyout.hide();
         app.wallpaper_browser.hide();
         crate::taskbar::restore(&app.settings_file);
+        crate::badges::set(false, app.dock);
         app.remove_tray();
         app.shutdown_docks();
         let _ = DestroyWindow(app.panel.hwnd);
@@ -1318,6 +1322,7 @@ impl Ui {
         let mut groups: Vec<(App, Indicator)> = Vec::new();
         let mut active = None;
         let mut handles = HashSet::new();
+        let mut window_apps = Vec::new();
         for window in &windows {
             let app = resolved_pins
                 .iter()
@@ -1326,6 +1331,7 @@ impl Ui {
                 .or_else(|| window.application(&index, &explorer));
             let Some(app) = app else { continue };
             handles.insert(window.handle);
+            window_apps.push((app.clone(), window.handle));
             let is_active = window.handle == foreground;
             if let Some((_, indicator)) = groups
                 .iter_mut()
@@ -1381,6 +1387,7 @@ impl Ui {
         drop(index);
         self.windows.replace(windows);
         self.running.replace(groups);
+        self.window_apps.replace(window_apps);
         self.running_handles.replace(handles);
         if changed {
             self.defer_save();
@@ -1494,7 +1501,14 @@ impl Ui {
         let pins = entries.len();
         let min_dip_width = targets
             .iter()
-            .map(|target| (target.work.right - target.work.left) as f32 * 96.0 / target.dpi as f32)
+            .map(|target| {
+                let length = if settings.dock_edge.upright() {
+                    target.work.bottom - target.work.top
+                } else {
+                    target.work.right - target.work.left
+                };
+                length as f32 * 96.0 / target.dpi as f32
+            })
             .fold(f32::INFINITY, f32::min);
         let available = (min_dip_width / 29.0).max(10.0) as usize;
         let limit = MAX_APPS.min(available.saturating_sub(4));
@@ -1533,10 +1547,12 @@ impl Ui {
             .iter()
             .map(|app| settings.dock_slot_width(app))
             .collect();
+        let edge = settings.dock_edge;
         drop(settings);
         drop(catalog);
 
         let layouts = dock_layouts_for_displays(
+            edge,
             &targets,
             dock_size,
             dock_width,
@@ -1591,6 +1607,8 @@ impl Ui {
                 || names_changed
                 || previous_layout.scale != layout.scale
                 || previous_layout.width != layout.width
+                || previous_layout.height != layout.height
+                || previous_layout.edge != layout.edge
                 || !previous_layout.has_same_slots(layout)
                 || previous_layout.items().count() != layout.items().count();
             if needs_tooltips {
@@ -1776,7 +1794,8 @@ impl Ui {
 
     /// Whether a window reaches the dock, or comes within `above` of its top.
     fn window_near_layout(&self, layout: Layout, above: f32) -> bool {
-        let sample_top = layout.origin.y - (above * layout.scale).round() as i32;
+        let reach = (above * layout.scale).round() as i32;
+        let near = layout.reach_rect(reach);
         let overlaps = |hwnd: HWND| unsafe {
             let mut rect = RECT::default();
             if hwnd.is_invalid() || !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
@@ -1793,10 +1812,10 @@ impl Ui {
             {
                 return false;
             }
-            rect.left < layout.origin.x + layout.width
-                && rect.right > layout.origin.x
-                && rect.top < layout.origin.y + layout.height
-                && rect.bottom > sample_top
+            rect.left < near.right
+                && rect.right > near.left
+                && rect.top < near.bottom
+                && rect.bottom > near.top
         };
         let foreground = unsafe { GetForegroundWindow() };
         (is_foreign_application(foreground) && overlaps(foreground))
@@ -1808,12 +1827,23 @@ impl Ui {
     }
 
     fn update_dock_tooltips(&self, dock: &DockWindow) {
-        let names: Vec<_> = self
-            .entries
-            .borrow()
-            .iter()
-            .map(|pin| pin.name.clone())
-            .collect();
+        let names: Vec<_> = {
+            let settings = self.settings.borrow();
+            let widgets = self.widgets.borrow();
+            self.entries
+                .borrow()
+                .iter()
+                .map(|pin| {
+                    if let Some(kind) = Widget::of(pin)
+                        && self.widget_view(&settings, &widgets, kind).is_sample
+                    {
+                        format!("{} \u{b7} Sample", pin.name)
+                    } else {
+                        pin.name.clone()
+                    }
+                })
+                .collect()
+        };
         let shortcut = self.hotkey.get().map(|(shortcut, _)| shortcut.label());
         let layout = dock.layout.get();
         let focus = dock.visual.borrow().focus;
@@ -1856,6 +1886,16 @@ impl Ui {
         let running = self.running.borrow();
         let widgets = self.widgets.borrow();
         let entries = self.entries.borrow();
+        let marks: Vec<_> = {
+            let windows = self.window_apps.borrow();
+            entries
+                .iter()
+                .map(|app| crate::badges::mark(app, &windows))
+                .collect()
+        };
+        for dock in &targets {
+            dock.visual.borrow_mut().marks.clone_from(&marks);
+        }
         let mut item_keys = Vec::with_capacity(entries.len());
         let items: Vec<_> = entries
             .iter()
@@ -2140,20 +2180,19 @@ impl Ui {
             return;
         }
         if let Some(query) = crate::clipboard::query(&raw) {
-            let needle = query.to_lowercase();
-            let rows = self
-                .clipboard_history
-                .borrow()
-                .iter()
-                .filter(|text| needle.is_empty() || text.to_lowercase().contains(&needle))
-                .take(9)
-                .cloned()
-                .map(|text| Row::Clipboard { text })
-                .collect::<Vec<_>>();
+            let rows = crate::clipboard::merge_clips(
+                &self.settings.borrow().pinned_clips,
+                &self.clipboard_history.borrow(),
+                query,
+                9,
+            )
+            .into_iter()
+            .map(|(_, text)| Row::Clipboard { text })
+            .collect::<Vec<_>>();
             let status = if rows.is_empty() {
                 "No copied text matches."
             } else {
-                "↑ ↓ Select    Enter Paste    Ctrl+Tab Apps"
+                "↑ ↓ Select    Enter Paste    Ctrl+P Pin"
             };
             self.last_query.replace(raw);
             self.panel.update_rows(rows, status.into(), keep_selection);
@@ -2208,6 +2247,56 @@ impl Ui {
                 "No app matches."
             } else {
                 "↑ ↓ Select    Enter Open    Ctrl+P Pin"
+            };
+            self.last_query.replace(raw);
+            self.panel.update_rows(rows, status.into(), keep_selection);
+            return;
+        }
+        if let Some(filter) = crate::end_task::query(&raw) {
+            self.queue_file_search(None);
+            let rows: Vec<Row> = crate::end_task::running(filter)
+                .into_iter()
+                .take(9)
+                .map(|(name, count)| {
+                    let title = match count {
+                        1 => format!("End {name}"),
+                        _ => format!("End {name} ({count} processes)"),
+                    };
+                    Row::App {
+                        app: apps::action(&title, &format!("{}{name}", crate::end_task::URI)),
+                        category: "Running program",
+                    }
+                })
+                .collect();
+            let status = if rows.is_empty() {
+                "No program you can end matches."
+            } else {
+                "↑ ↓ Select    Enter End (asks first)"
+            };
+            self.last_query.replace(raw);
+            self.panel.update_rows(rows, status.into(), keep_selection);
+            return;
+        }
+        if let Some(typed) = crate::qr_view::query(&raw) {
+            self.queue_file_search(None);
+            // With nothing typed, the text copied last.
+            let text = if typed.is_empty() {
+                self.clipboard_history.borrow().front().cloned()
+            } else {
+                Some(typed.to_owned())
+            };
+            let rows: Vec<Row> = text
+                .filter(|text| crate::qr_view::fits(text))
+                .map(|text| Row::App {
+                    app: qr_action(&text),
+                    category: "QR code",
+                })
+                .into_iter()
+                .collect();
+            let status = if rows.is_empty() {
+                "Type a link or a short text after qr."
+            } else {
+                "Enter Show code for your phone"
             };
             self.last_query.replace(raw);
             self.panel.update_rows(rows, status.into(), keep_selection);
@@ -2332,7 +2421,14 @@ impl Ui {
             );
         }
         if !files_only && !query.trim().is_empty() {
-            if let Some((engine, url)) = crate::web_search::shortcut(query) {
+            let custom_match = {
+                let settings = self.settings.borrow();
+                crate::web_search::custom_shortcut(query, &settings.search_shortcuts)
+                    .map(|(engine, url)| (engine.to_owned(), url))
+            };
+            if let Some((engine, url)) = custom_match.or_else(|| {
+                crate::web_search::shortcut(query).map(|(engine, url)| (engine.to_owned(), url))
+            }) {
                 rows.insert(
                     0,
                     Row::App {
@@ -2347,6 +2443,15 @@ impl Ui {
                     },
                 );
             } else if let Some(url) = crate::web_search::address(query) {
+                if crate::qr_view::fits(&url) {
+                    rows.insert(
+                        0,
+                        Row::App {
+                            app: qr_action(&url),
+                            category: "QR code",
+                        },
+                    );
+                }
                 rows.insert(
                     0,
                     Row::App {
@@ -2354,6 +2459,18 @@ impl Ui {
                         category: "Web address",
                     },
                 );
+            }
+        }
+        if !files_only {
+            for &(name, target) in windows_tools(query) {
+                if !rows.iter().any(
+                    |row| matches!(row, Row::App { app, .. } if app.name.eq_ignore_ascii_case(name)),
+                ) {
+                    rows.push(Row::App {
+                        app: apps::action(name, target),
+                        category: "Windows tool",
+                    });
+                }
             }
         }
         rows.truncate(9);
@@ -2412,6 +2529,17 @@ impl Ui {
 
     fn pin_selected(&self) {
         self.finish_search();
+        if let Some(text) = self.panel.selected_clipboard_text() {
+            {
+                let mut settings = self.settings.borrow_mut();
+                crate::clipboard::toggle_pin(&mut settings.pinned_clips, &text);
+            }
+            if let Err(error) = self.settings.borrow().save(&self.settings_file) {
+                self.message("Could not save pinned clip", &error.to_string());
+            }
+            self.refresh_rows(true);
+            return;
+        }
         let Some(app) = self.panel.selected() else {
             return;
         };
@@ -2555,6 +2683,18 @@ impl Ui {
                 return;
             }
             self.dismiss_panel(false, false);
+            if let apps::Target::Action(uri) = &app.target
+                && let Some(name) = uri.strip_prefix(crate::end_task::URI)
+            {
+                crate::end_task::ask(name.to_owned(), None, None);
+                return;
+            }
+            if let apps::Target::Action(uri) = &app.target
+                && let Some(text) = uri.strip_prefix(crate::qr_view::URI)
+            {
+                crate::qr_view::show(text);
+                return;
+            }
             self.open_app(app);
         }
     }
@@ -2596,6 +2736,18 @@ impl Ui {
         }
         if app.location().is_none() && app.name == "GlassDrift Settings" {
             self.show_studio(Page::Settings);
+            return;
+        }
+        if matches!(&app.target, apps::Target::Action(uri) if uri == "glassdrift:ocr") {
+            self.copy_text_from_picture(None);
+            return;
+        }
+        if matches!(&app.target, apps::Target::Action(uri) if uri == "glassdrift:ocr-file") {
+            match crate::ocr::choose_picture(self.active_dock().hwnd) {
+                Ok(Some(picture)) => self.copy_text_from_picture(Some(picture)),
+                Ok(None) => {}
+                Err(error) => self.message("Could not open the picture", &error.to_string()),
+            }
             return;
         }
         if matches!(&app.target, apps::Target::Action(uri) if uri == "glassdrift:photo-wallpaper") {
@@ -2766,7 +2918,7 @@ impl Ui {
             let _ = TrackMouseEvent(&mut track);
         }
         let mut visual = dock.visual.borrow_mut();
-        visual.pointer = Some(point.x as f32 / layout.scale);
+        visual.pointer = Some(layout.split(point)[0]);
         let unchanged = visual.hover == item;
         visual.hover = item;
         drop(visual);
@@ -2797,12 +2949,20 @@ impl Ui {
             let settings = self.settings.borrow();
             self.resize.set(Some(match edge {
                 ResizeEdge::Top => DockResize::Height {
-                    start: pointer.y,
+                    start: if layout.upright() {
+                        pointer.x
+                    } else {
+                        pointer.y
+                    },
                     initial: settings.dock_size,
                     dpi_scale: layout.dpi_scale,
                 },
                 ResizeEdge::Left | ResizeEdge::Right => DockResize::Width {
-                    start: pointer.x,
+                    start: if layout.upright() {
+                        pointer.y
+                    } else {
+                        pointer.x
+                    },
                     initial: settings.dock_width,
                     layout,
                     direction: if matches!(edge, ResizeEdge::Left) {
@@ -3024,7 +3184,14 @@ impl Ui {
                 initial,
                 dpi_scale,
             } => {
-                let delta = (start - pointer.y) as f32 / dpi_scale;
+                // Away from the screen's edge is thicker.
+                let moved = match settings.dock_edge {
+                    DockEdge::Bottom => start - pointer.y,
+                    DockEdge::Top => pointer.y - start,
+                    DockEdge::Left => pointer.x - start,
+                    DockEdge::Right => start - pointer.x,
+                };
+                let delta = moved as f32 / dpi_scale;
                 let new = (f32::from(initial) + delta * 100.0 / 87.0).round().clamp(
                     f32::from(*DOCK_SIZE_RANGE.start()),
                     f32::from(*DOCK_SIZE_RANGE.end()),
@@ -3037,17 +3204,21 @@ impl Ui {
                 layout,
                 direction,
             } => {
-                let delta = (pointer.x - start) * direction;
+                let (at, length) = if layout.upright() {
+                    (pointer.y, layout.height)
+                } else {
+                    (pointer.x, layout.width)
+                };
+                let delta = (at - start) * direction;
                 let edge = if direction < 0 {
                     layout.display_left
                 } else {
                     layout.display_left + layout.display_width - 1
                 };
-                let width = if delta > 0 && (pointer.x - edge).abs() <= 8 {
+                let width = if delta > 0 && (at - edge).abs() <= 8 {
                     100.0
                 } else {
-                    ((layout.width + 2 * delta) as f32 * 1000.0 / layout.display_width as f32)
-                        .round()
+                    ((length + 2 * delta) as f32 * 1000.0 / layout.display_width as f32).round()
                         / 10.0
                 };
                 let new = if delta == 0 {
@@ -3146,6 +3317,9 @@ impl Ui {
         let Some(dock) = self.dock_for(hwnd) else {
             return false;
         };
+        if self.open_dropped(&dock, &paths, point) {
+            return true;
+        }
         let mut settings = self.settings.borrow_mut();
         let remaining = MAX_PINS.saturating_sub(settings.pins.len());
         let Some(mut index) = dock.layout.get().drop_insertion(point, settings.pins.len()) else {
@@ -3176,6 +3350,62 @@ impl Ui {
             self.changed_pins();
         }
         changed
+    }
+
+    /// Files dropped on an app open in it.
+    fn open_dropped(&self, dock: &DockWindow, paths: &[String], point: POINT) -> bool {
+        if !apps::opens_in_app(paths) {
+            return false;
+        }
+        let layout = dock.layout.get();
+        let Some(Item::Pin(index)) = layout.hit(point, &Visual::default()) else {
+            return false;
+        };
+        let Some(app) = self
+            .entries
+            .borrow()
+            .get(index)
+            .filter(|app| app.is_app())
+            .map(|app| app.installed_alias(&self.index.borrow()).clone())
+        else {
+            return false;
+        };
+        let paths = paths.to_vec();
+        self.work_at_once(move || match apps::open_with(&app, &paths) {
+            Ok(()) => Event::Launched(app, false),
+            Err(error) => Event::LaunchFailed(format!("{}\n\n{error}", app.name)),
+        });
+        true
+    }
+
+    fn run_selection_as_admin(&self) {
+        self.finish_search();
+        let Some(app) = self.panel.selected().filter(|app| !app.is_action()) else {
+            return;
+        };
+        self.dismiss_panel(false, false);
+        self.work_at_once(move || match apps::run_as_admin(&app) {
+            // Saying no to Windows is not a failure.
+            Err(error) if error.code().0 as u32 != 0x800704C7 => {
+                Event::LaunchFailed(format!("{}\n\n{error}", app.name))
+            }
+            _ => Event::Launched(app, false),
+        });
+    }
+
+    fn confirm_forget(&self, ssid: &str) -> bool {
+        self.quick_panel.hide();
+        let text = crate::wide(&format!(
+            "Forget the Wi-Fi network \"{ssid}\"? You will need its password to join it again."
+        ));
+        unsafe {
+            MessageBoxW(
+                Some(self.dock),
+                PCWSTR(text.as_ptr()),
+                w!("GlassDrift"),
+                MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_TOPMOST | MB_SETFOREGROUND,
+            ) == IDYES
+        }
     }
 
     fn focus_dock(&self) {
@@ -3384,6 +3614,9 @@ impl Ui {
             "Pin destination"
         };
         let mut entries = vec![(1, "Open", false)];
+        if app.is_app() {
+            entries.push((5, "Run as administrator", false));
+        }
         if !app.is_action() {
             entries.push((2, pin_label, false));
         }
@@ -3401,6 +3634,7 @@ impl Ui {
         self.panel.menu_open.set(false);
         match choice {
             1 => self.open_selection(),
+            5 => self.run_selection_as_admin(),
             2 if pinned => {
                 self.settings
                     .borrow_mut()
@@ -3435,6 +3669,7 @@ impl Ui {
     }
 
     fn show_menu(&self, point: POINT) {
+        let edge = self.settings.borrow().dock_edge;
         self.hide_preview();
         let entries = [
             (1, "Quick access", false),
@@ -3450,6 +3685,34 @@ impl Ui {
                     "Edit dock"
                 },
                 false,
+            ),
+            (12, "Move dock to the bottom", edge == DockEdge::Bottom),
+            (13, "Move dock to the top", edge == DockEdge::Top),
+            (14, "Move dock to the left", edge == DockEdge::Left),
+            (15, "Move dock to the right", edge == DockEdge::Right),
+            (
+                11,
+                if self.settings.borrow().alt_tab {
+                    "Use the Windows Alt+Tab"
+                } else {
+                    "Use GlassDrift's Alt+Tab"
+                },
+                false,
+            ),
+            (
+                17,
+                "Badges and progress on the dock",
+                self.settings.borrow().badges,
+            ),
+            (
+                18,
+                "Offer to copy text after a screenshot",
+                self.settings.borrow().snip_text,
+            ),
+            (
+                16,
+                "Caps Lock and download notices",
+                self.settings.borrow().notices,
             ),
             (
                 8,
@@ -3482,6 +3745,18 @@ impl Ui {
             2 => self.show_studio(Page::Widgets),
             3 => self.show_studio(Page::Settings),
             9 => self.open_releases(),
+            choice @ 12..=15 => {
+                let edge = [
+                    DockEdge::Bottom,
+                    DockEdge::Top,
+                    DockEdge::Left,
+                    DockEdge::Right,
+                ][choice - 12];
+                self.settings.borrow_mut().dock_edge = edge;
+                self.save();
+                self.rebuild_dock();
+                self.update_studio();
+            }
             4 => {
                 self.set_editing(!self.editing.get());
                 if self.editing.get() {
@@ -3493,6 +3768,31 @@ impl Ui {
                 self.rebuild_dock();
                 self.show_dock();
                 self.sync_taskbar();
+            }
+            11 => {
+                let on = !self.settings.borrow().alt_tab;
+                self.settings.borrow_mut().alt_tab = on;
+                self.save();
+                crate::switcher::set(on);
+            }
+            16 => {
+                let on = !self.settings.borrow().notices;
+                self.settings.borrow_mut().notices = on;
+                self.save();
+                crate::notices::set(on);
+            }
+            18 => {
+                let on = !self.settings.borrow().snip_text;
+                self.settings.borrow_mut().snip_text = on;
+                self.save();
+                crate::notices::set_snips(on);
+            }
+            17 => {
+                let on = !self.settings.borrow().badges;
+                self.settings.borrow_mut().badges = on;
+                self.save();
+                crate::badges::set(on, self.dock);
+                self.render_soon();
             }
             8 => {
                 let hide = !self.settings.borrow().hide_taskbar;
@@ -3532,8 +3832,16 @@ impl Ui {
         self.update_studio();
         let dock = self.active_dock();
         let layout = dock.layout.get();
-        self.studio
-            .show(page, dock.area.get(), layout.origin.y, layout.dpi_scale);
+        self.studio.show(
+            page,
+            dock.area.get(),
+            if layout.edge == DockEdge::Bottom {
+                layout.origin.y
+            } else {
+                dock.area.get().bottom
+            },
+            layout.dpi_scale,
+        );
     }
 
     fn widget_view(
@@ -3553,12 +3861,18 @@ impl Ui {
                     view.value = weather.display.clone();
                     view.detail = format!("{} · {}", weather.place, weather.condition);
                     view.active = true;
+                    view.is_sample = false;
                 } else if settings.weather_city.is_empty() {
                     view.value = "Set weather city".into();
                 } else {
                     view.value = "Weather unavailable".into();
                     view.detail = settings.weather_city.clone();
                 }
+            }
+            Widget::WorldClocks if !settings.world_clocks.is_empty() => {
+                let (labels, times) = crate::widgets::world_times_for(&settings.world_clocks);
+                view.world_labels = labels;
+                view.world_times = times;
             }
             Widget::Upcoming => {
                 let now = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
@@ -3618,6 +3932,10 @@ impl Ui {
             }
             studio::UPDATES => {
                 self.open_releases();
+                return;
+            }
+            studio::TOOLS => {
+                self.tools_menu(cursor());
                 return;
             }
             studio::EDIT_DOCK => {
@@ -3926,6 +4244,13 @@ impl Ui {
         }
     }
 
+    /// Puts the words of a picture on the clipboard: the one given, or else the
+    /// part of the screen selected in the Windows snipping overlay.
+    fn copy_text_from_picture(&self, picture: Option<Vec<u8>>) {
+        crate::notices::prepare();
+        crate::ocr::copy_words(self.dock, picture);
+    }
+
     fn choose_wallpaper(&self, fill: bool) {
         use windows::Win32::UI::Shell::{DWPOS_FILL, DWPOS_FIT};
         let position = if fill { DWPOS_FILL } else { DWPOS_FIT };
@@ -3961,7 +4286,7 @@ impl Ui {
         let layout = self.active_dock().layout.get();
         // Where the press fell, from -0.5 at the slot's left edge to 0.5.
         let at = press_x.map_or(0.0, |px| {
-            (px as f32 / layout.scale - layout.center(Item::Pin(index)))
+            (px as f32 / layout.scale - layout.x_of(Item::Pin(index)))
                 / layout.slot_width(index).max(1.0)
         });
         match widget {
@@ -4280,23 +4605,23 @@ impl Ui {
             .borrow()
             .iter()
             .position(|item| Widget::of(item) == Some(Widget::SystemMonitor));
-        let anchor = POINT {
-            x: index.map_or_else(
-                || cursor().x,
-                |index| {
-                    layout.origin.x
-                        + (layout.center(Item::Pin(index)) * layout.scale).round() as i32
-                },
-            ),
-            y: layout.origin.y,
-        };
+        let along = index.map_or_else(
+            || {
+                let pointer = cursor();
+                layout.split(POINT {
+                    x: pointer.x - layout.origin.x,
+                    y: pointer.y - layout.origin.y,
+                })[0]
+            },
+            |index| layout.center(Item::Pin(index)),
+        );
         let mut monitor = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
         let work = if unsafe {
             GetMonitorInfoW(
-                MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST),
+                MonitorFromPoint(layout.origin, MONITOR_DEFAULTTONEAREST),
                 &mut monitor,
             )
             .as_bool()
@@ -4305,6 +4630,9 @@ impl Ui {
         } else {
             dock.area.get()
         };
+        // The monitor opens ten above its anchor, and is pushed back on screen.
+        let (x, bottom, work) = layout.popup_bounds(along, work, 10);
+        let anchor = POINT { x, y: bottom + 10 };
         let usage = self.widgets.borrow().metrics.resources;
         self.resource_monitor
             .show(anchor, work, layout.dpi_scale, usage);
@@ -4684,8 +5012,20 @@ impl Ui {
 
     fn widget_menu(&self, widget: Widget, point: POINT) {
         const FIRST_SIZE: usize = 10;
+        const FIRST_AI_PROVIDER: usize = 30;
         let mut choices = Vec::new();
         match widget {
+            Widget::AiLimits => {
+                let enabled = self.settings.borrow().ai_limits_providers();
+                for (i, provider) in crate::ai_usage::AiProvider::ALL.into_iter().enumerate() {
+                    choices.push((
+                        FIRST_AI_PROVIDER + i,
+                        provider.menu_label(),
+                        enabled.contains(&provider),
+                    ));
+                }
+                choices.push((0, "", false));
+            }
             Widget::SystemMonitor => choices.push((1, "Show resource details", false)),
             Widget::Clock => choices.push((1, "Windows date and time settings", false)),
             Widget::Stopwatch => {
@@ -4826,6 +5166,21 @@ impl Ui {
             self.save();
             self.rebuild_dock();
         }
+        if let Some(provider) = choice
+            .checked_sub(FIRST_AI_PROVIDER)
+            .and_then(|index| crate::ai_usage::AiProvider::ALL.get(index))
+            && self
+                .settings
+                .borrow_mut()
+                .toggle_ai_limits_provider(*provider)
+        {
+            self.save();
+            self.remote_attempts.borrow_mut().remove(&Widget::AiLimits);
+            self.request_widget_data(true);
+            self.update_studio();
+            self.render_soon();
+            return;
+        }
         match choice {
             1 => self.activate_widget(widget),
             2 => match widget {
@@ -4875,7 +5230,14 @@ impl Ui {
             8 => self.open_social_profile(widget),
             9 => self.set_social_count(widget),
             20 => {
-                if let Some(url) = crate::ai_usage::dashboard(widget) {
+                let url = if widget == Widget::AiLimits {
+                    Some(crate::ai_usage::ai_limits_dashboard(
+                        &self.settings.borrow().ai_limits_providers(),
+                    ))
+                } else {
+                    crate::ai_usage::dashboard(widget)
+                };
+                if let Some(url) = url {
                     self.launch(apps::action(widget.name(), url));
                 }
             }
@@ -4903,6 +5265,7 @@ impl Ui {
     fn media_selection(&self) -> MediaSelection {
         let settings = self.settings.borrow();
         MediaSelection {
+            lyrics: settings.lyrics,
             style: settings.media_visualizer,
             appearance: settings.media_visualizer_appearance,
             size: settings.widget_size(Widget::NowPlaying),
@@ -4916,7 +5279,7 @@ impl Ui {
         let layout = self.active_dock().layout.get();
         let icon_size = self.settings.borrow().icon_size;
         let toggles = self.widgets.borrow().local.probe.quick_toggles;
-        let x = press_x.map(|px| px as f32 / layout.scale - layout.center(Item::Pin(index)));
+        let x = press_x.map(|px| px as f32 / layout.scale - layout.x_of(Item::Pin(index)));
         let spot = x.and_then(|x| {
             crate::widget_tiles::quick_toggle_at(layout.slot_width(index), icon_size, x)
         });
@@ -4991,7 +5354,11 @@ impl Ui {
             layout,
             index.map_or_else(
                 || {
-                    let middle = (work.left + work.right) / 2 - layout.origin.x;
+                    let middle = if layout.upright() {
+                        (work.top + work.bottom) / 2 - layout.origin.y
+                    } else {
+                        (work.left + work.right) / 2 - layout.origin.x
+                    };
                     middle as f32 / layout.scale
                 },
                 |index| layout.center(Item::Pin(index)),
@@ -5124,6 +5491,11 @@ impl Ui {
             MediaAction::Previous => crate::media::send(crate::media::Command::Previous),
             MediaAction::Next => crate::media::send(crate::media::Command::Next),
             MediaAction::More => self.media_panel.toggle_options(),
+            MediaAction::Lyrics(on) => {
+                self.settings.borrow_mut().lyrics = on;
+                self.save();
+                self.media_panel.update(self.media_selection());
+            }
             MediaAction::Seek(seconds) => {
                 crate::media::send(crate::media::Command::Seek(seconds as f32));
             }
@@ -5294,6 +5666,7 @@ impl Ui {
             // no saved handle or manual count to pass along.
             tiktok_handle: None,
             tiktok_manual_count: None,
+            ai_limits_providers: settings.ai_limits_providers(),
             ..Default::default()
         }
     }
@@ -5996,6 +6369,240 @@ impl Ui {
         true
     }
 
+    fn sync_list_hotkeys(&self) {
+        let (todo_mode, notes_mode) = {
+            let settings = self.settings.borrow();
+            (settings.todo_hotkey, settings.notes_hotkey)
+        };
+        for (id, mode, key) in [
+            (TODO_HOTKEY, todo_mode, b'T'),
+            (NOTES_HOTKEY, notes_mode, b'N'),
+        ] {
+            unsafe {
+                let _ = UnregisterHotKey(Some(self.dock), id);
+                let modifiers = match mode {
+                    crate::settings::HotkeyMode::CtrlAlt => MOD_CONTROL | MOD_ALT,
+                    crate::settings::HotkeyMode::CtrlAltShift => MOD_CONTROL | MOD_ALT | MOD_SHIFT,
+                    crate::settings::HotkeyMode::Disabled => continue,
+                };
+                // Another program may own the combination; the tiles still work.
+                let _ = RegisterHotKey(
+                    Some(self.dock),
+                    id,
+                    modifiers | MOD_NOREPEAT,
+                    u32::from(key),
+                );
+            }
+        }
+    }
+
+    fn pick_settings_file(&self, owner: HWND, save: bool) -> Option<PathBuf> {
+        use windows::Win32::Foundation::ERROR_CANCELLED;
+        use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+        use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+        use windows::Win32::UI::Shell::{
+            FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT, FileOpenDialog,
+            FileSaveDialog, IFileOpenDialog, IFileSaveDialog, SIGDN_FILESYSPATH,
+        };
+        unsafe {
+            let filters = [COMDLG_FILTERSPEC {
+                pszName: w!("GlassDrift settings (*.json)"),
+                pszSpec: w!("*.json"),
+            }];
+            let item = if save {
+                let dialog: IFileSaveDialog =
+                    CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+                let _ = dialog.SetTitle(w!("Export GlassDrift settings"));
+                let _ = dialog.SetOptions(
+                    dialog.GetOptions().unwrap_or_default()
+                        | FOS_FORCEFILESYSTEM
+                        | FOS_OVERWRITEPROMPT,
+                );
+                let _ = dialog.SetFileTypes(&filters);
+                let _ = dialog.SetDefaultExtension(w!("json"));
+                let _ = dialog.SetFileName(w!("glassdrift-settings.json"));
+                if let Err(err) = dialog.Show(Some(owner)) {
+                    let _ = err.code() == ERROR_CANCELLED.to_hresult();
+                    return None;
+                }
+                dialog.GetResult().ok()?
+            } else {
+                let dialog: IFileOpenDialog =
+                    CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+                let _ = dialog.SetTitle(w!("Import GlassDrift settings"));
+                let _ = dialog.SetOptions(
+                    dialog.GetOptions().unwrap_or_default()
+                        | FOS_FORCEFILESYSTEM
+                        | FOS_FILEMUSTEXIST,
+                );
+                let _ = dialog.SetFileTypes(&filters);
+                if let Err(err) = dialog.Show(Some(owner)) {
+                    let _ = err.code() == ERROR_CANCELLED.to_hresult();
+                    return None;
+                }
+                dialog.GetResult().ok()?
+            };
+            let path = apps::shell_string(item.GetDisplayName(SIGDN_FILESYSPATH).ok()?);
+            (!path.is_empty()).then(|| PathBuf::from(path))
+        }
+    }
+
+    fn tools_menu(&self, point: POINT) {
+        let owner = if unsafe { IsWindowVisible(self.studio.hwnd).as_bool() } {
+            self.studio.hwnd
+        } else {
+            self.active_dock().hwnd
+        };
+        let (todo_label, notes_label, clip_count) = {
+            let settings = self.settings.borrow();
+            (
+                format!("To-do hotkey: {}", settings.todo_hotkey.label('T')),
+                format!("Notes hotkey: {}", settings.notes_hotkey.label('N')),
+                self.clipboard_history.borrow().len(),
+            )
+        };
+        let clear_label = if clip_count > 0 {
+            format!("Clear clipboard history ({clip_count})")
+        } else {
+            "Clear clipboard history".into()
+        };
+        let choices = [
+            (1, "Export settings…", false),
+            (2, "Import settings…", false),
+            (3, todo_label.as_str(), false),
+            (4, notes_label.as_str(), false),
+            (5, clear_label.as_str(), false),
+            (6, "Set world clocks…", false),
+            (7, "Set search shortcuts…", false),
+        ];
+        match self.popup(owner, point, &choices) {
+            1 => {
+                if let Some(path) = self.pick_settings_file(owner, true) {
+                    let exported = self.settings.borrow().export_to(&path);
+                    if let Err(error) = exported {
+                        self.message("Could not export settings", &error.to_string());
+                    } else {
+                        self.message(
+                            "Settings exported",
+                            &format!(
+                                "Saved preferences (without API keys or pinned clips) to {}.",
+                                path.display()
+                            ),
+                        );
+                    }
+                }
+            }
+            2 => {
+                if let Some(path) = self.pick_settings_file(owner, false) {
+                    match Settings::import_from(&path) {
+                        Ok(mut imported) => {
+                            imported.pinned_clips = self.settings.borrow().pinned_clips.clone();
+                            let shortcut = imported.shortcut;
+                            if let Err(error) = imported.save(&self.settings_file) {
+                                self.message(
+                                    "Could not save imported settings",
+                                    &error.to_string(),
+                                );
+                                return;
+                            }
+                            *self.settings.borrow_mut() = imported;
+                            self.sync_taskbar();
+                            self.sync_list_hotkeys();
+                            let _ = self.set_hotkey(shortcut);
+                            {
+                                let settings = self.settings.borrow();
+                                theme::set_accent(&settings.accent);
+                                theme::configure(settings.appearance, settings.glass_finish);
+                                theme::set_high_contrast(
+                                    self.system_contrast.get() || settings.high_contrast,
+                                );
+                            }
+                            self.changed_pins();
+                            self.update_studio();
+                            self.update_tooltips();
+                            self.render_soon();
+                        }
+                        Err(error) => {
+                            self.message(
+                                "Invalid settings file",
+                                &format!("Could not import {}: {error}", path.display()),
+                            );
+                        }
+                    }
+                }
+            }
+            3 => {
+                {
+                    let mut settings = self.settings.borrow_mut();
+                    settings.todo_hotkey = settings.todo_hotkey.next();
+                }
+                self.sync_list_hotkeys();
+                if let Err(error) = self.settings.borrow().save(&self.settings_file) {
+                    self.message("Could not save settings", &error.to_string());
+                }
+            }
+            4 => {
+                {
+                    let mut settings = self.settings.borrow_mut();
+                    settings.notes_hotkey = settings.notes_hotkey.next();
+                }
+                self.sync_list_hotkeys();
+                if let Err(error) = self.settings.borrow().save(&self.settings_file) {
+                    self.message("Could not save settings", &error.to_string());
+                }
+            }
+            5 => {
+                self.clipboard_history.borrow_mut().clear();
+                if crate::clipboard::query(&self.panel.query()).is_some() {
+                    self.refresh_rows(false);
+                }
+            }
+            6 => {
+                let current =
+                    crate::ui_tools::format_world_clocks(&self.settings.borrow().world_clocks);
+                if let Some(input) = self.prompt(
+                    owner,
+                    "World Clocks",
+                    "Up to 3 LABEL=Windows Time Zone entries (blank resets defaults)",
+                    &current,
+                ) {
+                    match crate::ui_tools::parse_world_clocks(&input) {
+                        Ok(clocks) => {
+                            self.settings.borrow_mut().world_clocks = clocks;
+                            if let Err(error) = self.settings.borrow().save(&self.settings_file) {
+                                self.message("Could not save settings", &error.to_string());
+                            }
+                            self.render_soon();
+                        }
+                        Err(error) => self.message("Invalid world clocks", &error),
+                    }
+                }
+            }
+            7 => {
+                let current = crate::ui_tools::format_search_shortcuts(
+                    &self.settings.borrow().search_shortcuts,
+                );
+                if let Some(input) = self.prompt(
+                    owner,
+                    "Search Shortcuts",
+                    "Comma-separated key=https://...{query} entries (blank clears all)",
+                    &current,
+                ) {
+                    match crate::ui_tools::parse_search_shortcuts(&input) {
+                        Ok(shortcuts) => {
+                            self.settings.borrow_mut().search_shortcuts = shortcuts;
+                            if let Err(error) = self.settings.borrow().save(&self.settings_file) {
+                                self.message("Could not save settings", &error.to_string());
+                            }
+                        }
+                        Err(error) => self.message("Invalid search shortcuts", &error),
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn popup(&self, owner: HWND, point: POINT, entries: &[(usize, &str, bool)]) -> usize {
         // The menu takes focus, which must not dismiss the window it came from.
         let was_menu_open = self.panel.menu_open.replace(true);
@@ -6204,7 +6811,13 @@ impl Ui {
                             .as_ref()
                             .is_some_and(|preview| preview.contains(pointer))));
             let revealed = pointer_monitor.is_some_and(|monitor| {
-                pointer_reveals_dock(pointer, dock.dock_rect(), monitor, visible)
+                pointer_reveals_dock(
+                    pointer,
+                    dock.dock_rect(),
+                    monitor,
+                    visible,
+                    dock.layout.get().edge,
+                )
             });
             self.set_dock_window_visible(&dock, held_open || revealed);
         }
@@ -6489,17 +7102,54 @@ fn dock_on_monitor(dock: RECT, monitor: RECT) -> bool {
         && dock.bottom > monitor.top
 }
 
-fn pointer_reveals_dock(pointer: POINT, dock: RECT, monitor: RECT, visible: bool) -> bool {
-    let top = if visible {
-        dock.top
-    } else {
-        monitor.bottom - 2
-    };
+fn pointer_reveals_dock(
+    pointer: POINT,
+    dock: RECT,
+    monitor: RECT,
+    visible: bool,
+    edge: DockEdge,
+) -> bool {
+    // From the screen's edge out to the dock, or just the edge while it is hidden.
+    let mut zone = dock;
+    match edge {
+        DockEdge::Bottom => {
+            zone.top = if visible {
+                dock.top
+            } else {
+                monitor.bottom - 2
+            };
+            zone.bottom = monitor.bottom;
+        }
+        DockEdge::Top => {
+            zone.top = monitor.top;
+            zone.bottom = if visible {
+                dock.bottom
+            } else {
+                monitor.top + 2
+            };
+        }
+        DockEdge::Left => {
+            zone.left = monitor.left;
+            zone.right = if visible {
+                dock.right
+            } else {
+                monitor.left + 2
+            };
+        }
+        DockEdge::Right => {
+            zone.left = if visible {
+                dock.left
+            } else {
+                monitor.right - 2
+            };
+            zone.right = monitor.right;
+        }
+    }
     dock_on_monitor(dock, monitor)
-        && pointer.x >= dock.left
-        && pointer.x < dock.right
-        && pointer.y >= top
-        && pointer.y < monitor.bottom
+        && pointer.x >= zone.left
+        && pointer.x < zone.right
+        && pointer.y >= zone.top
+        && pointer.y < zone.bottom
 }
 
 fn primary_monitor() -> MONITORINFO {
@@ -6638,6 +7288,7 @@ fn select_dock_displays(
 }
 
 fn dock_layouts_for_displays(
+    edge: DockEdge,
     displays: &[DisplayInfo],
     dock_size: u8,
     dock_width: Option<f32>,
@@ -6649,7 +7300,8 @@ fn dock_layouts_for_displays(
         .iter()
         .map(|display| {
             let area = display.work;
-            let layout = Layout::new(
+            let layout = Layout::on(
+                edge,
                 area,
                 display.dpi,
                 dock_size,
@@ -6836,7 +7488,9 @@ unsafe extern "system" fn dock_proc(
                 if let Some(edge) = edge
                     && let Ok(caret) = LoadCursorW(
                         None,
-                        if matches!(edge, ResizeEdge::Top) {
+                        if matches!(edge, ResizeEdge::Top)
+                            != app.settings.borrow().dock_edge.upright()
+                        {
                             IDC_SIZENS
                         } else {
                             IDC_SIZEWE
@@ -7037,6 +7691,7 @@ unsafe extern "system" fn dock_proc(
                 PostQuitMessage(0);
             },
             ASYNC => app.events(),
+            crate::badges::CHANGED => app.render_soon(),
             RENDER => {
                 app.render_pending.set(false);
                 app.animate();
@@ -7194,6 +7849,13 @@ fn run_power(power: launcher::Power) -> std::result::Result<(), String> {
                 Err("Windows did not let the PC sleep.".to_owned())
             }
         }
+        Power::Hibernate => {
+            if unsafe { SetSuspendState(true, false, false) } {
+                Ok(())
+            } else {
+                Err("Hibernation is turned off on this PC.".to_owned())
+            }
+        }
         Power::SignOut => shutdown(&["/l"]),
         Power::Restart => shutdown(&["/r", "/t", "0"]),
         Power::Shutdown => shutdown(&["/s", "/t", "0"]),
@@ -7295,6 +7957,13 @@ unsafe extern "system" fn quick_panel_proc(
                 }
             }
             WM_CAPTURECHANGED => panel.cancel_drag(),
+            WM_RBUTTONUP => {
+                if let Some((ssid, profile)) = panel.saved_network_at(point(lp))
+                    && app.confirm_forget(&ssid)
+                {
+                    panel.forget_network(profile);
+                }
+            }
             WM_MOUSEWHEEL => panel.wheel((wp.0 >> 16) as u16 as i16),
             WM_KEYDOWN => {
                 let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
@@ -7449,6 +8118,43 @@ unsafe extern "system" fn wallpaper_browser_proc(
     unsafe { DefWindowProcW(hwnd, message, wp, lp) }
 }
 
+const WINDOWS_TOOLS: [(&str, &str); 11] = [
+    ("Control Panel", "control.exe"),
+    ("Device Manager", "devmgmt.msc"),
+    ("Disk Management", "diskmgmt.msc"),
+    ("Services", "services.msc"),
+    ("Event Viewer", "eventvwr.msc"),
+    ("Registry Editor", "regedit.exe"),
+    ("System Information", "msinfo32.exe"),
+    ("Performance Monitor", "perfmon.exe"),
+    ("Programs and Features", "appwiz.cpl"),
+    ("Network Connections", "ncpa.cpl"),
+    ("Recovery options", "ms-settings:recovery"),
+];
+
+/// The tools of Windows with a word starting with what is typed, which the Start
+/// menu mostly does not list. Also found by file name, such as `regedit`.
+fn windows_tools(query: &str) -> impl Iterator<Item = &'static (&'static str, &'static str)> {
+    let query = query.trim().to_lowercase();
+    WINDOWS_TOOLS.iter().filter(move |(name, target)| {
+        query.len() >= 3
+            && (name.to_lowercase().starts_with(&query)
+                || target.starts_with(&query)
+                || name
+                    .split(' ')
+                    .any(|word| word.to_lowercase().starts_with(&query)))
+    })
+}
+
+/// The search result that shows `text` as a QR code.
+fn qr_action(text: &str) -> App {
+    let line = text.lines().next().unwrap_or_default();
+    apps::action(
+        &format!("QR code for {line}"),
+        &format!("{}{text}", crate::qr_view::URI),
+    )
+}
+
 unsafe extern "system" fn resource_monitor_proc(
     hwnd: HWND,
     message: u32,
@@ -7465,12 +8171,17 @@ unsafe extern "system" fn resource_monitor_proc(
                 crate::perf::record_timer(crate::perf::TimerKind::ResourceMonitor);
                 monitor.refresh_glass();
             }
-            WM_ACTIVATE if wp.0 & 0xffff == WA_INACTIVE as usize => monitor.hide(),
+            WM_ACTIVATE if wp.0 & 0xffff == WA_INACTIVE as usize && !crate::end_task::asking() => {
+                monitor.hide()
+            }
             WM_LBUTTONUP => match monitor.click(point(lp)) {
                 resource_monitor::Action::Close => monitor.hide(),
                 resource_monitor::Action::TaskManager => {
                     monitor.hide();
                     app.launch(apps::action("Task Manager", "taskmgr.exe"));
+                }
+                resource_monitor::Action::End(pid, name) => {
+                    crate::end_task::ask(name, Some(pid), Some(monitor.hwnd.0 as isize));
                 }
                 resource_monitor::Action::None => {}
             },
@@ -7622,6 +8333,7 @@ unsafe extern "system" fn panel_proc(
                 }
             }
             UPDATE_ROWS => app.finish_search(),
+            crate::panel::ICONS => app.panel.take_icons(),
             WM_CONTEXTMENU => {
                 if lparam.0 != -1 {
                     app.panel.select_at(point(lparam));
@@ -7708,6 +8420,13 @@ unsafe extern "system" fn panel_keys(
         if message == WM_KEYDOWN {
             match key {
                 x if x == VK_ESCAPE.0 => app.dismiss_panel(true, true),
+                x if x == VK_RETURN.0
+                    && unsafe {
+                        GetKeyState(VK_CONTROL.0 as i32) < 0 && GetKeyState(VK_SHIFT.0 as i32) < 0
+                    } =>
+                {
+                    app.run_selection_as_admin();
+                }
                 x if x == VK_RETURN.0 => app.open_selection(),
                 x if x == VK_UP.0 => app.panel.navigate(-1),
                 x if x == VK_DOWN.0 => app.panel.navigate(1),
@@ -7891,49 +8610,64 @@ mod dock_visibility_tests {
     }
 
     #[test]
+    fn windows_tools_are_found_by_name_or_file() {
+        let first = |query| windows_tools(query).next().map(|tool| tool.0);
+        assert_eq!(first("device"), Some("Device Manager"));
+        assert_eq!(first("regedit"), Some("Registry Editor"));
+        assert_eq!(first("de"), None);
+    }
+
+    #[test]
     fn reveal_stays_open_between_the_display_edge_and_dock() {
         let pointer = |x, y| POINT { x, y };
         assert!(pointer_reveals_dock(
             pointer(-960, 1079),
             DOCK,
             DISPLAY,
-            false
+            false,
+            DockEdge::Bottom
         ));
         assert!(!pointer_reveals_dock(
             pointer(-1500, 1079),
             DOCK,
             DISPLAY,
-            false
+            false,
+            DockEdge::Bottom
         ));
         assert!(!pointer_reveals_dock(
             pointer(-960, 1050),
             DOCK,
             DISPLAY,
-            false
+            false,
+            DockEdge::Bottom
         ));
         assert!(pointer_reveals_dock(
             pointer(-960, 1050),
             DOCK,
             DISPLAY,
-            true
+            true,
+            DockEdge::Bottom
         ));
         assert!(pointer_reveals_dock(
             pointer(-960, 975),
             DOCK,
             DISPLAY,
-            true
+            true,
+            DockEdge::Bottom
         ));
         assert!(!pointer_reveals_dock(
             pointer(-960, 950),
             DOCK,
             DISPLAY,
-            true
+            true,
+            DockEdge::Bottom
         ));
         assert!(!pointer_reveals_dock(
             pointer(-960, 1080),
             DOCK,
             DISPLAY,
-            true
+            true,
+            DockEdge::Bottom
         ));
     }
 
@@ -8001,7 +8735,15 @@ mod dock_visibility_tests {
         assert_eq!(selected, monitors);
 
         let slots = [crate::dock::APP_SLOT_WIDTH; 6];
-        let layouts = dock_layouts_for_displays(&selected, 100, None, &slots, [5, 1], false);
+        let layouts = dock_layouts_for_displays(
+            DockEdge::Bottom,
+            &selected,
+            100,
+            None,
+            &slots,
+            [5, 1],
+            false,
+        );
         assert_eq!(layouts.len(), 3);
 
         for (display, (area, layout)) in monitors.iter().zip(&layouts) {
@@ -8062,6 +8804,7 @@ mod dock_visibility_tests {
         assert_eq!(empty_all, vec![fallback]);
 
         let single_layouts = dock_layouts_for_displays(
+            DockEdge::Bottom,
             &primary,
             100,
             None,
@@ -8078,6 +8821,7 @@ mod dock_visibility_tests {
     fn per_monitor_fullscreen_and_edge_reveal_stay_isolated_across_vertical_seams() {
         let monitors = mixed_dpi_monitor_setup();
         let layouts = dock_layouts_for_displays(
+            DockEdge::Bottom,
             &monitors,
             100,
             None,
@@ -8129,20 +8873,23 @@ mod dock_visibility_tests {
             seam_pointer,
             rects[1],
             monitors[1].monitor,
-            false
+            false,
+            DockEdge::Bottom
         ));
         assert!(!pointer_reveals_dock(
             seam_pointer,
             rects[0],
             monitors[1].monitor,
-            false
+            false,
+            DockEdge::Bottom
         ));
         // Crossing y = 0 onto DISPLAY3 no longer reveals DISPLAY1's dock.
         assert!(!pointer_reveals_dock(
             POINT { x: 100, y: 2 },
             rects[1],
             monitors[0].monitor,
-            true
+            true,
+            DockEdge::Bottom
         ));
     }
 
