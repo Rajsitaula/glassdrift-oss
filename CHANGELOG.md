@@ -1,5 +1,13 @@
 # GlassDrift changelog
 
+## v0.4.1
+
+### Widget stacks and memory
+
+- Drop a widget onto another widget to share its place on the dock. Turn through a stack with the mouse wheel, or let it cycle automatically when the pointer is away.
+- When GlassDrift is idle and its hidden windows release their buffers, it now asks Windows to return unused heap pages as well as trim its working set.
+
+[Compare v0.4.0 with v0.4.1](https://github.com/Rajsitaula/glassdrift-oss/compare/v0.4.0...v0.4.1)
 ## v0.4.0
 
 ### Compatibility, icons and AI Limits

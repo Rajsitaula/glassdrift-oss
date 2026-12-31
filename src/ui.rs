@@ -67,6 +67,11 @@ const LOCAL_WIDGET_TICK: usize = 11;
 const STATS_TICK: usize = 12;
 const WINDOW_OVERLAP_REFRESH: usize = 13;
 const TASKBAR_TICK: usize = 14;
+/// Frames of a stack turning over, and how often stacks turn by themselves.
+const TURN_TICK: usize = 15;
+const STACK_TICK: usize = 16;
+const STACK_MILLIS: u32 = 8_000;
+const TURN_SECONDS: f32 = 0.45;
 const WORKER_POOL_THREADS: usize = 4;
 const ASYNC: u32 = WM_APP + 1;
 const TRAY: u32 = WM_APP + 2;
@@ -77,6 +82,10 @@ const DISPLAY_LAYOUT: u32 = WM_APP + 6;
 const FRAME: u32 = WM_APP + 57;
 const PREVIEW_ACTIVATE: u32 = crate::preview::ACTIVATE;
 const PREVIEW_LEAVE: u32 = crate::preview::LEAVE;
+const PREVIEW_CLOSE_WINDOW: u32 = crate::preview::CLOSE;
+const PREVIEW_CLOSE: usize = 17;
+const IDLE_TRIM_RETRY: std::time::Duration = std::time::Duration::from_secs(20);
+const IDLE_TRIM_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 
 thread_local! {
     static STATE: RefCell<Option<Rc<Ui>>> = const { RefCell::new(None) };
@@ -141,7 +150,8 @@ impl DockDrop {
                 && let Some(dock) = app.dock_for(self.hwnd)
                 && let Some(point) = drop_client_point(self.hwnd, screen)
             {
-                insertion = dock.layout.get().drop_insertion(point, count);
+                let places = app.settings.borrow().pin_groups().len();
+                insertion = dock.layout.get().drop_insertion(point, places);
             }
             app.set_insertion_marker(insertion.map(|index| (self.hwnd, index)));
         }
@@ -466,6 +476,13 @@ struct Ui {
     running: RefCell<Vec<(App, Indicator)>>,
     /// Which open window belongs to which app, for badges and progress.
     window_apps: RefCell<Vec<(App, isize)>>,
+    /// The dock item whose windows the preview shows.
+    preview_at: Cell<Option<(HWND, Item)>>,
+    next_trim: Cell<Instant>,
+    /// How far each stack has turned, by the key of its first widget.
+    turns: RefCell<HashMap<String, usize>>,
+    /// The stacks turning over just now: since when, and which places.
+    turning: RefCell<Option<Turning>>,
     windows: RefCell<Vec<OpenWindow>>,
     widgets: RefCell<Widgets>,
     screen_time_dirty: Cell<bool>,
@@ -725,6 +742,10 @@ pub fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
             index_status: Cell::new(IndexStatus::Loading),
             running: RefCell::new(Vec::new()),
             window_apps: RefCell::new(Vec::new()),
+            preview_at: Cell::new(None),
+            next_trim: Cell::new(Instant::now() + IDLE_TRIM_RETRY),
+            turns: RefCell::new(HashMap::new()),
+            turning: RefCell::new(None),
             windows: RefCell::new(Vec::new()),
             widgets: RefCell::new(Widgets::default()),
             screen_time_dirty: Cell::new(false),
@@ -784,6 +805,7 @@ pub fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
         // Repairs what a copy that was ended by force may have left.
         crate::badges::give_back();
         crate::badges::set(app.settings.borrow().badges, app.dock);
+        SetTimer(Some(app.dock), STACK_TICK, STACK_MILLIS, None);
         if crate::perf::enabled() {
             SetTimer(Some(app.dock), STATS_TICK, 10_000, None);
         }
@@ -997,14 +1019,88 @@ impl Ui {
         for dock in self.docks_snapshot() {
             let next = target.and_then(|(hwnd, index)| (dock.hwnd == hwnd).then_some(index));
             let mut visual = dock.visual.borrow_mut();
-            if visual.insertion != next {
+            if visual.insertion != next || visual.onto.is_some() {
                 visual.insertion = next;
+                visual.onto = None;
                 changed = true;
             }
         }
         if changed {
             self.render_soon();
         }
+    }
+
+    fn set_stack_marker(&self, hwnd: HWND, place: usize) {
+        let mut changed = false;
+        for dock in self.docks_snapshot() {
+            let next = (dock.hwnd == hwnd).then_some(place);
+            let mut visual = dock.visual.borrow_mut();
+            if visual.onto != next || visual.insertion.is_some() {
+                visual.onto = next;
+                visual.insertion = None;
+                changed = true;
+            }
+        }
+        if changed {
+            self.render_soon();
+        }
+    }
+
+    /// The widget a dragged one is squarely over. `from` is the place it was
+    /// picked up from, when it was on the dock.
+    fn stack_target(&self, hwnd: HWND, point: POINT, from: Option<usize>) -> Option<usize> {
+        let layout = self.dock_for(hwnd)?.layout.get();
+        let places = self.settings.borrow().pin_groups().len();
+        let entries = self.entries.borrow();
+        let widget_at = |at: usize| entries.get(at).and_then(Widget::of).is_some();
+        if from.is_some_and(|from| from >= places || !widget_at(from)) {
+            return None;
+        }
+        layout
+            .stack_place(point, places)
+            .filter(|&place| Some(place) != from && widget_at(place))
+    }
+
+    /// Marks where a widget from a list would land: on a widget, or between.
+    fn mark_widget_drag(&self, target: Option<(HWND, usize)>, widget: bool) {
+        if widget
+            && let Some((hwnd, _)) = target
+            && let Some(dock) = self.dock_for(hwnd)
+            && let Some(place) = self.stack_target(hwnd, client_of(dock.layout.get()), None)
+        {
+            self.set_stack_marker(hwnd, place);
+        } else {
+            self.set_insertion_marker(target);
+        }
+    }
+
+    /// Puts a widget from a list into the stack of the one at this place,
+    /// pinning it first if it is new to the dock.
+    fn pin_onto(&self, app: App, place: usize) {
+        let Some(target) = self.first_key_at(place) else {
+            return;
+        };
+        let key = app.key();
+        self.pin_app(app);
+        {
+            let mut settings = self.settings.borrow_mut();
+            let groups = settings.pin_groups();
+            let together = groups.iter().any(|group| {
+                let has = |wanted: &str| group.iter().any(|&at| settings.pins[at].key() == wanted);
+                has(&key) && has(&target)
+            });
+            if together || !settings.pins.iter().any(|pin| pin.key() == key) {
+                return;
+            }
+            settings.stack_onto(&[key], &target);
+        }
+        self.changed_pins();
+    }
+
+    fn first_key_at(&self, place: usize) -> Option<String> {
+        let settings = self.settings.borrow();
+        let group = settings.pin_groups();
+        Some(settings.pins[group.get(place)?[0]].key())
     }
 
     fn discover(&self) {
@@ -1493,11 +1589,16 @@ impl Ui {
         let targets = select_dock_displays(&display, &connected, &fallback);
         let settings = self.settings.borrow();
         let catalog = self.index.borrow();
-        let mut entries: Vec<_> = settings
-            .pins
+        let groups = settings.pin_groups();
+        let turns = self.turns.borrow();
+        let mut entries: Vec<_> = groups
             .iter()
-            .map(|app| app.with_known_command(&catalog))
+            .map(|group| {
+                let shown = shown_of(&turns, &settings.pins, group);
+                settings.pins[group[shown]].with_known_command(&catalog)
+            })
             .collect();
+        drop(turns);
         let pins = entries.len();
         let min_dip_width = targets
             .iter()
@@ -1543,9 +1644,18 @@ impl Ui {
         let icon_setting = settings.icon_size;
         let opacity = settings.opacity;
         let tint = settings.tint;
+        // A stack is as wide as its widest, so the dock keeps still as it turns.
         let slot_widths: Vec<_> = entries
             .iter()
-            .map(|app| settings.dock_slot_width(app))
+            .enumerate()
+            .map(|(place, app)| {
+                groups
+                    .get(place)
+                    .into_iter()
+                    .flatten()
+                    .map(|&pin| settings.dock_slot_width(&settings.pins[pin]))
+                    .fold(settings.dock_slot_width(app), f32::max)
+            })
             .collect();
         let edge = settings.dock_edge;
         drop(settings);
@@ -1893,8 +2003,21 @@ impl Ui {
                 .map(|app| crate::badges::mark(app, &windows))
                 .collect()
         };
+        let stacks: Vec<(u8, u8)> = {
+            let turns = self.turns.borrow();
+            settings
+                .pin_groups()
+                .iter()
+                .map(|group| {
+                    let shown = shown_of(&turns, &settings.pins, group);
+                    (group.len() as u8, shown as u8)
+                })
+                .collect()
+        };
         for dock in &targets {
-            dock.visual.borrow_mut().marks.clone_from(&marks);
+            let mut visual = dock.visual.borrow_mut();
+            visual.marks.clone_from(&marks);
+            visual.stacks.clone_from(&stacks);
         }
         let mut item_keys = Vec::with_capacity(entries.len());
         let items: Vec<_> = entries
@@ -2603,7 +2726,160 @@ impl Ui {
         self.offer_social_setup(Widget::of(&app));
     }
 
+    /// Starts turning these stacks to their next widget, or the one before.
+    fn turn_stacks(&self, places: Vec<usize>, back: bool) {
+        if places.is_empty() || self.turning.borrow().is_some() {
+            return;
+        }
+        self.turning.replace(Some(Turning {
+            since: Instant::now(),
+            places,
+            back,
+            swapped: false,
+        }));
+        unsafe {
+            SetTimer(Some(self.dock), TURN_TICK, 15, None);
+        }
+        self.turn_frame();
+    }
+
+    /// The first half folds the old widget away, the second opens the new one.
+    fn turn_frame(&self) {
+        let Some(mut turning) = self.turning.borrow_mut().take() else {
+            return;
+        };
+        let done = if self.reduced_motion() {
+            1.0
+        } else {
+            (turning.since.elapsed().as_secs_f32() / TURN_SECONDS).min(1.0)
+        };
+        if done >= 0.5 && !turning.swapped {
+            turning.swapped = true;
+            self.swap_stacked(&turning.places, turning.back);
+        }
+        let height = ((1.0 - 2.0 * done).abs() * 100.0).round() as u8;
+        for dock in self.docks_snapshot() {
+            dock.visual.borrow_mut().turning = if done < 1.0 {
+                turning
+                    .places
+                    .iter()
+                    .map(|&place| (place, height))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+        }
+        if done < 1.0 {
+            self.turning.replace(Some(turning));
+        } else {
+            unsafe {
+                let _ = KillTimer(Some(self.dock), TURN_TICK);
+            }
+            self.update_tooltips();
+        }
+        self.draw_or_report();
+    }
+
+    fn swap_stacked(&self, places: &[usize], back: bool) {
+        let settings = self.settings.borrow();
+        let catalog = self.index.borrow();
+        let groups = settings.pin_groups();
+        let mut turns = self.turns.borrow_mut();
+        let mut entries = self.entries.borrow_mut();
+        for &place in places {
+            let (Some(group), Some(entry)) = (groups.get(place), entries.get_mut(place)) else {
+                continue;
+            };
+            let shown = shown_of(&turns, &settings.pins, group);
+            let next = (shown + if back { group.len() - 1 } else { 1 }) % group.len();
+            turns.insert(settings.pins[group[0]].key(), next);
+            *entry = settings.pins[group[next]].with_known_command(&catalog);
+        }
+    }
+
+    /// Every stack turns now and then, but not under the pointer.
+    fn turn_all_stacks(&self) {
+        if self.editing.get()
+            || self.paused.get()
+            || self.pointer.get().is_some()
+            || self.hover_dock.get().is_some()
+            || self.media_panel.visible()
+            || self.quick_panel.visible()
+        {
+            return;
+        }
+        let places = self
+            .settings
+            .borrow()
+            .pin_groups()
+            .iter()
+            .enumerate()
+            .filter(|(_, group)| group.len() > 1)
+            .map(|(place, _)| place)
+            .collect();
+        self.turn_stacks(places, false);
+    }
+
+    /// The wheel over a stack turns it by hand.
+    fn turn_under(&self, hwnd: HWND, screen: POINT, back: bool) {
+        let Some(dock) = self.dock_for(hwnd) else {
+            return;
+        };
+        let mut client = screen;
+        unsafe {
+            let _ = ScreenToClient(hwnd, &mut client);
+        }
+        let hit = dock.layout.get().hit(client, &dock.visual.borrow());
+        if let Some(Item::Pin(place)) = hit
+            && self
+                .settings
+                .borrow()
+                .pin_groups()
+                .get(place)
+                .is_some_and(|group| group.len() > 1)
+        {
+            self.hide_preview();
+            self.turn_stacks(vec![place], back);
+        }
+    }
+
+    /// Joins the widget in one place with the widget in another, or takes it out.
+    fn restack(&self, widget: Widget, with: Option<usize>) {
+        {
+            let mut settings = self.settings.borrow_mut();
+            let key = widget.item().key();
+            match with {
+                Some(place) => {
+                    let Some(other) = settings
+                        .pin_groups()
+                        .get(place)
+                        .map(|group| settings.pins[group[0]].key())
+                    else {
+                        return;
+                    };
+                    crate::stack::join(&mut settings.stacks, &other, &key);
+                }
+                None => {
+                    // It goes just after the stack it leaves.
+                    let groups = settings.pin_groups();
+                    let pin = settings.pins.iter().position(|pin| pin.key() == key);
+                    if let Some(pin) = pin
+                        && let Some(group) = groups.iter().find(|group| group.contains(&pin))
+                        && let Some(&last) = group.last()
+                    {
+                        let app = settings.pins.remove(pin);
+                        settings.pins.insert(last, app);
+                    }
+                    crate::stack::leave(&mut settings.stacks, &key);
+                }
+            }
+        }
+        self.changed_pins();
+    }
+
     fn changed_pins(&self) {
+        self.settings.borrow_mut().arrange_stacks();
+        self.turns.borrow_mut().clear();
         self.save();
         self.update_studio();
         self.schedule_widgets();
@@ -2826,6 +3102,25 @@ impl Ui {
     }
 
     fn choose_window(&self, app: &App, windows: &[OpenWindow]) {
+        // A click shows the windows as pictures. The keyboard keeps the list.
+        let dock = self.active_dock();
+        let pointer = cursor();
+        let mut client = pointer;
+        unsafe {
+            let _ = ScreenToClient(dock.hwnd, &mut client);
+        }
+        let under = dock.layout.get().hit(client, &dock.visual.borrow());
+        if let Some(item @ Item::Pin(index)) = under
+            && unsafe { WindowFromPoint(pointer) } == dock.hwnd
+            && self
+                .entries
+                .borrow()
+                .get(index)
+                .is_some_and(|entry| entry.same_destination(app))
+            && self.show_preview_at(&dock, item)
+        {
+            return;
+        }
         let entries: Vec<_> = windows
             .iter()
             .take(25)
@@ -2894,10 +3189,16 @@ impl Ui {
             return;
         };
         let layout = dock.layout.get();
+        let pressed = dock.visual.borrow().pressed;
         if self.is_drag(hwnd, layout, point)
-            && matches!(dock.visual.borrow().pressed, Some(Item::Pin(_)))
+            && let Some(Item::Pin(from)) = pressed
         {
-            let next = layout.pin_insertion(point, self.settings.borrow().pins.len());
+            if let Some(place) = self.stack_target(hwnd, point, Some(from)) {
+                self.set_stack_marker(hwnd, place);
+                return;
+            }
+            let places = self.settings.borrow().pin_groups().len();
+            let next = layout.pin_insertion(point, places);
             self.set_insertion_marker(next.map(|index| (hwnd, index)));
             return;
         }
@@ -2928,7 +3229,14 @@ impl Ui {
             return;
         }
         self.hover_dock.set(item.map(|_| hwnd));
-        self.hide_preview();
+        if item.is_some_and(|item| self.preview_at.get() == Some((hwnd, item))) {
+            unsafe {
+                let _ = KillTimer(Some(self.dock), HOVER_PREVIEW);
+                let _ = KillTimer(Some(self.dock), PREVIEW_CLOSE);
+            }
+            return;
+        }
+        self.leave_preview();
         if matches!(item, Some(Item::Pin(_))) {
             unsafe {
                 SetTimer(Some(self.dock), HOVER_PREVIEW, 480, None);
@@ -3005,10 +3313,51 @@ impl Ui {
         self.draw_or_report();
     }
 
-    fn hide_preview(&self) {
+    /// The pointer is on its way somewhere else, perhaps to the preview across
+    /// the gap above the dock: give it a moment before closing.
+    fn leave_preview(&self) {
         unsafe {
             let _ = KillTimer(Some(self.dock), HOVER_PREVIEW);
         }
+        if self.preview_at.get().is_some() {
+            unsafe {
+                SetTimer(Some(self.dock), PREVIEW_CLOSE, 450, None);
+            }
+        }
+    }
+
+    fn close_preview_if_left(&self) {
+        unsafe {
+            let _ = KillTimer(Some(self.dock), PREVIEW_CLOSE);
+        }
+        let pointer = cursor();
+        let on_preview = self
+            .preview
+            .borrow()
+            .as_ref()
+            .is_some_and(|preview| preview.contains(pointer));
+        let on_item = self.preview_at.get().is_some_and(|(hwnd, item)| {
+            self.dock_for(hwnd).is_some_and(|dock| {
+                let mut client = pointer;
+                unsafe {
+                    let _ = ScreenToClient(hwnd, &mut client);
+                    WindowFromPoint(pointer) == hwnd
+                        && dock.layout.get().hit(client, &dock.visual.borrow()) == Some(item)
+                }
+            })
+        });
+        if !on_preview && !on_item {
+            self.hide_preview();
+            self.render_soon();
+        }
+    }
+
+    fn hide_preview(&self) {
+        unsafe {
+            let _ = KillTimer(Some(self.dock), HOVER_PREVIEW);
+            let _ = KillTimer(Some(self.dock), PREVIEW_CLOSE);
+        }
+        self.preview_at.set(None);
         if let Some(preview) = self.preview.borrow_mut().as_mut() {
             preview.hide();
         }
@@ -3037,30 +3386,6 @@ impl Ui {
         self.render_soon();
     }
 
-    fn preview_pointer_left(&self) {
-        let pointer = cursor();
-        if let Some(preview) = self.preview.borrow().as_ref()
-            && preview.contains(pointer)
-        {
-            return;
-        }
-        if let Some(dock) = self.hover_dock.get().and_then(|hwnd| self.dock_for(hwnd)) {
-            let mut client = pointer;
-            if unsafe { ScreenToClient(dock.hwnd, &mut client) }.as_bool() {
-                let visual = dock.visual.borrow();
-                let hover = visual.hover;
-                if dock.layout.get().hit(client, &visual) == hover
-                    && hover.is_some_and(|item| matches!(item, Item::Pin(_)))
-                {
-                    return;
-                }
-            }
-        }
-        self.clear_all_hover();
-        self.hide_preview();
-        self.render_soon();
-    }
-
     fn show_preview(&self) {
         unsafe {
             let _ = KillTimer(Some(self.dock), HOVER_PREVIEW);
@@ -3068,7 +3393,7 @@ impl Ui {
         let Some(dock) = self.hover_dock.get().and_then(|hwnd| self.dock_for(hwnd)) else {
             return;
         };
-        let Some(item @ Item::Pin(index)) = dock.visual.borrow().hover else {
+        let Some(item @ Item::Pin(_)) = dock.visual.borrow().hover else {
             return;
         };
         if self.paused.get()
@@ -3079,15 +3404,22 @@ impl Ui {
         {
             return;
         }
-        let entries = self.entries.borrow();
-        let Some(app) = entries.get(index) else {
-            return;
+        self.show_preview_at(&dock, item);
+    }
+
+    /// Puts up the pictures of an item's windows, or takes them down when it
+    /// has none. Says whether they are up.
+    fn show_preview_at(&self, dock: &DockWindow, item: Item) -> bool {
+        let Item::Pin(index) = item else {
+            return false;
         };
-        let windows = self.windows.borrow();
-        let mut matching: Vec<_> = windows
-            .iter()
-            .filter(|window| app.matches(window))
-            .collect();
+        let Some(app) = self.entries.borrow().get(index).cloned() else {
+            return false;
+        };
+        if Widget::of(&app).is_some() {
+            return false;
+        }
+        let mut matching = self.windows_of(&app);
         let foreground = unsafe { GetForegroundWindow() }.0 as isize;
         if let Some(active) = matching
             .iter()
@@ -3095,9 +3427,8 @@ impl Ui {
         {
             matching.swap(0, active);
         }
-        if !matching.is_empty()
-            && let Some(preview) = self.preview.borrow_mut().as_mut()
-        {
+        let matching: Vec<_> = matching.iter().collect();
+        let shown = self.preview.borrow_mut().as_mut().is_some_and(|preview| {
             preview.show(
                 &app.name,
                 &matching,
@@ -3105,7 +3436,33 @@ impl Ui {
                 item,
                 dock.area.get(),
             );
+            preview.visible()
+        });
+        self.preview_at.set(shown.then_some((dock.hwnd, item)));
+        shown
+    }
+
+    /// The × on a picture closes its window and leaves the rest on show.
+    fn close_preview_window(&self, handle: isize) {
+        let window = {
+            let mut windows = self.windows.borrow_mut();
+            windows
+                .iter()
+                .position(|window| window.handle == handle)
+                .map(|at| windows.remove(at))
+        };
+        let Some(window) = window else {
+            return;
+        };
+        apps::close(&window);
+        let showing = self.preview_at.get();
+        self.hide_preview();
+        if let Some((hwnd, item)) = showing
+            && let Some(dock) = self.dock_for(hwnd)
+        {
+            self.show_preview_at(&dock, item);
         }
+        self.schedule_refresh();
     }
 
     fn mouse_up(&self, hwnd: HWND, point: POINT) {
@@ -3138,6 +3495,7 @@ impl Ui {
         let pressed = {
             let mut visual = dock.visual.borrow_mut();
             visual.insertion = None;
+            visual.onto = None;
             visual.pressed.take()
         };
         let Some((pressed_hwnd, start)) = self.pointer.take() else {
@@ -3266,8 +3624,28 @@ impl Ui {
             return;
         };
         let layout = dock.layout.get();
+        if let Some(place) = self.stack_target(hwnd, point, Some(from)) {
+            let target = self.first_key_at(place);
+            {
+                let mut settings = self.settings.borrow_mut();
+                let moved: Vec<String> = settings
+                    .pin_groups()
+                    .get(from)
+                    .into_iter()
+                    .flatten()
+                    .map(|&pin| settings.pins[pin].key())
+                    .collect();
+                if let Some(target) = target {
+                    settings.stack_onto(&moved, &target);
+                }
+            }
+            self.changed_pins();
+            self.render_soon();
+            return;
+        }
         let mut settings = self.settings.borrow_mut();
-        let count = settings.pins.len();
+        let mut groups = settings.pin_groups();
+        let count = groups.len();
         if layout.dragged_outside(point) {
             drop(settings);
             self.remove_entry(from);
@@ -3277,22 +3655,28 @@ impl Ui {
                 if from == to {
                     return;
                 }
-                let app = settings.pins.remove(from);
-                settings.pins.insert(to, app);
+                let group = groups.remove(from);
+                groups.insert(to, group);
+                settings.pins = groups
+                    .iter()
+                    .flatten()
+                    .map(|&pin| settings.pins[pin].clone())
+                    .collect();
                 for target in self.docks_snapshot() {
                     target
                         .visual
                         .borrow_mut()
                         .reordered(target.layout.get(), from, to);
                 }
-            } else if count < MAX_PINS {
+            } else if settings.pins.len() < MAX_PINS {
                 let Some(app) = self.entries.borrow().get(from).cloned() else {
                     return;
                 };
                 if settings.pins.iter().any(|pin| pin.same_destination(&app)) {
                     return;
                 }
-                settings.pins.insert(insertion, app);
+                let at = settings.pin_index(insertion);
+                settings.pins.insert(at, app);
             } else {
                 return;
             }
@@ -3322,7 +3706,13 @@ impl Ui {
         }
         let mut settings = self.settings.borrow_mut();
         let remaining = MAX_PINS.saturating_sub(settings.pins.len());
-        let Some(mut index) = dock.layout.get().drop_insertion(point, settings.pins.len()) else {
+        let places = settings.pin_groups().len();
+        let Some(mut index) = dock
+            .layout
+            .get()
+            .drop_insertion(point, places)
+            .map(|place| settings.pin_index(place))
+        else {
             return false;
         };
         let original = settings.pins.len();
@@ -3498,7 +3888,13 @@ impl Ui {
             return;
         };
         if let Some(widget) = Widget::of(&app) {
-            if widget == Widget::NowPlaying {
+            let stacked = self
+                .settings
+                .borrow()
+                .pin_groups()
+                .get(index)
+                .is_some_and(|group| group.len() > 1);
+            if widget == Widget::NowPlaying && !stacked {
                 self.show_media_panel(index);
             } else {
                 self.media_panel.hide();
@@ -4116,7 +4512,7 @@ impl Ui {
         let target = (!canceled)
             .then(|| self.dock_insertion_at(cursor()))
             .flatten();
-        self.set_insertion_marker(target);
+        self.mark_widget_drag(target, true);
     }
 
     fn wallpaper_menu(&self, point: POINT) {
@@ -4649,7 +5045,7 @@ impl Ui {
     }
 
     fn dock_insertion_at(&self, screen: POINT) -> Option<(HWND, usize)> {
-        let pins = self.settings.borrow().pins.len();
+        let pins = self.settings.borrow().pin_groups().len();
         for dock in self.docks_snapshot() {
             if !unsafe { IsWindowVisible(dock.hwnd).as_bool() } {
                 continue;
@@ -4675,12 +5071,24 @@ impl Ui {
             return;
         };
         self.active_dock.set(hwnd);
-        self.pin_at(app, insertion);
+        self.drop_from_list(app, hwnd, insertion);
+    }
+
+    fn drop_from_list(&self, app: App, hwnd: HWND, insertion: usize) {
+        if Widget::of(&app).is_some()
+            && let Some(dock) = self.dock_for(hwnd)
+            && let Some(place) = self.stack_target(hwnd, client_of(dock.layout.get()), None)
+        {
+            self.pin_onto(app, place);
+        } else {
+            self.pin_at(app, insertion);
+        }
     }
 
     fn pin_at(&self, app: App, insertion: usize) {
         let widget = Widget::of(&app);
         let mut settings = self.settings.borrow_mut();
+        let insertion = settings.pin_index(insertion);
         let current = settings
             .pins
             .iter()
@@ -5010,6 +5418,13 @@ impl Ui {
         self.request_widget_data(true);
     }
 
+    fn place_of(&self, widget: Widget) -> Option<usize> {
+        self.entries
+            .borrow()
+            .iter()
+            .position(|app| Widget::of(app) == Some(widget))
+    }
+
     fn widget_menu(&self, widget: Widget, point: POINT) {
         const FIRST_SIZE: usize = 10;
         const FIRST_AI_PROVIDER: usize = 30;
@@ -5154,9 +5569,49 @@ impl Ui {
                 .enumerate()
                 .map(|(i, size)| (FIRST_SIZE + i, size.menu_label(), size == current_size)),
         );
+        let place = self.place_of(widget);
+        // Which places hold widgets to share with, and whether this one shares.
+        let (before, after, stacked) = {
+            let entries = self.entries.borrow();
+            let groups = self.settings.borrow().pin_groups();
+            let widget_at =
+                |at: &usize| *at < groups.len() && entries.get(*at).and_then(Widget::of).is_some();
+            (
+                place.and_then(|at| at.checked_sub(1)).filter(widget_at),
+                place.map(|at| at + 1).filter(widget_at),
+                place.is_some_and(|at| groups.get(at).is_some_and(|group| group.len() > 1)),
+            )
+        };
+        if before.is_some() || after.is_some() || stacked {
+            choices.push((0, "", false));
+        }
+        if before.is_some() {
+            choices.push((40, "Stack with the widget before", false));
+        }
+        if after.is_some() {
+            choices.push((41, "Stack with the widget after", false));
+        }
+        if stacked {
+            choices.push((42, "Take out of stack", false));
+            if widget == Widget::NowPlaying {
+                choices.push((43, "Open player", false));
+            }
+        }
         choices.push((0, "", false));
         choices.push((3, "Remove widget", false));
         let choice = self.popup(self.active_dock().hwnd, point, &choices);
+        match choice {
+            40 => return self.restack(widget, before),
+            41 => return self.restack(widget, after),
+            42 => return self.restack(widget, None),
+            43 => {
+                if let Some(place) = place {
+                    self.show_media_panel(place);
+                }
+                return;
+            }
+            _ => {}
+        }
         if let Some(size) = choice
             .checked_sub(FIRST_SIZE)
             .and_then(|index| WidgetSize::ALL.get(index))
@@ -5945,7 +6400,15 @@ impl Ui {
         for dock in self.docks_snapshot() {
             freed |= dock.trim_if_hidden(now);
         }
-        let any_popup_visible = self.panel.open.get()
+        if freed && !self.any_popup_visible() {
+            crate::perf::trim_working_set();
+            return;
+        }
+        self.trim_when_idle(now);
+    }
+
+    fn any_popup_visible(&self) -> bool {
+        self.panel.open.get()
             || self.media_panel.visible()
             || self.quick_panel.visible()
             || self.launcher.visible()
@@ -5955,10 +6418,27 @@ impl Ui {
             || unsafe {
                 IsWindowVisible(self.studio.hwnd).as_bool()
                     || IsWindowVisible(self.calendar.hwnd).as_bool()
-            };
-        if freed && !any_popup_visible {
-            crate::perf::trim_working_set();
+            }
+    }
+
+    /// Start-up and each use of the dock leave Windows' own libraries holding
+    /// far more memory than sitting there needs. Give it back once left alone.
+    fn trim_when_idle(&self, now: Instant) {
+        if now < self.next_trim.get() {
+            return;
         }
+        let busy = self.any_popup_visible()
+            || self.hover_dock.get().is_some()
+            || self.pointer.get().is_some()
+            || self.resize.get().is_some()
+            || self.preview_at.get().is_some();
+        let wait = if busy {
+            IDLE_TRIM_RETRY
+        } else {
+            crate::perf::trim_working_set();
+            IDLE_TRIM_EVERY
+        };
+        self.next_trim.set(now + wait);
     }
 
     fn update_status(&self) {
@@ -6804,12 +7284,10 @@ impl Ui {
                     || (self.media_panel.visible() && self.media_dock.get() == Some(dock.hwnd))
                     || (self.quick_panel.visible() && self.quick_dock.get() == Some(dock.hwnd))
                     || (self.launcher.visible() && self.launcher_dock.get() == Some(dock.hwnd))
-                    || (self.hover_dock.get() == Some(dock.hwnd)
-                        && self
-                            .preview
-                            .borrow()
-                            .as_ref()
-                            .is_some_and(|preview| preview.contains(pointer))));
+                    || self
+                        .preview_at
+                        .get()
+                        .is_some_and(|(hwnd, _)| hwnd == dock.hwnd));
             let revealed = pointer_monitor.is_some_and(|monitor| {
                 pointer_reveals_dock(
                     pointer,
@@ -7438,6 +7916,27 @@ unsafe extern "system" fn window_event(
     }
 }
 
+/// The pointer in a dock window's own coordinates.
+fn client_of(layout: Layout) -> POINT {
+    let pointer = cursor();
+    POINT {
+        x: pointer.x - layout.origin.x,
+        y: pointer.y - layout.origin.y,
+    }
+}
+
+struct Turning {
+    since: Instant,
+    places: Vec<usize>,
+    back: bool,
+    swapped: bool,
+}
+
+/// Which of the pins sharing a place is on show.
+fn shown_of(turns: &HashMap<String, usize>, pins: &[App], group: &[usize]) -> usize {
+    turns.get(&pins[group[0]].key()).copied().unwrap_or(0) % group.len()
+}
+
 unsafe extern "system" fn dock_proc(
     hwnd: HWND,
     message: u32,
@@ -7454,22 +7953,13 @@ unsafe extern "system" fn dock_proc(
             }
             WM_MOUSEMOVE => app.mouse_move(hwnd, point(lparam)),
             WM_MOUSELEAVE => {
-                if app.hover_dock.get() == Some(hwnd)
-                    && app
-                        .preview
-                        .borrow()
-                        .as_ref()
-                        .is_some_and(|preview| preview.contains(cursor()))
-                {
-                    return LRESULT(0);
-                }
                 if let Some(dock) = app.dock_for(hwnd) {
                     let mut visual = dock.visual.borrow_mut();
                     (visual.hover, visual.pointer) = (None, None);
                 }
                 if app.hover_dock.get() == Some(hwnd) {
                     app.hover_dock.set(None);
-                    app.hide_preview();
+                    app.leave_preview();
                 }
                 app.render_soon();
             }
@@ -7586,7 +8076,9 @@ unsafe extern "system" fn dock_proc(
                 app.show_preview();
             }
             PREVIEW_ACTIVATE => app.activate_preview_window(wparam.0 as isize),
-            PREVIEW_LEAVE => app.preview_pointer_left(),
+            PREVIEW_LEAVE => app.leave_preview(),
+            PREVIEW_CLOSE_WINDOW => app.close_preview_window(wparam.0 as isize),
+            WM_TIMER if wparam.0 == PREVIEW_CLOSE => app.close_preview_if_left(),
             WM_TIMER if wparam.0 == WIDGET_TICK => {
                 crate::perf::record_timer(crate::perf::TimerKind::DockWidget);
                 app.update_status();
@@ -7622,6 +8114,12 @@ unsafe extern "system" fn dock_proc(
                 app.local_widget_tick();
             }
             WM_TIMER if wparam.0 == TASKBAR_TICK => app.sync_taskbar(),
+            WM_TIMER if wparam.0 == TURN_TICK => app.turn_frame(),
+            WM_TIMER if wparam.0 == STACK_TICK => app.turn_all_stacks(),
+            WM_MOUSEWHEEL => {
+                let back = (wparam.0 >> 16) as u16 as i16 > 0;
+                app.turn_under(hwnd, point(lparam), back);
+            }
             WM_TIMER if wparam.0 == STATS_TICK => {
                 crate::perf::record_timer(crate::perf::TimerKind::DockStats);
                 crate::perf::report_interval();
@@ -7704,7 +8202,7 @@ unsafe extern "system" fn dock_proc(
                     && let Some((target_hwnd, insertion)) = app.dock_insertion_at(cursor())
                 {
                     app.active_dock.set(target_hwnd);
-                    app.pin_at(widget.item(), insertion);
+                    app.drop_from_list(widget.item(), target_hwnd, insertion);
                 }
             }
             TRAY => match lparam.0 as u32 {
@@ -8397,9 +8895,9 @@ unsafe extern "system" fn panel_keys(
                     return result;
                 }
                 WM_MOUSEMOVE if wparam.0 & 1 != 0 => {
-                    if let Some((start, _)) = app.picker_drag.borrow().as_ref() {
+                    if let Some((start, item)) = app.picker_drag.borrow().as_ref() {
                         let insertion = app.picker_insert(cursor(), *start);
-                        app.set_insertion_marker(insertion);
+                        app.mark_widget_drag(insertion, Widget::of(item).is_some());
                     }
                 }
                 WM_LBUTTONUP => {

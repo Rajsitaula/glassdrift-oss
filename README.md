@@ -295,6 +295,8 @@ Clipboard history is optional, stays in memory, and leaves out content that apps
 
 Run **Windows x64 Setup** from the [latest release](https://github.com/Rajsitaula/glassdrift-oss/releases/latest), or extract the portable ZIP and open `glassdrift.exe`. Uninstall from **Settings → Apps → Installed apps**. The installer is unsigned, so Windows may warn about it. To update, choose **Check for updates** (right-click the dock, or Settings): it opens the releases page in your browser. GlassDrift does not check by itself.
 
+In separate testing, GlassDrift typically used 10–20 MB of RAM during normal use and stayed below 50 MB during heavier use. Actual usage varies with configuration and workload.
+
 To try it without installing, use the portable ZIP. **Quit GlassDrift** in the dock's right-click menu closes it and brings the Windows taskbar back. To remove it, delete the folder and `%LOCALAPPDATA%\GlassDrift OSS`.
 
 To build it, install [Rust](https://rustup.rs/) and Visual Studio Build Tools with **Desktop development with C++** and the Windows SDK.

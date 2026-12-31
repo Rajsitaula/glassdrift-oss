@@ -136,6 +136,9 @@ pub struct Settings {
     /// Offer to copy the words of a screenshot after it is taken.
     #[serde(default)]
     pub snip_text: bool,
+    /// Widgets that share one place on the dock, by their keys.
+    #[serde(default)]
+    pub stacks: Vec<Vec<String>>,
     /// Unread counts and progress bars on the dock's apps.
     #[serde(default)]
     pub badges: bool,
@@ -262,6 +265,7 @@ impl Default for Settings {
             alt_tab: true,
             notices: false,
             snip_text: false,
+            stacks: Vec::new(),
             badges: false,
             shortcut: Shortcut::default(),
             quick_access_position: None,
@@ -407,6 +411,57 @@ impl Settings {
         Widget::of(app).map_or(crate::dock::APP_SLOT_WIDTH, |widget| {
             self.widget_size(widget).slot_width()
         })
+    }
+
+    /// The pins by the place each stands in on the dock.
+    pub fn pin_groups(&self) -> Vec<Vec<usize>> {
+        let keys: Vec<String> = self.pins.iter().map(App::key).collect();
+        crate::stack::groups(&keys, &self.stacks)
+    }
+
+    /// Where a pin goes that is to stand before this place on the dock.
+    pub fn pin_index(&self, place: usize) -> usize {
+        self.pin_groups()
+            .get(place)
+            .map_or(self.pins.len(), |group| group[0])
+    }
+
+    /// Moves these pins into the place where `target` stands.
+    pub fn stack_onto(&mut self, moved: &[String], target: &str) {
+        if moved.iter().any(|key| key == target) {
+            return;
+        }
+        for key in moved {
+            crate::stack::leave(&mut self.stacks, key);
+        }
+        let (taken, mut kept): (Vec<App>, Vec<App>) = std::mem::take(&mut self.pins)
+            .into_iter()
+            .partition(|pin| moved.contains(&pin.key()));
+        let held = self
+            .stacks
+            .iter()
+            .find(|stack| stack.iter().any(|key| key == target));
+        let after = kept
+            .iter()
+            .rposition(|pin| {
+                let key = pin.key();
+                key == target || held.is_some_and(|stack| stack.contains(&key))
+            })
+            .map_or(kept.len(), |at| at + 1);
+        for app in &taken {
+            crate::stack::join(&mut self.stacks, target, &app.key());
+        }
+        kept.splice(after..after, taken);
+        self.pins = kept;
+    }
+
+    /// Puts the pins of each place side by side, after forgetting the stacks
+    /// that have lost their company.
+    pub fn arrange_stacks(&mut self) {
+        let keys: Vec<String> = self.pins.iter().map(App::key).collect();
+        crate::stack::prune(&mut self.stacks, &keys);
+        let order: Vec<usize> = self.pin_groups().into_iter().flatten().collect();
+        self.pins = order.into_iter().map(|at| self.pins[at].clone()).collect();
     }
 
     pub fn show_app(&mut self, app: &App) {

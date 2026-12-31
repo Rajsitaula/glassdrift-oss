@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::FILETIME;
 use windows::Win32::System::Memory::{
-    SETPROCESSWORKINGSETSIZEEX_FLAGS, SetProcessWorkingSetSizeEx,
+    HEAP_INFORMATION_CLASS, HeapSetInformation, SETPROCESSWORKINGSETSIZEEX_FLAGS,
+    SetProcessWorkingSetSizeEx,
 };
 use windows::Win32::System::ProcessStatus::{
     K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
@@ -387,10 +388,19 @@ fn append_stats_log(line: &str) {
     }
 }
 
-/// Ask Windows to trim unused pages from the process working set.
-/// Intended only after hidden-window buffers have been freed while secondary UI is closed.
+/// Ask Windows to trim unused pages from the process working set, and the
+/// heaps to give up what they are holding on to. For when nothing of ours is in
+/// use: after start-up, between uses, and once hidden windows drop their buffers.
 pub fn trim_working_set() {
     unsafe {
+        // HeapOptimizeResources, version 1: hand freed heap blocks back.
+        let optimize = [1u32, 0];
+        let _ = HeapSetInformation(
+            None,
+            HEAP_INFORMATION_CLASS(3),
+            Some(optimize.as_ptr().cast()),
+            size_of_val(&optimize),
+        );
         let _ = SetProcessWorkingSetSizeEx(
             GetCurrentProcess(),
             usize::MAX,

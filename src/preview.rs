@@ -14,9 +14,23 @@ use windows::core::{PCWSTR, Result, w};
 
 pub const ACTIVATE: u32 = WM_APP + 30;
 pub const LEAVE: u32 = WM_APP + 31;
+pub const CLOSE: u32 = WM_APP + 32;
+
+/// One window's picture, its caption and its ×, in the preview's own pixels.
+#[derive(Clone)]
+struct Tile {
+    handle: isize,
+    title: String,
+    area: RECT,
+    close: RECT,
+}
+
+fn inside(rect: &RECT, x: i32, y: i32) -> bool {
+    x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom
+}
 
 thread_local! {
-    static TARGETS: RefCell<HashMap<isize, Vec<(isize, RECT)>>> = RefCell::new(HashMap::new());
+    static TARGETS: RefCell<HashMap<isize, Vec<Tile>>> = RefCell::new(HashMap::new());
 }
 
 pub struct Preview {
@@ -85,7 +99,8 @@ impl Preview {
         let gap = px(8.0);
         let padding = px(9.0);
         let tile_width = if count == 1 { px(232.0) } else { px(210.0) };
-        let tile_height = if count == 1 { px(135.0) } else { px(112.0) };
+        let tile_height = if count == 1 { px(143.0) } else { px(120.0) };
+        let caption = px(22.0);
         let outer_width = (padding * 2 + columns as i32 * tile_width + (columns as i32 - 1) * gap)
             .min(work.right - work.left);
         let outer_height =
@@ -100,6 +115,28 @@ impl Preview {
                 if pid != window.pid || !IsWindowVisible(source).as_bool() {
                     continue;
                 }
+                let col = index % columns;
+                let row = index / columns;
+                let left = padding + col as i32 * (tile_width + gap);
+                let top = padding + px(28.0) + row as i32 * (tile_height + gap);
+                let max_thumb_height = tile_height - caption;
+                let area = RECT {
+                    left,
+                    top,
+                    right: left + tile_width,
+                    bottom: top + tile_height,
+                };
+                // A window without a picture still gets its caption and ×.
+                targets.push(Tile {
+                    handle: window.handle,
+                    title: window.title.clone(),
+                    area,
+                    close: RECT {
+                        left: area.right - caption,
+                        top: area.bottom - caption,
+                        ..area
+                    },
+                });
                 let Ok(thumbnail) = DwmRegisterThumbnail(self.hwnd, source) else {
                     continue;
                 };
@@ -111,11 +148,6 @@ impl Preview {
                     let _ = DwmUnregisterThumbnail(thumbnail);
                     continue;
                 }
-                let col = index % columns;
-                let row = index / columns;
-                let left = padding + col as i32 * (tile_width + gap);
-                let top = padding + px(28.0) + row as i32 * (tile_height + gap);
-                let max_thumb_height = tile_height - px(16.0);
                 let ratio = (tile_width as f32 / size.cx as f32)
                     .min(max_thumb_height as f32 / size.cy as f32);
                 let width = (size.cx as f32 * ratio).round() as i32;
@@ -142,21 +174,16 @@ impl Preview {
                     continue;
                 }
                 registered.push(thumbnail);
-                targets.push((
-                    window.handle,
-                    RECT {
-                        left,
-                        top,
-                        right: left + tile_width,
-                        bottom: top + tile_height,
-                    },
-                ));
             }
-            if registered.is_empty() {
+            if targets.is_empty() {
                 return;
             }
             self.thumbnails = registered;
-            let title = wide(&format!("{app_name}  ·  {count} windows"));
+            let title = wide(&if count == 1 {
+                app_name.to_owned()
+            } else {
+                format!("{app_name}  ·  {count} windows")
+            });
             let _ = SetWindowTextW(self.hwnd, PCWSTR(title.as_ptr()));
             let at = layout.popup_at(layout.center(item), [outer_width, outer_height], px(8.0));
             let x =
@@ -164,19 +191,7 @@ impl Preview {
             let y =
                 at.y.clamp(work.top, (work.bottom - outer_height).max(work.top));
             TARGETS.with(|map| {
-                map.borrow_mut().insert(
-                    self.hwnd.0 as isize,
-                    targets
-                        .into_iter()
-                        .map(|(handle, mut rect)| {
-                            rect.left += x;
-                            rect.right += x;
-                            rect.top += y;
-                            rect.bottom += y;
-                            (handle, rect)
-                        })
-                        .collect(),
-                );
+                map.borrow_mut().insert(self.hwnd.0 as isize, targets);
             });
             if SetWindowPos(
                 self.hwnd,
@@ -218,6 +233,10 @@ impl Preview {
             }
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
+    }
+
+    pub fn visible(&self) -> bool {
+        unsafe { IsWindowVisible(self.hwnd).as_bool() }
     }
 
     pub fn contains(&self, point: windows::Win32::Foundation::POINT) -> bool {
@@ -267,27 +286,22 @@ unsafe extern "system" fn preview_proc(
             LRESULT(0)
         },
         WM_LBUTTONUP => unsafe {
-            let mut pointer = windows::Win32::Foundation::POINT {
-                x: lparam.0 as u16 as i16 as i32,
-                y: (lparam.0 >> 16) as u16 as i16 as i32,
-            };
-            let _ = ClientToScreen(hwnd, &mut pointer);
+            let x = lparam.0 as u16 as i16 as i32;
+            let y = (lparam.0 >> 16) as u16 as i16 as i32;
             let target = TARGETS.with(|map| {
                 map.borrow()
                     .get(&(hwnd.0 as isize))?
                     .iter()
-                    .find(|(_, rect)| {
-                        pointer.x >= rect.left
-                            && pointer.x < rect.right
-                            && pointer.y >= rect.top
-                            && pointer.y < rect.bottom
+                    .find(|tile| inside(&tile.area, x, y))
+                    .map(|tile| {
+                        let close = inside(&tile.close, x, y);
+                        (tile.handle, if close { CLOSE } else { ACTIVATE })
                     })
-                    .map(|(handle, _)| *handle)
             });
-            if let Some(handle) = target
+            if let Some((handle, message)) = target
                 && let Ok(parent) = GetParent(hwnd)
             {
-                let _ = PostMessageW(Some(parent), ACTIVATE, WPARAM(handle as usize), LPARAM(0));
+                let _ = PostMessageW(Some(parent), message, WPARAM(handle as usize), LPARAM(0));
             }
             LRESULT(0)
         },
@@ -324,6 +338,38 @@ unsafe extern "system" fn preview_proc(
                 SelectObject(dc, previous);
                 let _ = DeleteObject(font.into());
             }
+            let tiles = TARGETS.with(|map| map.borrow().get(&(hwnd.0 as isize)).cloned());
+            let dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) as i32;
+            let font = crate::theme::font(-(crate::theme::CAPTION * dpi / 96), 400);
+            let previous = SelectObject(dc, font.into());
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(dc, palette.ink);
+            for tile in tiles.unwrap_or_default() {
+                let mut label: Vec<u16> = tile.title.encode_utf16().collect();
+                let mut bounds = RECT {
+                    left: tile.area.left + 4,
+                    top: tile.close.top,
+                    right: tile.close.left - 4,
+                    ..tile.area
+                };
+                if !label.is_empty() {
+                    crate::theme::draw_text(
+                        dc,
+                        &mut label,
+                        &mut bounds,
+                        DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+                    );
+                }
+                let mut cross = tile.close;
+                crate::theme::draw_text(
+                    dc,
+                    &mut ['\u{d7}' as u16],
+                    &mut cross,
+                    DT_SINGLELINE | DT_VCENTER | DT_CENTER,
+                );
+            }
+            SelectObject(dc, previous);
+            let _ = DeleteObject(font.into());
             let _ = EndPaint(hwnd, &paint);
             LRESULT(0)
         },

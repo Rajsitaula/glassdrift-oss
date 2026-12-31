@@ -37,6 +37,7 @@ mod resource_data;
 mod resource_monitor;
 mod settings;
 mod social;
+mod stack;
 mod status;
 mod studio;
 mod switcher;

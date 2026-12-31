@@ -452,6 +452,17 @@ impl Layout {
         )
     }
 
+    /// The place a pointer is squarely over, away from the edges where a drop
+    /// goes in between instead.
+    pub fn stack_place(self, point: POINT, pinned: usize) -> Option<usize> {
+        let [x, y] = self.split(point);
+        if !(1.0..=68.0).contains(&y) {
+            return None;
+        }
+        (0..pinned.min(self.count))
+            .find(|&i| (x - self.slot_centers[i]).abs() < self.slot_widths[i] * 0.3)
+    }
+
     fn marker_x(self, insertion: usize) -> f32 {
         if insertion == 0 {
             self.slot_centers[0] - self.slot_widths[0] * 0.5
@@ -537,6 +548,12 @@ impl Layout {
 pub struct Visual {
     /// Badges and progress, one for each pin that has any.
     pub marks: Vec<crate::badges::Mark>,
+    /// For each pin, how many widgets share its place and which one shows.
+    pub stacks: Vec<(u8, u8)>,
+    /// A widget turning over: its pin, and its height from 1 down to 0.
+    pub turning: Vec<(usize, u8)>,
+    /// The place a dragged widget would join if let go now.
+    pub onto: Option<usize>,
     pub hover: Option<Item>,
     pub pressed: Option<Item>,
     pub focus: Option<Item>,
@@ -559,6 +576,9 @@ impl Default for Visual {
     fn default() -> Self {
         Self {
             marks: Vec::new(),
+            stacks: Vec::new(),
+            turning: Vec::new(),
+            onto: None,
             hover: None,
             pressed: None,
             focus: None,
@@ -714,6 +734,9 @@ impl Visual {
 
     pub fn hash_into(&self, hasher: &mut impl std::hash::Hasher) {
         std::hash::Hash::hash(&self.marks, hasher);
+        std::hash::Hash::hash(&self.stacks, hasher);
+        std::hash::Hash::hash(&self.turning, hasher);
+        std::hash::Hash::hash(&self.onto, hasher);
         use std::hash::Hash;
         self.hover.hash(hasher);
         self.pressed.hash(hasher);
@@ -1017,6 +1040,16 @@ impl Renderer {
                 245,
             );
         }
+        if let Some(place) = frame.visual.onto.filter(|&place| place < layout.count) {
+            let middle = layout.center(Item::Pin(place));
+            let half = layout.slot_widths[place] * 0.5 - 2.0;
+            let bounds = layout.span_box([middle - half, middle + half], [9.0, 59.0]);
+            canvas.shape(bounds, |p| {
+                let d = glass::distance(p, bounds, 12.0);
+                let ring = (1.0 - (d + 1.0).abs()).clamp(0.0, 1.0);
+                (skin.accent, (45.0 + 210.0 * ring) as u8, d)
+            });
+        }
         // The thickness grip is on the side away from the screen's edge.
         let (at, ends) = match layout.edge {
             DockEdge::Bottom => (4.5, [25.0, 44.0]),
@@ -1247,7 +1280,20 @@ impl Canvas<'_> {
                     return;
                 };
                 if let Some(widget) = &entry.widget {
-                    self.widget(index, center_x, center_y - 1.5 * lift, widget, frame);
+                    let y = center_y - 1.5 * lift;
+                    let height = frame
+                        .visual
+                        .turning
+                        .iter()
+                        .find(|(turning, _)| *turning == index)
+                        .map(|(_, height)| f32::from(*height) / 100.0);
+                    match height {
+                        Some(height) => self.turned(index, center_x, y, widget, frame, height),
+                        None => self.widget(index, center_x, y, widget, frame),
+                    }
+                    if let Some(&(count, shown)) = frame.visual.stacks.get(index) {
+                        self.stack_dots(index, center_x, y, count, shown);
+                    }
                 } else if let Some(icon) = entry.icon {
                     let resting = (f32::from(frame.icon_size) + 10.0)
                         .min(self.layout.slot_widths[index] - 5.0)
@@ -1598,6 +1644,71 @@ impl Canvas<'_> {
                     *dest = over(*dest, ink, alpha);
                 }
             }
+        }
+    }
+
+    /// Draws a widget squeezed to part of its height about its middle, as one
+    /// does that turns over.
+    fn turned(
+        &mut self,
+        index: usize,
+        x: f32,
+        y: f32,
+        widget: &WidgetView,
+        frame: &Frame<'_>,
+        height: f32,
+    ) {
+        let s = self.layout.scale;
+        let half = self.layout.slot_widths[index] * 0.5;
+        let tall = WIDGET_CARD_HEIGHT.max(half * 2.0) * 0.5;
+        let clamp = |v: f32, size: i32| ((v * s).round() as i32).clamp(0, size) as usize;
+        let [left, right] = [x - half, x + half].map(|v| clamp(v, self.layout.width));
+        let [top, bottom] = [y - tall, y + tall].map(|v| clamp(v, self.layout.height));
+        let stride = self.layout.width as usize;
+        let rows = |pixels: &[u32]| -> Vec<u32> {
+            (top..bottom)
+                .flat_map(|row| pixels[row * stride + left..row * stride + right].to_vec())
+                .collect()
+        };
+        let under = rows(self.pixels);
+        self.widget(index, x, y, widget, frame);
+        let over = rows(self.pixels);
+        let (width, middle) = (right - left, y * s);
+        let card = if self.layout.upright() {
+            (self.layout.slot_widths[index] - 6.0).max(1.0)
+        } else {
+            (f32::from(frame.icon_size) + 20.0).clamp(43.0, WIDGET_CARD_HEIGHT)
+        } * 0.5
+            * s;
+        for row in top..bottom {
+            // The row of the full widget that lands here.
+            let from = middle + (row as f32 + 0.5 - middle) / height.max(0.01);
+            let inside = (from - middle).abs() <= card;
+            let source = if inside && from >= top as f32 && from < bottom as f32 {
+                &over[(from as usize - top) * width..][..width]
+            } else {
+                &under[(row - top) * width..][..width]
+            };
+            self.pixels[row * stride + left..row * stride + right].copy_from_slice(source);
+        }
+    }
+
+    /// One dot for each widget of a stack, down the right edge.
+    fn stack_dots(&mut self, index: usize, x: f32, y: f32, count: u8, shown: u8) {
+        if count < 2 {
+            return;
+        }
+        let skin = crate::theme::skin();
+        let count = count.min(6);
+        let right = x + (self.layout.slot_widths[index] - 6.0) * 0.5 - 2.0;
+        for dot in 0..count {
+            let cy = y + (f32::from(dot) - f32::from(count - 1) * 0.5) * 6.5;
+            let (color, alpha) = if dot == shown {
+                (skin.accent, 255)
+            } else {
+                (skin.ink, 90)
+            };
+            self.round([right - 4.0, cy - 2.0, right, cy + 2.0], 2.0, color, alpha);
         }
     }
 
