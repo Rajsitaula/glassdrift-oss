@@ -569,6 +569,10 @@ pub struct Visual {
     strength: f32,
     current: [f32; MAX_APPS + 6],
     offset: [f32; MAX_APPS],
+    /// How fast each of those is moving, for the springs.
+    speed: [f32; MAX_APPS + 6],
+    drift: [f32; MAX_APPS],
+    swell: f32,
     previous: Option<Instant>,
 }
 
@@ -590,6 +594,9 @@ impl Default for Visual {
             strength: 0.0,
             current: [0.0; MAX_APPS + 6],
             offset: [0.0; MAX_APPS],
+            speed: [0.0; MAX_APPS + 6],
+            drift: [0.0; MAX_APPS],
+            swell: 0.0,
             previous: None,
         }
     }
@@ -649,6 +656,7 @@ impl Visual {
 
     pub fn reordered(&mut self, layout: Layout, from: usize, to: usize) {
         self.offset.fill(0.0);
+        self.drift.fill(0.0);
         let width = layout.slot_widths[from];
         let adjustment = (layout.slot_widths[to] - width) * 0.5;
         let destination =
@@ -666,11 +674,6 @@ impl Visual {
             .previous
             .replace(now)
             .map_or(0.016, |last| now.duration_since(last).as_secs_f32());
-        let amount = if reduced {
-            1.0
-        } else {
-            1.0 - (-elapsed * 23.0).exp()
-        };
         let mut moving = false;
         let wanted = f32::from(self.covered);
         if reduced {
@@ -699,11 +702,16 @@ impl Visual {
             }
         }
         let grown = f32::from(aim.is_some());
-        if (self.strength - grown).abs() < 0.004 || reduced {
-            self.strength = grown;
+        if reduced {
+            (self.strength, self.swell) = (grown, 0.0);
         } else {
-            self.strength += (grown - self.strength) * (1.0 - (-elapsed * 15.0).exp());
-            moving = true;
+            moving |= crate::motion::SPATIAL.step(
+                &mut self.strength,
+                &mut self.swell,
+                grown,
+                elapsed,
+                0.004,
+            );
         }
         for (index, value) in self.current.iter_mut().enumerate() {
             let target = f32::from(
@@ -711,19 +719,22 @@ impl Visual {
                     .or(self.focus)
                     .is_some_and(|item| Self::slot(item) == index),
             );
-            if (*value - target).abs() < 0.014 || reduced {
-                *value = target;
+            let speed = &mut self.speed[index];
+            if reduced {
+                (*value, *speed) = (target, 0.0);
             } else {
-                *value += (target - *value) * amount;
-                moving = true;
+                moving |= crate::motion::FAST.step(value, speed, target, elapsed, 0.014);
+                // The bounce may pass the top, never below resting.
+                if *value < 0.0 {
+                    (*value, *speed) = (0.0, 0.0);
+                }
             }
         }
-        for offset in &mut self.offset {
-            if offset.abs() < 0.2 || reduced {
-                *offset = 0.0;
+        for (offset, drift) in self.offset.iter_mut().zip(&mut self.drift) {
+            if reduced {
+                (*offset, *drift) = (0.0, 0.0);
             } else {
-                *offset *= 1.0 - amount;
-                moving = true;
+                moving |= crate::motion::SPATIAL.step(offset, drift, 0.0, elapsed, 0.2);
             }
         }
         if !moving {
@@ -1045,7 +1056,7 @@ impl Renderer {
             let half = layout.slot_widths[place] * 0.5 - 2.0;
             let bounds = layout.span_box([middle - half, middle + half], [9.0, 59.0]);
             canvas.shape(bounds, |p| {
-                let d = glass::distance(p, bounds, 12.0);
+                let d = glass::distance(p, bounds, CARD_RADIUS + 2.0);
                 let ring = (1.0 - (d + 1.0).abs()).clamp(0.0, 1.0);
                 (skin.accent, (45.0 + 210.0 * ring) as u8, d)
             });
@@ -1617,7 +1628,7 @@ impl Canvas<'_> {
             lfHeight: -(size * scale).round() as i32,
             lfWeight: self.weight,
             lfCharSet: DEFAULT_CHARSET,
-            lfFaceName: crate::theme::face_name(),
+            lfFaceName: crate::theme::face_name(self.weight),
             ..Default::default()
         };
         let mut label = crate::wide(label);
@@ -1770,7 +1781,7 @@ impl Canvas<'_> {
         let skin = crate::theme::skin();
         let liquid = glass::liquid();
         self.shape(bounds, |p| {
-            let d = glass::distance(p, bounds, 11.0);
+            let d = glass::distance(p, bounds, CARD_RADIUS);
             let line = (1.0 - (d + 0.5).abs()).clamp(0.0, 1.0);
             let (fill, edge) = if contrast {
                 (255.0, 255.0)
@@ -1780,7 +1791,7 @@ impl Canvas<'_> {
             let base = if contrast { [0; 3] } else { skin.card };
             // On Liquid the hairline catches the light as the dock's rim does.
             let (hair, edge) = if liquid && !contrast {
-                let shine = glass::shine(p, bounds, 11.0);
+                let shine = glass::shine(p, bounds, CARD_RADIUS);
                 ([255; 3], (fill + 420.0 * shine).min(230.0))
             } else {
                 (skin.line, edge)
@@ -2058,6 +2069,9 @@ impl Canvas<'_> {
         }
     }
 }
+
+/// The corner of a widget's card: Material 3 Expressive's large shape.
+const CARD_RADIUS: f32 = 16.0;
 
 struct DockTile<'a, 'frame> {
     canvas: &'a mut Canvas<'frame>,
@@ -3270,89 +3284,56 @@ mod tests {
         }
     }
 
+    /// The dock travelling round the screen: along the bottom, up to the left,
+    /// over to the top, down to the right and home again.
     #[test]
     #[ignore = "renders a README picture from synthetic data; run with --test-threads=1"]
-    fn render_readme_edge_picture() {
+    fn render_readme_edge_frames() {
         use crate::widgets::{Visualizer, Widgets};
-        const CANVAS: [i32; 2] = [1440, 920];
+        const CANVAS: [i32; 2] = [1280, 800];
+        /// Frames from resting on one edge to resting on the next.
+        const STEPS: usize = 20;
         crate::theme::register_fonts();
         crate::theme::set_accent("#a78bfa");
         let demo = Demo::new();
         let widgets = Widgets::default();
-        let mut picture: Vec<u32> = (0..CANVAS[0] * CANVAS[1])
-            .map(|i| {
-                let at = [i % CANVAS[0], i / CANVAS[0]];
-                0xff00_0000 | glass::packed(glass::stage::wallpaper(at, CANVAS))
+        let kinds = [Widget::SystemMonitor, Widget::NowPlaying, Widget::Calendar];
+        let views: Vec<_> = kinds
+            .iter()
+            .map(|&kind| {
+                let mut view = widgets.view(kind, Visualizer::Off, Default::default());
+                (view.hour, view.minute, view.second) = (14, 47, 12);
+                view
             })
+            .collect();
+        let apps = 4.min(demo.icons.len());
+        let widths: Vec<f32> = std::iter::repeat_n(53.0, apps)
+            .chain(kinds.iter().map(|kind| kind.default_size().slot_width()))
             .collect();
         let whole = RECT {
             right: CANVAS[0],
             bottom: CANVAS[1],
             ..Default::default()
         };
-        // Between the docks along the top and the bottom.
-        let between = RECT {
-            top: 92,
-            bottom: CANVAS[1] - 92,
-            ..whole
-        };
-        let docks: [(DockEdge, RECT, usize, &[Widget]); 4] = [
-            (
-                DockEdge::Bottom,
+        // The same dock drawn where it rests on each edge.
+        let docks: Vec<(Layout, Vec<u32>)> = [
+            DockEdge::Bottom,
+            DockEdge::Left,
+            DockEdge::Top,
+            DockEdge::Right,
+        ]
+        .into_iter()
+        .map(|edge| {
+            let layout = Layout::on(
+                edge,
                 whole,
-                6,
-                &[Widget::SystemMonitor, Widget::AiLimits, Widget::NowPlaying],
-            ),
-            (
-                DockEdge::Top,
-                whole,
-                4,
-                &[
-                    Widget::DockWeather,
-                    Widget::StockChart,
-                    Widget::Todos,
-                    Widget::Calendar,
-                ],
-            ),
-            (
-                DockEdge::Left,
-                between,
-                3,
-                &[
-                    Widget::SystemMonitor,
-                    Widget::DockWeather,
-                    Widget::Pomodoro,
-                    Widget::Crypto,
-                    Widget::Calendar,
-                ],
-            ),
-            (
-                DockEdge::Right,
-                between,
-                3,
-                &[
-                    Widget::NowPlaying,
-                    Widget::AiLimits,
-                    Widget::Todos,
-                    Widget::YouTube,
-                    Widget::Notes,
-                ],
-            ),
-        ];
-        for (edge, area, apps, kinds) in docks {
-            let views: Vec<_> = kinds
-                .iter()
-                .map(|&kind| {
-                    let mut view = widgets.view(kind, Visualizer::Off, Default::default());
-                    (view.hour, view.minute, view.second) = (14, 47, 12);
-                    view
-                })
-                .collect();
-            let apps = apps.min(demo.icons.len());
-            let widths: Vec<f32> = std::iter::repeat_n(53.0, apps)
-                .chain(kinds.iter().map(|kind| kind.default_size().slot_width()))
-                .collect();
-            let layout = Layout::on(edge, area, 96, 100, None, &widths, [widths.len(), 0], false);
+                96,
+                100,
+                None,
+                &widths,
+                [widths.len(), 0],
+                false,
+            );
             let entries: Vec<_> = (0..widths.len())
                 .map(|index| EntryFrame {
                     icon: demo.icons.get(index).filter(|_| index < apps),
@@ -3404,27 +3385,63 @@ mod tests {
                     },
                 },
             );
-            let dock = renderer.dib.as_mut().unwrap().pixels();
+            (layout, renderer.dib.as_mut().unwrap().pixels().to_vec())
+        })
+        .collect();
+        let wall: Vec<u32> = (0..CANVAS[0] * CANVAS[1])
+            .map(|i| {
+                let at = [i % CANVAS[0], i / CANVAS[0]];
+                0xff00_0000 | glass::packed(glass::stage::wallpaper(at, CANVAS))
+            })
+            .collect();
+        let lay = |picture: &mut [u32], at: usize, [dx, dy]: [f32; 2], opacity: f32| {
+            let (layout, dock) = &docks[at];
             for y in 0..layout.height {
                 for x in 0..layout.width {
-                    let [at_x, at_y] = [layout.origin.x + x, layout.origin.y + y];
+                    let at_x = layout.origin.x + x + dx.round() as i32;
+                    let at_y = layout.origin.y + y + dy.round() as i32;
                     if (0..CANVAS[0]).contains(&at_x) && (0..CANVAS[1]).contains(&at_y) {
                         let over = dock[(y * layout.width + x) as usize];
+                        // Premultiplied, so fading scales every channel.
+                        let over = between(0, over, opacity);
                         let under = &mut picture[(at_y * CANVAS[0] + at_x) as usize];
                         *under = composite(*under, over, over >> 24);
                     }
                 }
             }
-        }
+        };
+        // Clockwise: the way each dock leaves, towards the corner it shares with
+        // the next. The next one arrives out of that same corner.
+        let [wide, tall] = [CANVAS[0] as f32, CANVAS[1] as f32];
+        let leaving = [[-wide, 0.0], [0.0, -tall], [wide, 0.0], [0.0, tall]];
+        let arriving = [[0.0, tall], [-wide, 0.0], [0.0, -tall], [wide, 0.0]];
         let folder = std::path::PathBuf::from(std::env::var_os("GLASSDRIFT_PREVIEWS").unwrap());
-        let file = std::fs::File::create(folder.join("readme-edges.png")).unwrap();
-        let mut encoder = png::Encoder::new(file, CANVAS[0] as u32, CANVAS[1] as u32);
-        encoder.set_color(png::ColorType::Rgb);
-        let rgb: Vec<u8> = picture.iter().flat_map(|p| glass::rgb(*p)).collect();
-        encoder
-            .write_header()
-            .unwrap()
-            .write_image_data(&rgb)
-            .unwrap();
+        for step in 0..4 * STEPS {
+            let (from, t) = (step / STEPS, (step % STEPS) as f32 / STEPS as f32);
+            let next = (from + 1) % 4;
+            let mut picture = wall.clone();
+            let out = (t / 0.6).min(1.0);
+            lay(
+                &mut picture,
+                from,
+                leaving[from].map(|far| far * out.powi(3)),
+                1.0 - out * out,
+            );
+            let into = (t - 0.3) / 0.7;
+            if into > 0.0 {
+                let short = 1.0 - crate::motion::SPATIAL.at(into * 0.45);
+                let offset = arriving[next].map(|far| far * short);
+                lay(&mut picture, next, offset, (into * 3.0).min(1.0));
+            }
+            let file = std::fs::File::create(folder.join(format!("readme-edges-{step:02}.png")));
+            let mut encoder = png::Encoder::new(file.unwrap(), CANVAS[0] as u32, CANVAS[1] as u32);
+            encoder.set_color(png::ColorType::Rgb);
+            let rgb: Vec<u8> = picture.iter().flat_map(|p| glass::rgb(*p)).collect();
+            encoder
+                .write_header()
+                .unwrap()
+                .write_image_data(&rgb)
+                .unwrap();
+        }
     }
 }

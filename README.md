@@ -19,14 +19,16 @@ GlassDrift is one native program written in Rust. No browser engine, no account,
 ### The dock
 
 - **Apps and widgets** side by side. Drag to reorder, right-click for options, middle-click for a new window.
-- **Magnification:** icons grow smoothly as the pointer passes, and their neighbours make room.
-- **Running apps** are marked, and pointing at one shows live previews of its windows. Right-click one and choose **Close app** to close it; it can still ask you to save.
+- **Magnification:** icons grow on a spring as the pointer passes, and their neighbours make room.
+- **Widget stacks:** drag one widget onto another to share a place. They flip by themselves or with the scroll wheel, dots show which one you see, and **Take out of stack** splits them again.
+- **Running apps** are marked, and pointing at one shows live previews of its windows. With several windows, clicking the icon shows them too; click a preview to switch or its × to close it. Right-click one and choose **Close app** to close it; it can still ask you to save.
 - **Displays:** follow one you choose or appear on all of them.
 - **Any edge:** right-click the dock and choose **Move dock to** the bottom, top, left or right. Popups open on the inner side. On the left or right, widgets show in their smallest size.
 - **Drop a file on an app** to open it there.
 - **Out of the way:** it can hide in full-screen apps or when a window covers it.
 - **Over windows:** the glass turns solid when a window slides under the dock, and flows back slowly when it leaves.
 - **Left end:** the GlassDrift button opens the [launcher](#launcher); right-click it for the Windows quick menu.
+- **Light on memory:** when you leave it alone, it hands unused memory back to Windows.
 - **Right end:** search, battery, tray icons, clock, date and weather. Clicking the date opens the calendar, the weather opens its city setting and the battery opens Windows power settings.
 
 <p align="center"><img src="docs/previews/dock-magnify.gif" width="100%" alt="The pointer passing along a dock of apps and widgets while the icons under it grow"></p>
@@ -35,7 +37,7 @@ GlassDrift is one native program written in Rust. No browser engine, no account,
 
 <p align="center"><img src="docs/previews/liquid-flow.gif" width="100%" alt="A window sliding behind the dock turns it solid; when the window leaves, clear glass flows back"></p>
 
-<p align="center"><img src="docs/previews/dock-edges.png" width="100%" alt="Docks with apps and widgets along the bottom, top, left and right edges of a screen, shown together to compare the four positions"></p>
+<p align="center"><img src="docs/previews/dock-edges.gif" width="100%" alt="The dock moving clockwise round the screen, resting on the bottom, left, top and right edges in turn"></p>
 
 #### Badges and progress
 
@@ -120,7 +122,7 @@ Windows reads the words on this computer.
 
 <p align="center"><img src="docs/previews/themes.gif" width="100%" alt="The settings window in several accent colours, dark and light"></p>
 
-The accent colour follows your wallpaper, follows Windows, or is one you pick, and every surface takes its hue. Choose System, Light or Dark, and Liquid, Frosted or Solid glass. Dock size, glass opacity and tint are adjustable, with reduced motion and high contrast options.
+The accent colour follows your wallpaper, follows Windows, or is one you pick, and every surface takes its hue. Colours, shapes and motion follow Material 3 Expressive on top of the glass, and all text is set in Poppins. Choose System, Light or Dark, and Liquid, Frosted or Solid glass. Dock size, glass opacity and tint are adjustable, with reduced motion and high contrast options.
 
 **Find a setting** by typing beside the settings; matches light up.
 

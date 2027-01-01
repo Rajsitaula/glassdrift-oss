@@ -149,6 +149,7 @@ impl Monitor {
             if SetWindowRgn(self.hwnd, Some(region), true) == 0 {
                 let _ = DeleteObject(region.into());
             }
+            let fresh = !IsWindowVisible(self.hwnd).as_bool();
             let _ = SetWindowPos(
                 self.hwnd,
                 Some(HWND_TOPMOST),
@@ -158,6 +159,9 @@ impl Monitor {
                 height,
                 SWP_SHOWWINDOW,
             );
+            if fresh {
+                crate::motion::spring_in(self.hwnd);
+            }
             let _ = SetForegroundWindow(self.hwnd);
             SetTimer(
                 Some(self.hwnd),
@@ -387,20 +391,18 @@ impl Monitor {
         for (i, name) in LABELS.iter().enumerate() {
             let bounds = tab(i);
             let active = page == PAGES[i];
-            surface.card(
-                bounds,
-                32,
-                if active {
-                    Palette::current().selected
-                } else {
-                    card()
-                },
-                if active {
-                    Palette::current().selected
-                } else {
-                    edge()
-                },
-            );
+            // One connected group: the chosen tab a pill, the rest joined.
+            let palette = Palette::current();
+            let fill = if active {
+                palette.selected
+            } else {
+                palette.selection
+            };
+            let end = |outer: bool| surface.px(if active || outer { 16 } else { 6 });
+            let (left, right) = (end(i == 0), end(i + 1 == LABELS.len()));
+            let radii = [left, right, right, left];
+            let edge = if palette.high { palette.edge } else { fill };
+            crate::theme::corners(surface.dc, surface.rect(bounds), radii, fill, edge, 1);
             surface.text(
                 name,
                 bounds,

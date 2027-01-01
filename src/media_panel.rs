@@ -265,6 +265,7 @@ impl MediaPanel {
             if !region.is_invalid() && SetWindowRgn(self.hwnd, Some(region), true) == 0 {
                 let _ = DeleteObject(region.into());
             }
+            let fresh = !IsWindowVisible(self.hwnd).as_bool();
             let _ = SetWindowPos(
                 self.hwnd,
                 Some(HWND_TOPMOST),
@@ -274,6 +275,9 @@ impl MediaPanel {
                 height,
                 SWP_SHOWWINDOW,
             );
+            if fresh {
+                crate::motion::spring_in(self.hwnd);
+            }
         }
     }
 

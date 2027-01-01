@@ -126,26 +126,27 @@ pub fn skin_for(dark: bool) -> Skin {
     skin
 }
 
+/// The dock's and the glass's share of the same roles.
 fn mix_skin(dark: bool) -> Skin {
     let accent = accent::vivid(accent_color());
     if dark {
         Skin {
-            surface: tone(0.24, 0.13),
-            card: tone(0.22, 0.19),
-            hover: tone(0.34, 0.32),
-            ink: [246, 247, 250],
-            dim: tone(0.28, 0.77),
-            line: tone(0.35, 0.82),
+            surface: role(12.0, 13.0),
+            card: role(12.0, 21.0),
+            hover: role(22.0, 32.0),
+            ink: role(4.0, 97.0),
+            dim: role(12.0, 78.0),
+            line: role(14.0, 82.0),
             accent,
         }
     } else {
         Skin {
-            surface: tone(0.48, 0.91),
-            card: tone(0.50, 0.975),
-            hover: tone(0.45, 0.82),
-            ink: [24, 26, 32],
-            dim: tone(0.20, 0.34),
-            line: tone(0.30, 0.38),
+            surface: role(14.0, 91.0),
+            card: role(8.0, 98.0),
+            hover: role(24.0, 84.0),
+            ink: role(6.0, 10.0),
+            dim: role(12.0, 34.0),
+            line: role(14.0, 40.0),
             accent: accent::deep(accent),
         }
     }
@@ -211,6 +212,78 @@ pub fn channels(color: COLORREF) -> [u8; 3] {
     [r, g, b]
 }
 
+/// A colour of Material's tonal palettes: the accent's hue at a chroma, and a
+/// tone from black at 0 to white at 100 that the eye sees as even steps.
+fn role(chroma: f32, tone: f32) -> [u8; 3] {
+    let seed = accent_color();
+    let [_, a, b] = lab(seed);
+    let hue = b.atan2(a);
+    // A grey accent keeps everything grey.
+    let mut chroma = chroma * (accent::saturation(seed) * 2.0).min(1.0);
+    loop {
+        let linear = linear_rgb([tone, chroma * hue.cos(), chroma * hue.sin()]);
+        // Not every chroma exists at every tone: ease it off until it does.
+        if chroma < 0.5 || linear.iter().all(|c| (-0.002..=1.002).contains(c)) {
+            return linear.map(|c| {
+                let c = c.clamp(0.0, 1.0);
+                let coded = if c <= 0.003_130_8 {
+                    c * 12.92
+                } else {
+                    1.055 * c.powf(1.0 / 2.4) - 0.055
+                };
+                (coded * 255.0).round() as u8
+            });
+        }
+        chroma *= 0.92;
+    }
+}
+
+const WHITE_POINT: [f32; 3] = [0.950_47, 1.0, 1.088_83];
+
+fn lab(color: [u8; 3]) -> [f32; 3] {
+    let [r, g, b] = color.map(|c| {
+        let c = f32::from(c) / 255.0;
+        if c <= 0.040_45 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    });
+    let xyz = [
+        0.412_456 * r + 0.357_576 * g + 0.180_437 * b,
+        0.212_673 * r + 0.715_152 * g + 0.072_175 * b,
+        0.019_334 * r + 0.119_192 * g + 0.950_304 * b,
+    ];
+    let [x, y, z] = std::array::from_fn(|i| {
+        let v = xyz[i] / WHITE_POINT[i];
+        if v > 0.008_856 {
+            v.cbrt()
+        } else {
+            7.787 * v + 16.0 / 116.0
+        }
+    });
+    [116.0 * y - 16.0, 500.0 * (x - y), 200.0 * (y - z)]
+}
+
+fn linear_rgb([l, a, b]: [f32; 3]) -> [f32; 3] {
+    let y = (l + 16.0) / 116.0;
+    let parts = [y + a / 500.0, y, y - b / 200.0];
+    let [x, y, z] = std::array::from_fn(|i| {
+        let cube = parts[i].powi(3);
+        let v = if cube > 0.008_856 {
+            cube
+        } else {
+            (parts[i] - 16.0 / 116.0) / 7.787
+        };
+        v * WHITE_POINT[i]
+    });
+    [
+        3.240_454 * x - 1.537_139 * y - 0.498_531 * z,
+        -0.969_266 * x + 1.876_011 * y + 0.041_556 * z,
+        0.055_643 * x - 0.204_026 * y + 1.057_225 * z,
+    ]
+}
+
 #[derive(Clone, Copy)]
 pub struct Palette {
     pub high: bool,
@@ -264,49 +337,53 @@ impl Palette {
             };
         }
         let color = |[r, g, b]: [u8; 3]| rgb(r.into(), g.into(), b.into());
-        let shade = |s, l| color(tone(s, l));
-        let base = accent_color();
+        // Material 3's roles: primary strongly coloured, the containers of the
+        // secondary palette softly, and surfaces and outlines barely at all.
+        let paint = |chroma, tone| color(role(chroma, tone));
+        const PRIMARY: f32 = 54.0;
+        const SECONDARY: f32 = 22.0;
+        const NEUTRAL: f32 = 7.0;
+        const VARIANT: f32 = 12.0;
         if dark {
-            let accent = accent::vivid(base);
             return Self {
                 high,
-                background: shade(0.16, 0.11),
-                header: shade(0.18, 0.14),
-                card: shade(0.15, 0.165),
-                control: shade(0.14, 0.19),
-                edge: shade(0.14, 0.29),
-                rim: shade(0.16, 0.40),
-                ink: rgb(246, 246, 248),
-                muted: shade(0.14, 0.74),
-                accent: color(accent),
-                selected: color(accent::deep(accent)),
-                selection: color(glass::mix(tone(0.15, 0.165), accent, 0.26)),
-                preview: shade(0.20, 0.15),
-                track: shade(0.14, 0.26),
+                background: paint(NEUTRAL, 7.0),
+                header: paint(NEUTRAL, 11.0),
+                card: paint(NEUTRAL, 14.0),
+                control: paint(NEUTRAL, 19.0),
+                edge: paint(VARIANT, 31.0),
+                rim: paint(VARIANT, 42.0),
+                ink: paint(NEUTRAL, 95.0),
+                muted: paint(VARIANT, 79.0),
+                accent: paint(PRIMARY, 78.0),
+                // Deep enough for the white lettering laid on it.
+                selected: paint(PRIMARY, 44.0),
+                selection: paint(SECONDARY, 30.0),
+                preview: paint(NEUTRAL, 11.0),
+                track: paint(VARIANT, 25.0),
                 positive: rgb(120, 229, 174),
                 warning: rgb(255, 208, 132),
-                danger: rgb(255, 169, 179),
+                danger: rgb(255, 180, 171),
             };
         }
-        let accent = accent::deep(accent::vivid(base));
         Self {
             high,
-            background: shade(0.34, 0.945),
-            header: shade(0.36, 0.968),
-            card: shade(0.40, 0.982),
+            background: paint(NEUTRAL, 95.0),
+            header: paint(NEUTRAL, 97.0),
+            card: paint(NEUTRAL, 98.5),
             control: rgb(255, 255, 255),
-            edge: shade(0.22, 0.86),
-            rim: shade(0.24, 0.87),
-            ink: rgb(22, 22, 26),
-            muted: shade(0.10, 0.33),
-            accent: color(accent),
-            selected: color(accent),
-            selection: color(glass::mix([255; 3], accent, 0.16)),
-            preview: shade(0.36, 0.93),
-            track: shade(0.18, 0.84),
+            edge: paint(VARIANT, 85.0),
+            rim: paint(VARIANT, 84.0),
+            ink: paint(NEUTRAL, 10.0),
+            muted: paint(VARIANT, 34.0),
+            accent: paint(PRIMARY, 40.0),
+            selected: paint(PRIMARY, 42.0),
+            selection: paint(SECONDARY, 90.0),
+            preview: paint(NEUTRAL, 92.0),
+            track: paint(VARIANT, 86.0),
             positive: rgb(17, 122, 82),
             warning: rgb(166, 90, 0),
-            danger: rgb(180, 35, 52),
+            danger: rgb(186, 26, 26),
         }
     }
 
@@ -315,10 +392,21 @@ impl Palette {
     }
 }
 
-/// Poppins, as a `LOGFONTW` names it.
-pub fn face_name() -> [u16; 32] {
+/// The SemiBold file is a family of its own to GDI. Asking "Poppins" for that
+/// weight gets Bold, or Regular smeared to look bold.
+fn face(weight: i32) -> PCWSTR {
+    if (600..700).contains(&weight) {
+        w!("Poppins SemiBold")
+    } else {
+        FONT_FACE
+    }
+}
+
+/// Poppins at a weight, as a `LOGFONTW` names it.
+pub fn face_name(weight: i32) -> [u16; 32] {
     let mut name = [0; 32];
-    for (slot, unit) in name.iter_mut().zip(unsafe { FONT_FACE.as_wide() }) {
+    let face = face(weight);
+    for (slot, unit) in name.iter_mut().zip(unsafe { face.as_wide() }) {
         *slot = *unit;
     }
     name
@@ -347,7 +435,7 @@ pub fn font(height: i32, weight: i32) -> HFONT {
             // Natural widths: the GDI-compatible ones space Poppins unevenly.
             FONT_QUALITY(CLEARTYPE_NATURAL_QUALITY as u8),
             0,
-            FONT_FACE,
+            face(weight),
         )
     }
 }
@@ -704,6 +792,14 @@ pub fn round(dc: HDC, r: RECT, diameter: i32, fill: COLORREF, edge: COLORREF, wi
     shape(dc, r, diameter, fill, edge, width, coverage(fill, &palette));
 }
 
+/// A surface with a radius of its own at each corner, clockwise from the top
+/// left: the pieces of a group, round outside and nearly square where they meet.
+pub fn corners(dc: HDC, r: RECT, radii: [i32; 4], fill: COLORREF, edge: COLORREF, width: i32) {
+    let palette = Palette::current();
+    let radii = radii.map(|radius| radius as f32);
+    shape_corners(dc, r, radii, fill, edge, width, coverage(fill, &palette));
+}
+
 fn shape(
     dc: HDC,
     r: RECT,
@@ -714,11 +810,28 @@ fn shape(
     opacity: f32,
 ) {
     let (w, h) = (r.right - r.left, r.bottom - r.top);
+    // Material 3 Expressive's rounder shape scale, for everything but the
+    // backgrounds of whole windows, whose corners Windows cuts.
+    let stretch = if w > 400 && h > 300 { 1.0 } else { 1.4 };
+    let radius = diameter as f32 * stretch / 2.0;
+    shape_corners(dc, r, [radius; 4], fill, edge, width, opacity);
+}
+
+fn shape_corners(
+    dc: HDC,
+    r: RECT,
+    radii: [f32; 4],
+    fill: COLORREF,
+    edge: COLORREF,
+    width: i32,
+    opacity: f32,
+) {
+    let (w, h) = (r.right - r.left, r.bottom - r.top);
     let Ok(mut image) = crate::dock::Dib::new(w.max(1), h.max(1)) else {
         return;
     };
     let palette = Palette::current();
-    let radius = (diameter as f32 / 2.0).min(w.min(h) as f32 / 2.0);
+    let radii = radii.map(|radius| radius.min(w.min(h) as f32 / 2.0));
     let bounds = [0.0, 0.0, w as f32, h as f32];
     // Neutral outlines become light on glass; accents and focus rings stay.
     let specular = !palette.high
@@ -736,6 +849,12 @@ fn shape(
     for (index, pixel) in image.pixels().iter_mut().enumerate() {
         let x = (index % w.max(1) as usize) as f32 + 0.5;
         let y = (index / w.max(1) as usize) as f32 + 0.5;
+        let radius = radii[match (x < w as f32 / 2.0, y < h as f32 / 2.0) {
+            (true, true) => 0,
+            (false, true) => 1,
+            (false, false) => 2,
+            (true, false) => 3,
+        }];
         let d = glass::distance([x, y], bounds, radius);
         let inside = (0.5 - d).clamp(0.0, 1.0);
         if inside == 0.0 {
@@ -956,4 +1075,35 @@ unsafe extern "system" fn edit_proc(
         }
     }
     result
+}
+
+#[cfg(test)]
+mod face_tests {
+    use super::*;
+    use windows::Win32::Graphics::Gdi::{GetTextFaceW, GetTextMetricsW, TEXTMETRICW};
+
+    #[test]
+    fn every_weight_is_a_real_poppins_face() {
+        register_fonts();
+        for (weight, wanted) in [
+            (400, "Poppins"),
+            (600, "Poppins SemiBold"),
+            (700, "Poppins"),
+        ] {
+            unsafe {
+                let dc = GetDC(None);
+                let font = font(-20, weight);
+                let old = SelectObject(dc, font.into());
+                let mut name = [0; 64];
+                let length = GetTextFaceW(dc, Some(&mut name)) as usize;
+                let mut metrics = TEXTMETRICW::default();
+                let _ = GetTextMetricsW(dc, &mut metrics);
+                SelectObject(dc, old);
+                let _ = DeleteObject(font.into());
+                ReleaseDC(None, dc);
+                assert_eq!(String::from_utf16_lossy(&name[..length - 1]), wanted);
+                assert_eq!(metrics.tmWeight, weight);
+            }
+        }
+    }
 }

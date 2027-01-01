@@ -30,7 +30,7 @@ const PAD: i32 = 22;
 const RADIUS: i32 = 30;
 /// The part that changes with the view, and scrolls.
 const BODY: [i32; 4] = [PAD, 166, WIDTH - PAD, 554];
-const ANIMATION_MS: f32 = 110.0;
+const ANIMATION_MS: f32 = 400.0;
 pub const GLASS_TIMER: usize = 1;
 pub const ANIMATE_TIMER: usize = 2;
 /// Posted by the icon thread when it has pictures.
@@ -750,7 +750,12 @@ impl Launcher {
     fn remaining(&self) -> f32 {
         self.animation.get().map_or(0.0, |start| {
             let t = (start.elapsed().as_secs_f32() * 1000.0 / ANIMATION_MS).min(1.0);
-            (1.0 - t).powi(3)
+            // Past its place by a hair, then back; exactly there at the end.
+            if t >= 1.0 {
+                0.0
+            } else {
+                1.0 - crate::motion::SPATIAL.at(t * ANIMATION_MS / 1000.0)
+            }
         })
     }
 
@@ -803,7 +808,7 @@ impl Launcher {
 
     pub fn animation_frame(&self) {
         self.move_window();
-        if self.remaining() <= 0.0 {
+        if self.remaining() == 0.0 {
             self.animation.set(None);
             unsafe {
                 let _ = KillTimer(Some(self.hwnd), ANIMATE_TIMER);

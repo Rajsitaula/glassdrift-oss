@@ -23,6 +23,7 @@ mod lyrics;
 mod media;
 mod media_panel;
 mod menu;
+mod motion;
 mod net;
 mod notices;
 mod ocr;

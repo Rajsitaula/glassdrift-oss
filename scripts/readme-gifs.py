@@ -60,8 +60,8 @@ def read_png(path):
     return width, height, rows
 
 
-def palette_for(frames):
-    """256 colours by median cut over every frame."""
+def palette_for(frames, size=256):
+    """Up to `size` colours by median cut over every frame."""
     counts = Counter()
     for _, _, p in frames:
         counts.update(zip(p[0::3], p[1::3], p[2::3]))
@@ -75,7 +75,7 @@ def palette_for(frames):
         return ranges[widest] * sum(n for _, n in box) ** 0.5, widest
 
     scores = [spread(boxes[0])]
-    while len(boxes) < 256:
+    while len(boxes) < size:
         i = max(range(len(boxes)), key=lambda k: scores[k][0])
         if scores[i][0] == 0:
             break
@@ -166,18 +166,29 @@ def dithered(width, pixels, colours, exact, near):
     return indices
 
 
-def write_gif(path, frames, delay):
+def write_gif(path, frames, delay, sparse=False):
+    """`delay` is in hundredths of a second, one for all or one per frame. A
+    sparse GIF stores only what changed, which keeps a large picture small."""
     width, height, _ = frames[0]
-    colours, lookup = palette_for(frames)
+    delays = delay if isinstance(delay, list) else [delay] * len(frames)
+    colours, lookup = palette_for(frames, 255 if sparse else 256)
     data = bytearray(b"GIF89a" + struct.pack("<HHBBB", width, height, 0xF7, 0, 0))
     for i in range(256):
         data += bytes(colours[i] if i < len(colours) else (0, 0, 0))
     data += b"!\xff\x0bNETSCAPE2.0\x03\x01\x00\x00\x00"
-    near = {}
-    for w, h, p in frames:
+    near, before = {}, None
+    for (w, h, p), wait in zip(frames, delays):
         assert (w, h) == (width, height)
         indices = dithered(width, p, colours, lookup, near)
-        data += b"!\xf9\x04\x04" + struct.pack("<H", delay) + b"\x00\x00"
+        if sparse:
+            drawn = bytes(indices)
+            if before:
+                # Index 255 is see-through: the last frame stays as it was.
+                indices = bytes(255 if old == new else new for old, new in zip(before, drawn))
+            before = drawn
+            data += b"!\xf9\x04\x05" + struct.pack("<H", wait) + b"\xff\x00"
+        else:
+            data += b"!\xf9\x04\x04" + struct.pack("<H", wait) + b"\x00\x00"
         data += b"," + struct.pack("<HHHHB", 0, 0, width, height, 0) + b"\x08"
         stream = lzw(indices)
         for at in range(0, len(stream), 255):
@@ -195,7 +206,6 @@ STILLS = {
     "readme-calendar.png": "calendar.png",
     "readme-connect.png": "calendar-connect.png",
     "readme-player.png": "now-playing.png",
-    "readme-edges.png": "dock-edges.png",
     "readme-lyrics.png": "lyrics.png",
     "readme-find.png": "settings-search.png",
 }
@@ -227,6 +237,10 @@ def main():
         if name == "magnify":
             frames = [(w, 150, p[210 * w * 3 : 360 * w * 3]) for w, _, p in frames]
         write_gif(OUT / shown, frames, delay)
+    # The dock going round the screen, resting a while on each edge.
+    edges = [read_png(p) for p in sorted(FRAMES.glob("readme-edges-*.png"))]
+    rest = len(edges) // 4
+    write_gif(OUT / "dock-edges.gif", edges, [160 if i % rest == 0 else 3 for i in range(len(edges))], True)
     monitor = [read_png(FRAMES / f"readme-monitor-{i}.png") for i in range(8)]
     write_gif(OUT / "resource-monitor.gif", monitor, 150)
     for name, shown, count, delay in [

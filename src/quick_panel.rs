@@ -31,6 +31,8 @@ const LIST_TOP: i32 = 62;
 const ROW: i32 = 50;
 const FOOT: i32 = 36;
 const ANIMATION_MS: f32 = 170.0;
+/// Opening is on a spring, which takes longer to settle than a page takes to slide.
+const OPENING_MS: f32 = 400.0;
 pub const GLASS_TIMER: usize = 1;
 pub const ANIMATE_TIMER: usize = 2;
 /// Posted by the worker threads when they have news.
@@ -623,8 +625,16 @@ impl QuickPanel {
         self.animation
             .get()
             .map_or((0.0, false), |(start, opening)| {
-                let t = (start.elapsed().as_secs_f32() * 1000.0 / ANIMATION_MS).min(1.0);
-                ((1.0 - t).powi(3), opening)
+                let length = if opening { OPENING_MS } else { ANIMATION_MS };
+                let t = (start.elapsed().as_secs_f32() * 1000.0 / length).min(1.0);
+                let left = if t >= 1.0 {
+                    0.0
+                } else if opening {
+                    1.0 - crate::motion::SPATIAL.at(t * length / 1000.0)
+                } else {
+                    (1.0 - t).powi(3)
+                };
+                (left, opening)
             })
     }
 
@@ -633,7 +643,7 @@ impl QuickPanel {
         if opening {
             self.move_window(left);
         }
-        if left <= 0.0 {
+        if left == 0.0 {
             self.animation.set(None);
             unsafe {
                 let _ = KillTimer(Some(self.hwnd), ANIMATE_TIMER);
@@ -1270,6 +1280,15 @@ impl Painter {
         theme::round(self.dc, self.rect(area), self.px(diameter), fill, edge, 1);
     }
 
+    /// One row of a grouped list: round where the group ends, nearly square
+    /// where it meets its neighbours.
+    fn group(&self, area: [i32; 4], at: usize, count: usize, fill: COLORREF, edge: COLORREF) {
+        let outer = |end: bool| self.px(if end { 20 } else { 6 });
+        let (top, bottom) = (outer(at == 0), outer(at + 1 == count));
+        let radii = [top, top, bottom, bottom];
+        theme::corners(self.dc, self.rect(area), radii, fill, edge, 1);
+    }
+
     /// Registers a clickable area and says whether it should look lit.
     fn spot(&mut self, area: [i32; 4], label: &str, act: Act) -> bool {
         let index = self.controls.len();
@@ -1285,7 +1304,8 @@ impl Painter {
     fn button(&mut self, area: [i32; 4], diameter: i32, on: bool, label: &str, act: Act) {
         let lit = self.spot(area, label, act);
         if on {
-            return self.accent_fill(area, diameter, lit);
+            // Switched on, a toggle changes shape as well as colour.
+            return self.accent_fill(area, diameter * 2 / 5, lit);
         }
         let p = &self.palette;
         let fill = if lit { p.selection } else { p.card };
@@ -1372,11 +1392,20 @@ impl Painter {
             self.palette.accent,
         );
         let knob = b - t;
-        self.round(area, knob, track, if lit { accent } else { edge });
         let x = l + ((r - l - knob) as f32 * level.clamp(0.0, 1.0)).round() as i32;
-        self.accent_fill([l, t, x + knob, b], knob, false);
-        self.round([x + 3, t + 3, x + knob - 3, b - 3], knob, WHITE, WHITE);
-        let on_fill = x > l + 8;
+        // Material 3 Expressive: a thick track parted by a bar for a handle.
+        let middle = x + knob / 2;
+        let inset = knob / 8;
+        let [before, after] = [middle - 6, middle + 6];
+        if after < r {
+            let rest = [after, t + inset, r, b - inset];
+            self.round(rest, knob / 2, track, if lit { accent } else { edge });
+        }
+        if before > l {
+            self.accent_fill([l, t + inset, before, b - inset], knob / 2, false);
+        }
+        self.accent_fill([middle - 2, t - 2, middle + 2, b + 2], 4, lit);
+        let on_fill = before > l + 30;
         self.icon(
             glyph,
             [l + 4, t, l + 36, b],
@@ -1404,12 +1433,24 @@ impl Painter {
         );
         if let Some((on, act)) = switch {
             let area = [WIDTH - PAD - 46, PAD + 5, WIDTH - PAD, PAD + 29];
-            self.button(area, 24, on, title, act);
-            let knob = if on { area[2] - 21 } else { area[0] + 3 };
+            // A switch stays a pill; its thumb grows as it comes on.
+            let lit = self.spot(area, title, act);
+            if on {
+                self.accent_fill(area, 24, lit);
+            } else {
+                let (track, edge) = (self.palette.track, self.palette.muted);
+                self.round(area, 24, track, edge);
+            }
+            let (size, inset) = if on { (18, 3) } else { (12, 6) };
+            let knob = if on {
+                area[2] - inset - size
+            } else {
+                area[0] + inset
+            };
             let color = if on { WHITE } else { ink };
             self.round(
-                [knob, area[1] + 3, knob + 18, area[1] + 21],
-                18,
+                [knob, area[1] + inset, knob + size, area[1] + inset + size],
+                size,
                 color,
                 color,
             );
@@ -1916,13 +1957,21 @@ fn wifi_page(model: &Model, p: &mut Painter) {
                 p.palette.warning,
             );
             let mut y = t - model.scroll;
-            for network in &net.networks {
+            for (at, network) in net.networks.iter().enumerate() {
                 let act = if network.connected {
                     Act::Disconnect
                 } else {
                     Act::Connect(network.ssid.clone(), network.secure && !network.known)
                 };
-                p.button([l, y + 2, r, y + ROW - 2], 26, false, &network.ssid, act);
+                let row = [l, y + 1, r, y + ROW - 1];
+                let lit = p.spot(row, &network.ssid, act);
+                let fill = if lit {
+                    p.palette.selection
+                } else {
+                    p.palette.card
+                };
+                let edge = if lit { accent } else { fill };
+                p.group(row, at, net.networks.len(), fill, edge);
                 let icon_ink = if network.connected { accent } else { ink };
                 p.icon(glyph::WIFI, [l + 8, y, l + 36, y + ROW], 16, icon_ink);
                 let status = if network.connected {
@@ -2013,8 +2062,9 @@ fn bluetooth_page(model: &Model, p: &mut Painter) {
             let (ink, muted, accent) = (p.palette.ink, p.palette.muted, p.palette.accent);
             let (card, edge) = (p.palette.card, p.palette.edge);
             let mut y = t - model.scroll;
-            for device in &net.devices {
-                p.round([l, y + 2, r, y + ROW - 2], 26, card, edge);
+            for (at, device) in net.devices.iter().enumerate() {
+                let row = [l, y + 1, r, y + ROW - 1];
+                p.group(row, at, net.devices.len(), card, edge);
                 let icon_ink = if device.connected { accent } else { muted };
                 p.icon(glyph::BLUETOOTH, [l + 8, y, l + 36, y + ROW], 16, icon_ink);
                 p.text(&device.name, [l + 44, y + 6, r - 56, y + 27], 13, 600, ink);

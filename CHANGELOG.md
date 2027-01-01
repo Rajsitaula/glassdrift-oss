@@ -1,5 +1,21 @@
 # GlassDrift changelog
 
+## v0.4.2
+
+### Dock and motion
+
+- Widgets can share one dock position. Turn through a stack with the wheel, let it cycle automatically, or take a widget out of its stack.
+- Icon magnification and the dock's controls move with spring animation. The dock-edge preview now shows all four positions in motion.
+- Multiple windows of an app can be opened from its dock icon, then selected or closed from their previews.
+
+### Appearance and memory
+
+- Updated colours and rounded shapes across the app, with Poppins throughout and smoother transitions.
+- When idle windows release their buffers, GlassDrift asks Windows to return unused heap pages and trims its working set.
+- README performance note reports separate RAM testing and notes that actual usage varies with configuration and workload.
+
+[Compare v0.4.1 with v0.4.2](https://github.com/Rajsitaula/glassdrift-oss/compare/v0.4.1...v0.4.2)
+
 ## v0.4.1
 
 ### Widget stacks and memory

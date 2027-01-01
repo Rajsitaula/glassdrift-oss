@@ -473,7 +473,11 @@ impl Studio {
             if SetWindowRgn(self.hwnd, Some(region), true) == 0 {
                 let _ = DeleteObject(region.into());
             }
+            let fresh = !IsWindowVisible(self.hwnd).as_bool();
             let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_SHOWWINDOW);
+            if fresh {
+                crate::motion::spring_in(self.hwnd);
+            }
             let _ = SetForegroundWindow(self.hwnd);
             let _ = SetFocus(Some(self.control(if page == Page::Widgets {
                 SEARCH
@@ -1401,11 +1405,18 @@ impl Studio {
                 } else {
                     palette.track
                 },
-                if focused { palette.ink } else { palette.edge },
-                if focused { self.px(2) } else { 1 },
+                if focused {
+                    palette.ink
+                } else if selected {
+                    palette.accent
+                } else {
+                    palette.muted
+                },
+                self.px(2),
             );
-            let inset = self.px(4).max(2);
-            let size = height - inset * 2;
+            // The thumb is small while off and grows as it switches on.
+            let size = height * if selected { 3 } else { 1 } / if selected { 4 } else { 2 };
+            let inset = (height - size) / 2;
             let left = if selected {
                 r.right - inset - size
             } else {
@@ -1419,8 +1430,10 @@ impl Studio {
             };
             let color = if view.high_contrast {
                 if selected { rgb(0, 0, 0) } else { palette.ink }
-            } else {
+            } else if selected {
                 palette.control
+            } else {
+                palette.muted
             };
             theme::round(item.hDC, knob, size, color, color, 1);
             return;
@@ -1461,7 +1474,39 @@ impl Studio {
         } else {
             palette.rim
         };
-        surface.card(bounds, r.bottom - r.top, fill, edge);
+        // A pill that squares off while held down.
+        let height = r.bottom - r.top;
+        let corner = if pressed { height * 2 / 5 } else { height };
+        // Choices that exclude one another are one connected group, and the
+        // places to go are bare until chosen, as on a navigation rail.
+        let group = [
+            THEME..=THEME_END,
+            GLASS..=GLASS_END,
+            SHORTCUT..=32,
+            ACCENT..=ACCENT + 1,
+        ]
+        .into_iter()
+        .find(|group| group.contains(&id));
+        let bare = matches!(
+            id,
+            SETTINGS_TAB | WIDGETS_TAB | ALL_WIDGETS | PINNED_WIDGETS | FIRST_CATEGORY
+                ..=LAST_CATEGORY
+        );
+        let quiet = !selected && !pressed && !focused && !view.high_contrast;
+        match group {
+            _ if bare && quiet => {}
+            Some(group) if !selected && !view.high_contrast => {
+                let end = |outer: bool| if outer { height / 2 } else { self.px(6) };
+                let (left, right) = (end(id == *group.start()), end(id == *group.end()));
+                let fill = if pressed { fill } else { palette.selection };
+                let edge = if focused { palette.accent } else { fill };
+                theme::corners(item.hDC, r, [left, right, right, left], fill, edge, 1);
+            }
+            _ => {
+                let edge = if quiet { fill } else { edge };
+                surface.card(bounds, corner, fill, edge);
+            }
+        }
         let ink = if selected {
             rgb(255, 255, 255)
         } else if disabled {
@@ -1599,6 +1644,11 @@ pub fn show_notice(owner: HWND, title: &str, message: &str) {
     let _ = show_dialog(owner, title, message, None, false, false);
 }
 
+/// Asks before doing something that cannot be taken back.
+pub fn confirm(owner: HWND, title: &str, message: &str, action: &str) -> bool {
+    show_dialog_with(owner, title, message, None, false, true, Some(action)).is_some()
+}
+
 pub fn prompt(owner: HWND, title: &str, label: &str, current: &str) -> Option<String> {
     show_dialog(owner, title, label, Some(current), false, false)
 }
@@ -1619,6 +1669,18 @@ fn show_dialog(
     input: Option<&str>,
     secret: bool,
     on_top: bool,
+) -> Option<String> {
+    show_dialog_with(owner, title, message, input, secret, on_top, None)
+}
+
+fn show_dialog_with(
+    owner: HWND,
+    title: &str,
+    message: &str,
+    input: Option<&str>,
+    secret: bool,
+    on_top: bool,
+    action: Option<&str>,
 ) -> Option<String> {
     const TITLE: u16 = 100;
     const BODY: u16 = 101;
@@ -1673,9 +1735,18 @@ fn show_dialog(
                 0x80,
                 WS_TABSTOP.0 | BS_OWNERDRAW as u32,
                 [216, 38 + body, 60, 18],
-                "OK",
+                action.unwrap_or("OK"),
             ),
         ]);
+        if action.is_some() {
+            controls.push((
+                IDCANCEL.0 as u16,
+                0x80,
+                WS_TABSTOP.0 | BS_OWNERDRAW as u32,
+                [150, 38 + body, 60, 18],
+                "Cancel",
+            ));
+        }
         66 + body
     };
     let topmost = if on_top { DS_SYSMODAL } else { 0 };
@@ -1733,6 +1804,9 @@ fn show_dialog(
             LPARAM(&mut state as *mut GlassDialog as isize),
         )
     };
+    if action.is_some() {
+        return (result == IDOK.0 as isize).then(String::new);
+    }
     (result == IDOK.0 as isize).then_some(state.input).flatten()
 }
 

@@ -636,7 +636,11 @@ impl Calendar {
         unsafe {
             self.fit_to_display();
             let _ = self.capture_glass(false);
+            let fresh = !IsWindowVisible(self.hwnd).as_bool();
             let _ = ShowWindow(self.hwnd, SW_SHOW);
+            if fresh {
+                crate::motion::spring_in(self.hwnd);
+            }
             let _ = SetTimer(
                 Some(self.hwnd),
                 GLASS_TIMER,

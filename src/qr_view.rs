@@ -78,7 +78,11 @@ pub fn show(text: &str) {
             Some(instance.into()),
             None,
         ) {
+            let fresh = !IsWindowVisible(window).as_bool();
             let _ = ShowWindow(window, SW_SHOW);
+            if fresh {
+                crate::motion::spring_in(window);
+            }
             let _ = SetForegroundWindow(window);
         }
     }

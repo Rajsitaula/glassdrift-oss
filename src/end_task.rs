@@ -1,18 +1,13 @@
 //! Ends a program from the Resource Monitor or `kill <name>` in search, always
 //! asking first.
 
-use crate::wide;
 use std::sync::atomic::{AtomicBool, Ordering};
 use windows::Win32::Foundation::{CloseHandle, HWND};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
-use windows::Win32::UI::WindowsAndMessaging::{
-    IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO,
-    MessageBoxW, SetForegroundWindow,
-};
-use windows::core::PCWSTR;
+use windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
 
 /// What a search result that ends a program is opened with.
 pub const URI: &str = "glassdrift:kill:";
@@ -113,19 +108,6 @@ fn matching(names: impl Iterator<Item = String>, filter: &str) -> Vec<(String, u
     groups.into_values().collect()
 }
 
-fn message(owner: Option<HWND>, text: &str, style: u32) -> bool {
-    let (text, title) = (wide(text), wide("GlassDrift"));
-    let style = windows::Win32::UI::WindowsAndMessaging::MESSAGEBOX_STYLE(style);
-    unsafe {
-        MessageBoxW(
-            owner,
-            PCWSTR(text.as_ptr()),
-            PCWSTR(title.as_ptr()),
-            style | MB_TOPMOST | MB_SETFOREGROUND,
-        ) == IDYES
-    }
-}
-
 /// Asks, then ends one process, or with no `pid` every process of that name.
 /// Runs on its own thread, and gives the focus back to `back` afterwards.
 pub fn ask(name: String, pid: Option<u32>, back: Option<isize>) {
@@ -152,8 +134,7 @@ pub fn ask(name: String, pid: Option<u32>, back: Option<isize>) {
         };
         if let Some(question) = question {
             let text = format!("{question}\n\nUnsaved work in it will be lost.");
-            let style = MB_YESNO.0 | MB_ICONWARNING.0 | MB_DEFBUTTON2.0;
-            if message(None, &text, style) {
+            if crate::studio::confirm(HWND::default(), "End task", &text, "End") {
                 // Looked up again: the answer may have taken a while.
                 let mut refused = false;
                 for id in targets(&name) {
@@ -169,7 +150,7 @@ pub fn ask(name: String, pid: Option<u32>, back: Option<isize>) {
                 }
                 if refused {
                     let text = format!("Windows would not end {name}. Try Task Manager.");
-                    message(None, &text, MB_OK.0 | MB_ICONWARNING.0);
+                    crate::studio::show_notice(HWND::default(), "End task", &text);
                 }
             }
         }

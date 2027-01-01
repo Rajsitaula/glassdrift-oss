@@ -180,6 +180,7 @@ impl TrayFlyout {
         let generation = self.state.borrow_mut().open();
         self.render_glass(monitor, material);
         unsafe {
+            let fresh = !IsWindowVisible(self.hwnd).as_bool();
             let _ = SetWindowPos(
                 self.hwnd,
                 Some(HWND_TOPMOST),
@@ -189,6 +190,9 @@ impl TrayFlyout {
                 HEIGHT,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
+            if fresh {
+                crate::motion::spring_in(self.hwnd);
+            }
         }
         self.invalidate();
         generation

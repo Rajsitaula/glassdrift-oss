@@ -71,7 +71,7 @@ const TASKBAR_TICK: usize = 14;
 const TURN_TICK: usize = 15;
 const STACK_TICK: usize = 16;
 const STACK_MILLIS: u32 = 8_000;
-const TURN_SECONDS: f32 = 0.45;
+const TURN_SECONDS: f32 = 0.7;
 const WORKER_POOL_THREADS: usize = 4;
 const ASYNC: u32 = WM_APP + 1;
 const TRAY: u32 = WM_APP + 2;
@@ -2195,7 +2195,9 @@ impl Ui {
     }
 
     fn reduced_motion_with(&self, settings: &Settings) -> bool {
-        settings.reduced_motion || !self.system_motion.get()
+        let reduced = settings.reduced_motion || !self.system_motion.get();
+        crate::motion::set_reduced(reduced);
+        reduced
     }
 
     fn open_panel(&self, keyboard: bool) {
@@ -2757,7 +2759,13 @@ impl Ui {
             turning.swapped = true;
             self.swap_stacked(&turning.places, turning.back);
         }
-        let height = ((1.0 - 2.0 * done).abs() * 100.0).round() as u8;
+        // The old face folds away evenly; the new one springs open.
+        let open = if done < 0.5 {
+            1.0 - 2.0 * done
+        } else {
+            crate::motion::SPATIAL.at((done - 0.5) * TURN_SECONDS)
+        };
+        let height = (open * 100.0).round().clamp(0.0, 110.0) as u8;
         for dock in self.docks_snapshot() {
             dock.visual.borrow_mut().turning = if done < 1.0 {
                 turning
@@ -3785,17 +3793,12 @@ impl Ui {
 
     fn confirm_forget(&self, ssid: &str) -> bool {
         self.quick_panel.hide();
-        let text = crate::wide(&format!(
-            "Forget the Wi-Fi network \"{ssid}\"? You will need its password to join it again."
-        ));
-        unsafe {
-            MessageBoxW(
-                Some(self.dock),
-                PCWSTR(text.as_ptr()),
-                w!("GlassDrift"),
-                MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_TOPMOST | MB_SETFOREGROUND,
-            ) == IDYES
-        }
+        studio::confirm(
+            self.dock,
+            "Forget Wi-Fi network",
+            &format!("Forget \"{ssid}\"? You will need its password to join it again."),
+            "Forget",
+        )
     }
 
     fn focus_dock(&self) {

@@ -21,7 +21,7 @@ use windows::core::{PCWSTR, w};
 pub type Entry<'a> = (usize, &'a str, bool);
 
 const PADDING: i32 = 6;
-const ROW: i32 = 32;
+const ROW: i32 = 38;
 const SEPARATOR: i32 = 11;
 const CHECK_COLUMN: i32 = 30;
 const MIN_WIDTH: i32 = 200;
@@ -156,7 +156,7 @@ impl Menu {
                 theme::round(
                     dc,
                     row,
-                    self.px(14),
+                    row.bottom - row.top,
                     palette.selected,
                     if palette.high {
                         palette.accent
@@ -336,7 +336,11 @@ pub fn track(owner: HWND, point: POINT, entries: &[Entry<'_>]) -> usize {
             return 0;
         };
         theme::round_window(window, &menu.palette);
+        let fresh = !IsWindowVisible(window).as_bool();
         let _ = ShowWindow(window, SW_SHOW);
+        if fresh {
+            crate::motion::spring_in(window);
+        }
         let _ = SetForegroundWindow(window);
         let _ = SetFocus(Some(window));
         SetCapture(window);

@@ -452,7 +452,11 @@ impl WallpaperBrowser {
             if SetWindowRgn(self.hwnd, Some(region), true) == 0 {
                 let _ = DeleteObject(region.into());
             }
+            let fresh = !IsWindowVisible(self.hwnd).as_bool();
             let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_SHOWWINDOW);
+            if fresh {
+                crate::motion::spring_in(self.hwnd);
+            }
             let _ = SetForegroundWindow(self.hwnd);
             let _ = SetFocus(Some(self.edit));
             let _ = SendMessageW(self.edit, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
